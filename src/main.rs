@@ -1,0 +1,155 @@
+mod audio;
+mod codec;
+mod connection;
+mod host;
+mod protocol;
+mod viewer;
+mod x11;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use protocol::{Selection, StreamRequest};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "X11 windows, applications and displays over Iroh; SSH authentication"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Publish this graphical session to clients authenticated by the OS or SSH.
+    Host {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        no_relay: bool,
+    },
+    /// List windows and monitors in a local or remote graphical session.
+    Sources {
+        #[command(flatten)]
+        target: connection::Target,
+    },
+    /// Open a window, application, monitor or full display layout.
+    View {
+        #[command(flatten)]
+        target: connection::Target,
+        #[arg(long, conflicts_with_all = ["app", "screen", "layout"])]
+        window: Option<String>,
+        #[arg(long, conflicts_with_all = ["window", "screen", "layout"])]
+        app: Option<String>,
+        #[arg(long, conflicts_with_all = ["window", "app", "layout"])]
+        screen: Option<String>,
+        #[arg(long)]
+        layout: bool,
+        /// Present each source in a separate local window.
+        #[arg(long)]
+        separate: bool,
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+        /// Target kbit/s per active video track.
+        #[arg(long, default_value_t = 12000)]
+        bitrate: u32,
+        #[arg(long, default_value = "auto")]
+        encoder: String,
+        #[arg(long)]
+        audio: bool,
+        /// Forward keyboard and pointer input. Disabled by default for local mirroring.
+        #[arg(long)]
+        input: bool,
+        /// Exit after this many seconds for repeatable measurements.
+        #[arg(long)]
+        duration: Option<u64>,
+        #[arg(long)]
+        stats: Option<PathBuf>,
+    },
+    #[command(hide = true)]
+    Bootstrap {
+        #[arg(long)]
+        session: String,
+    },
+    /// Animated X11 windows and input counters for end-to-end verification.
+    Fixture {
+        #[arg(long)]
+        parent: Option<u64>,
+        #[arg(long, default_value_t = 2)]
+        windows: u32,
+        #[arg(long)]
+        report: Option<PathBuf>,
+        #[arg(long, default_value_t = 120)]
+        duration: u64,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    x11::init()?;
+    ffmpeg_next::init()?;
+    ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Error);
+    match Cli::parse().command {
+        Command::Host { session, no_relay } => host::run(session, no_relay).await,
+        Command::Bootstrap { session } => connection::bootstrap_stdio(&session).await,
+        Command::Sources { target } => {
+            let mut peer = connection::connect(&target).await?;
+            protocol::write_message(&mut peer.send, &protocol::ClientMessage::List).await?;
+            let response: protocol::ServerMessage = protocol::read_message(&mut peer.recv).await?;
+            println!("{}", serde_json::to_string_pretty(&response)?);
+            peer.close().await;
+            Ok(())
+        }
+        Command::View {
+            target,
+            window,
+            app,
+            screen,
+            layout: _,
+            separate,
+            fps,
+            bitrate,
+            encoder,
+            audio,
+            input,
+            duration,
+            stats,
+        } => {
+            let selection = if let Some(w) = window {
+                Selection::Window(
+                    if let Some(hex) = w.strip_prefix("0x") {
+                        u64::from_str_radix(hex, 16)
+                    } else {
+                        w.parse()
+                    }
+                    .context("invalid window ID")?,
+                )
+            } else if let Some(a) = app {
+                Selection::App(a)
+            } else if let Some(s) = screen {
+                Selection::Screen(s)
+            } else {
+                Selection::Layout
+            };
+            let request = StreamRequest {
+                selection,
+                fps,
+                bitrate,
+                encoder,
+                audio,
+                input,
+            };
+            request.validate()?;
+            let peer = connection::connect(&target).await?;
+            viewer::run(peer, request, separate, duration, stats).await
+        }
+        Command::Fixture {
+            parent,
+            windows,
+            report,
+            duration,
+        } => x11::fixture(windows, report, duration, parent),
+    }
+}

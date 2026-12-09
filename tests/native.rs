@@ -1,0 +1,355 @@
+use serde_json::Value;
+use std::{
+    fs::{self, File},
+    process::{Child, Command},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+struct Process(Child);
+struct SessionFiles(std::path::PathBuf);
+impl Drop for SessionFiles {
+    fn drop(&mut self) {
+        for extension in ["lock", "sock", "json"] {
+            let _ = fs::remove_file(self.0.with_extension(extension));
+        }
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        unsafe {
+            libc::kill(self.0.id() as i32, libc::SIGINT);
+        }
+        for _ in 0..50 {
+            if self.0.try_wait().unwrap().is_some() {
+                return;
+            }
+            sleep(Duration::from_millis(20));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn binary() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+}
+fn wait_file(path: &std::path::Path) -> Value {
+    let start = Instant::now();
+    loop {
+        if let Ok(bytes) = fs::read(path)
+            && let Ok(value) = serde_json::from_slice(&bytes)
+        {
+            return value;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for {}",
+            path.display()
+        );
+        sleep(Duration::from_millis(50));
+    }
+}
+fn spawn(command: &mut Command, log: &std::path::Path) -> Process {
+    let file = File::create(log).unwrap();
+    Process(
+        command
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .spawn()
+            .unwrap(),
+    )
+}
+fn assert_video(stats: &Value, tracks: usize) {
+    assert!(
+        stats["frames"].as_u64().unwrap() > 40,
+        "no sustained video: {stats}"
+    );
+    assert!(
+        stats["rendered"].as_u64().unwrap() > 20,
+        "no presentation: {stats}"
+    );
+    assert_eq!(stats["active_sources"], tracks);
+    let renderer = stats["renderer"].as_str().unwrap().to_lowercase();
+    assert!(
+        !renderer.contains("llvmpipe") && !renderer.contains("softpipe"),
+        "native GPU required: {renderer}"
+    );
+}
+
+fn assert_bootstrap_authorization(session: &str) {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        use iroh::{Endpoint, RelayMode, endpoint::presets};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let attacker = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let path = std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap())
+            .join(format!("iroh-view/{session}.sock"));
+        let mut socket = tokio::net::UnixStream::connect(path).await.unwrap();
+        let request =
+            serde_json::to_vec(&serde_json::json!({"version":1,"client":client.id()})).unwrap();
+        socket.write_u32(request.len() as u32).await.unwrap();
+        socket.write_all(&request).await.unwrap();
+        let length = socket.read_u32().await.unwrap();
+        assert!(length < 1_048_576);
+        let mut response = vec![0; length as usize];
+        socket.read_exact(&mut response).await.unwrap();
+        let reply: Value = serde_json::from_slice(&response).unwrap();
+        let address: iroh::EndpointAddr = serde_json::from_value(reply["addr"].clone()).unwrap();
+        if let Ok(conn) = attacker.connect(address.clone(), b"iroh-view/1").await {
+            tokio::time::timeout(Duration::from_secs(3), conn.closed())
+                .await
+                .expect("unauthorized Iroh identity was not rejected");
+        }
+        let conn = client
+            .connect(address.clone(), b"iroh-view/1")
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let list = serde_json::to_vec("List").unwrap();
+        send.write_u32(list.len() as u32).await.unwrap();
+        send.write_all(&list).await.unwrap();
+        let length = recv.read_u32().await.unwrap();
+        assert!(length < 1_048_576);
+        let mut response = vec![0; length as usize];
+        recv.read_exact(&mut response).await.unwrap();
+        let sources: Value = serde_json::from_slice(&response).unwrap();
+        assert!(sources["Sources"].is_array());
+        conn.close(0u32.into(), b"authorization test");
+        if let Ok(conn) = client.connect(address, b"iroh-view/1").await {
+            tokio::time::timeout(Duration::from_secs(3), conn.closed())
+                .await
+                .expect("one-use authorization was replayed");
+        }
+        client.close().await;
+        attacker.close().await;
+    });
+}
+
+fn click_viewer() {
+    use x11_dl::xlib;
+    let found = Command::new("xdotool")
+        .args(["search", "--onlyvisible", "--class", "^IrohView$"])
+        .output()
+        .unwrap();
+    let window: u64 = String::from_utf8(found.stdout)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let x = xlib::Xlib::open().unwrap();
+    unsafe {
+        let display = (x.XOpenDisplay)(std::ptr::null());
+        assert!(!display.is_null());
+        for (kind, mask) in [
+            (xlib::ButtonPress, xlib::ButtonPressMask),
+            (xlib::ButtonRelease, xlib::ButtonReleaseMask),
+        ] {
+            let mut event: xlib::XEvent = std::mem::zeroed();
+            event.button.type_ = kind;
+            event.button.display = display;
+            event.button.window = window;
+            event.button.root = (x.XDefaultRootWindow)(display);
+            event.button.x = 20;
+            event.button.y = 20;
+            event.button.button = 1;
+            event.button.same_screen = 1;
+            assert_ne!((x.XSendEvent)(display, window, 0, mask, &mut event), 0);
+        }
+        (x.XFlush)(display);
+        (x.XCloseDisplay)(display);
+    }
+}
+
+#[test]
+#[ignore = "requires an active native Xorg display, a window manager, and xdotool; see README"]
+fn native_capture_render_input_and_source_lifecycle() {
+    let display = std::env::var("DISPLAY").expect("set DISPLAY to a native Xorg server");
+    assert!(display.starts_with(':'), "requires local Xorg");
+    let info = Command::new("xdpyinfo").output().unwrap();
+    assert!(info.status.success());
+    assert!(
+        !String::from_utf8_lossy(&info.stdout).contains("XWAYLAND"),
+        "XWayland is not native Xorg coverage"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("fixture.json");
+    let _fixture = spawn(
+        binary()
+            .args(["fixture", "--duration", "120", "--report"])
+            .arg(&report),
+        &dir.path().join("fixture.log"),
+    );
+    let fixture = wait_file(&report);
+    let window = fixture["windows"][0].as_u64().unwrap().to_string();
+    let session = format!("native-test-{}", std::process::id());
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap();
+    let _session_files =
+        SessionFiles(std::path::Path::new(&runtime).join(format!("iroh-view/{session}")));
+    let _host = spawn(
+        binary().args(["host", "--no-relay", "--session", &session]),
+        &dir.path().join("host.log"),
+    );
+    wait_file(&std::path::Path::new(&runtime).join(format!("iroh-view/{session}.json")));
+    sleep(Duration::from_millis(500));
+    assert_bootstrap_authorization(&session);
+    let list = binary()
+        .args(["sources", "--session", &session])
+        .output()
+        .unwrap();
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let monitor = list["Sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == "screen")
+        .unwrap()["title"]
+        .as_str()
+        .unwrap();
+    for (index, (selection, tracks)) in [
+        (vec!["--window", &window], 1),
+        (vec!["--app", "IrohViewFixture"], 2),
+        (vec!["--app", "IrohViewFixture", "--separate"], 2),
+        (vec!["--screen", monitor], 1),
+        (vec!["--layout"], 1),
+        (vec!["--window", &window, "--encoder", "libx264"], 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stats_path = dir.path().join(format!("stats-{index}.json"));
+        let log = dir.path().join(format!("viewer-{index}.log"));
+        let mut command = binary();
+        command
+            .args(["view", "--session", &session, "--duration", "3", "--stats"])
+            .arg(&stats_path)
+            .args(selection);
+        if index == 0 {
+            command.arg("--input");
+        }
+        let mut viewer = spawn(&mut command, &log);
+        if index == 0 {
+            sleep(Duration::from_secs(1));
+            click_viewer();
+        }
+        assert!(
+            viewer.0.wait().unwrap().success(),
+            "{}",
+            fs::read_to_string(log).unwrap()
+        );
+        let stats = wait_file(&stats_path);
+        assert_video(&stats, tracks);
+        if index == 0 {
+            assert!(
+                wait_file(&report)["buttons"].as_u64().unwrap() > 0,
+                "remote mouse click did not reach the fixture"
+            );
+            let pixel = stats["last_display_pixel"].as_array().unwrap();
+            assert!(
+                pixel[2].as_u64().unwrap() > 60 && pixel[0].as_u64().unwrap() < 40,
+                "fixture was not displayed: {pixel:?}"
+            );
+        }
+        eprintln!("native scenario {index}: {stats}");
+    }
+    let stats_path = dir.path().join("dynamic.json");
+    let mut viewer = spawn(
+        binary()
+            .args([
+                "view",
+                "--session",
+                &session,
+                "--app",
+                "IrohViewFixture",
+                "--input",
+                "--duration",
+                "8",
+                "--stats",
+            ])
+            .arg(&stats_path),
+        &dir.path().join("dynamic.log"),
+    );
+    sleep(Duration::from_secs(1));
+    let search = Command::new("xdotool")
+        .args(["search", "--onlyvisible", "--class", "^IrohView$"])
+        .output()
+        .unwrap();
+    let id = String::from_utf8(search.stdout)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(
+        Command::new("xdotool")
+            .args(["key", "--window", &id, "a"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let key_deadline = Instant::now() + Duration::from_secs(3);
+    while wait_file(&report)["keys"].as_u64().unwrap() == 0 {
+        assert!(
+            Instant::now() < key_deadline,
+            "remote key was not delivered before any focus change"
+        );
+        sleep(Duration::from_millis(20));
+    }
+    assert!(
+        Command::new("xdotool")
+            .args(["windowsize", &window, "800", "450"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let extra_report = dir.path().join("extra.json");
+    let extra = spawn(
+        binary()
+            .args([
+                "fixture",
+                "--windows",
+                "1",
+                "--duration",
+                "120",
+                "--parent",
+                &window,
+                "--report",
+            ])
+            .arg(&extra_report),
+        &dir.path().join("extra.log"),
+    );
+    wait_file(&extra_report);
+    sleep(Duration::from_secs(2));
+    drop(extra);
+    assert!(
+        viewer.0.wait().unwrap().success(),
+        "{}",
+        fs::read_to_string(dir.path().join("dynamic.log")).unwrap()
+    );
+    let stats = wait_file(&stats_path);
+    assert_video(&stats, 2);
+    assert_eq!(stats["sources_seen"].as_array().unwrap().len(), 3);
+    let fixture = wait_file(&report);
+    assert!(
+        fixture["keys"].as_u64().unwrap() > 0,
+        "remote key was not delivered: {fixture}"
+    );
+    eprintln!("native lifecycle and input: {stats}");
+}

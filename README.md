@@ -1,0 +1,121 @@
+# iroh-view
+
+Linux X11 window, application, monitor, and desktop streaming over Iroh. All project-owned runtime code is Rust. FFmpeg, Opus, PulseAudio, X11, and OpenGL are native libraries accessed through Rust bindings or Rust FFI; this is not a pure-Rust codec or graphics stack.
+
+**Working prototype, not yet a Sunshine/Moonlight performance replacement.** Hardware encoding/decoding works, but the current capture and presentation paths still copy frames through CPU memory. Wayland is future work.
+
+## Build and run
+
+Requires Rust/Cargo, a C toolchain and libclang for generated FFmpeg bindings, pkg-config, FFmpeg development libraries, libopus, libpulse, libX11, libXext, libXcomposite, and OpenGL. The runtime also uses libXrandr and libXtst. Tested with Rust 1.99, FFmpeg 9, Mesa Intel VAAPI, and native Xorg on Linux x86-64.
+
+```sh
+cargo build --release
+cargo install --path . --locked
+```
+
+Run the host **inside the graphical session being shared**, as its ordinary user:
+
+```sh
+iroh-view host
+```
+
+The host defaults to a session name derived from `DISPLAY`, such as `x11-0`. An explicit name is useful with multiple desktops:
+
+```sh
+iroh-view host --session desktop
+```
+
+| # | Connection | Example |
+|---|---|---|
+| 1 | Local, same user and X11 session | `iroh-view sources local --session desktop` |
+| 2 | OpenSSH authentication | `iroh-view sources ssh:alice@host --session desktop` |
+| 3 | OpenSSH through iroh-ssh | `iroh-view sources iroh-ssh:alice@ENDPOINT_ID --session desktop` |
+
+For remote connections, install this binary on both machines and run the host in the remote desktop first. `--remote-binary /absolute/path/to/iroh-view` selects the remote executable. If exactly one desktop is published, remote clients can omit `--session`. OpenSSH configuration, SSH agents, authorized keys, and host-key checking apply normally. Additional settings can be passed with repeatable `--ssh-option`, for example `--ssh-option Port=2222`.
+
+```sh
+# List IDs, app classes, and monitor names.
+iroh-view sources ssh:alice@host
+
+# One window, with keyboard and pointer forwarding enabled.
+iroh-view view ssh:alice@host --window 0x400002 --input
+
+# All mapped windows of an app in a shared canvas; follow new windows/dialogs.
+iroh-view view ssh:alice@host --app Firefox
+
+# Each source gets its own local viewer window.
+iroh-view view ssh:alice@host --app Firefox --separate
+
+# A monitor, or the whole X11 screen containing the monitor layout.
+iroh-view view ssh:alice@host --screen DP-1
+iroh-view view ssh:alice@host --layout --audio --input
+
+# Local mirroring uses the same Iroh media path.
+iroh-view view local --app Firefox
+```
+
+`--app` matches `WM_CLASS` case-insensitively and includes windows linked by `WM_TRANSIENT_FOR`. It follows mapped windows, source geometry, and stacking changes every 250 ms. Minimized/unmapped windows are excluded. Apps that omit both class and transient relationships cannot be grouped reliably. Separate viewers display the remote windows; dragging or resizing a viewer does not reposition or resize the remote app. Closing any viewer window ends that connection.
+
+Input is opt-in. XTest injects into the remote desktop, so keyboard focus and the pointer are shared with anyone using that session. A window receiving input is raised to keep pointer events from hitting an occluding window. Local mirroring with input can move focus away from the viewer. Full-layout local mirroring can include the viewer itself.
+
+## Transport and authentication
+
+```mermaid
+flowchart LR
+    C[Rust viewer] -->|local Unix socket or SSH command| B[Session bootstrap]
+    B -->|authorize fresh client Iroh identity for 30 seconds| H[Rust host]
+    C <-->|Iroh QUIC: reliable control + video/audio datagrams| H
+```
+
+1. The graphical host publishes a private Unix socket under `$XDG_RUNTIME_DIR/iroh-view`. The runtime directory must be owned by the user and inaccessible to other users. Both ends check Unix peer credentials.
+2. Local clients also check that the published X11 display and root match their current session. There is no additional password or pairing prompt; OS credentials and X11 access provide the identity boundary.
+3. Remote clients execute `iroh-view bootstrap` through the real OpenSSH client. For `iroh-ssh:`, OpenSSH uses `iroh-ssh proxy` as its proxy command. The bootstrap helper reaches the already-running graphical agent without needing a remote `DISPLAY` or an Xauthority transfer.
+4. The bootstrap authorizes the client's fresh Iroh public identity once, for 30 seconds, and returns the server's Iroh address through the authenticated channel. An Iroh connection without that authorization is rejected. No reusable bearer ticket or new account database is introduced.
+5. Video and audio then travel directly over Iroh, independently of the SSH connection. Iroh uses a direct path when available and may use a relay otherwise. Pass `--no-relay` to **both host and viewer** to require direct connectivity. Local viewers always disable relays.
+
+SSH here authenticates the session and bootstrap; it is not a fallback media tunnel. If Iroh connectivity fails, the stream fails even if SSH works. The host is a per-user desktop agent, not a privileged daemon.
+
+## Media implementation and performance
+
+| # | Stage | Current implementation |
+|---|---|---|
+| 1 | Capture | XComposite named pixmaps for windows; MIT-SHM reads for windows, monitors, and the root layout. 8-bit TrueColor, little-endian pixels. Odd dimensions are rounded down for H.264. |
+| 2 | Encode | In-process FFmpeg. `auto` tries VAAPI, NVENC, then libx264. No B frames, short GOP, low-delay settings, keyframe requests after loss. |
+| 3 | Transport | Reliable framed control messages and fragmented, unreliable QUIC datagrams. Bounded queues and reassembly, expiry of incomplete frames, rejection of stale packets. |
+| 4 | Decode | In-process H.264, VAAPI when available with software fallback. GPU frames are currently downloaded for presentation. |
+| 5 | Presentation | OpenGL texture upload and rendering; grouped canvas or separate X11 windows. Vsync blocking is disabled where supported. |
+| 6 | Audio | Optional 48 kHz stereo Opus with 10 ms packets, using PulseAudio or PipeWire's PulseAudio server. Captures the desktop monitor, not per-app audio. |
+
+The default is 60 fps and 12,000 kbit/s **per active window/track**. Change these with `--fps`, `--bitrate`, and `--encoder auto|h264_vaapi|h264_nvenc|libx264`. There is no adaptive bitrate or forward error correction yet. On a congested path, dependent frames are discarded until a keyframe arrives; sending queues are bounded to avoid accumulating old video. Many app windows multiply encoder sessions and bandwidth.
+
+Use `IROH_VIEW_AUDIO_SOURCE=some_sink.monitor` on the host to select an audio source. Standard PulseAudio environment settings such as `PULSE_SINK` select viewer playback. Audio is off by default, including for local mirrors where feedback would otherwise be possible.
+
+For measurements:
+
+```sh
+iroh-view view ssh:alice@host --window 0x400002 \
+  --fps 60 --duration 15 --stats run.json
+```
+
+Statistics include decoded frames, render passes, decoder work time, recovery requests, actual encoder/decoder selection, OpenGL renderer, and the selected Iroh path and its RTT at exit. `frames / seconds` aggregates all active video tracks; it is not fps per window. Render passes can include redraws. Decoder work time and transport RTT are not capture-to-display or input-to-photon latency. Set `IROH_VIEW_TRACE=1` for capture/X11/reassembly diagnostics.
+
+Native same-machine testing on an Intel UHD GPU demonstrated approximately 59 fps per 640×360 window for two simultaneous tracks. Single-window streams also passed through SSH and iroh-ssh bootstrap. This establishes working media and authentication paths, **not LAN/WAN latency or parity with Sunshine/Moonlight**. See [validation.md](validation.md) for the exact tested scope.
+
+The next performance work is DMA-BUF/DRI3 capture, GPU color conversion and encoder imports, direct GPU-frame presentation, pacing and bitrate adaptation, then benchmarks on two machines against Sunshine/Moonlight. Those changes preserve the SSH bootstrap and Iroh protocol structure. Remote cursor shapes, clipboard, HDR, per-app audio, and Wayland capture/input are not implemented. The host currently shares one X11 screen's monitor layout; multiple independent X screens require separate host sessions.
+
+## Verification
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all --check
+```
+
+The real desktop test is opt-in because it opens windows and injects a test key into its own fixture. Use an **active native Xorg display with a window manager**, Xauthority access, `xdpyinfo`, and `xdotool`:
+
+```sh
+DISPLAY=:0 XAUTHORITY=/path/to/authorized/cookie \
+  cargo test --test native -- --ignored --nocapture
+```
+
+It checks displayed fixture pixels, hardware OpenGL, all selection/presentation modes, software encoding fallback, transient-dialog addition/removal, resizing, keyboard and mouse delivery, unauthorized Iroh identity rejection, and one-use authorization. XWayland is rejected and a software OpenGL renderer fails the test. It does not switch VTs, grant device permissions, or start a window manager for you. Unit tests cover datagram reassembly and a real codec round trip. Temporary session processes and files are cleaned up by the test.

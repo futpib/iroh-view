@@ -1,0 +1,380 @@
+use crate::{audio, codec::Encoder, connection, protocol::*, x11};
+use anyhow::{Context, Result, ensure};
+use iroh::{EndpointId, endpoint::Connection};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{File, OpenOptions},
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::UnixListener,
+    sync::{Semaphore, mpsc},
+};
+
+type Grants = Arc<Mutex<HashMap<EndpointId, Instant>>>;
+struct Published {
+    socket: PathBuf,
+    info: PathBuf,
+    _lock: File,
+}
+impl Drop for Published {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_file(&self.info);
+    }
+}
+struct Stop(Arc<AtomicBool>);
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+struct ConnectionGuard(Connection);
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.close(0u32.into(), b"session ended");
+    }
+}
+struct ReaderGuard(tokio::task::JoinHandle<()>);
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
+    let display = x11::Display::open()?;
+    let name = session.unwrap_or(connection::session_name()?);
+    connection::validate_session(&name)?;
+    let dir = connection::runtime_dir()?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!("{name}.lock")))?;
+    ensure!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+        "session already published"
+    );
+    let socket = connection::socket_path(&name)?;
+    if socket.exists() {
+        std::fs::remove_file(&socket)?;
+    }
+    let listener = UnixListener::bind(&socket)?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let info = dir.join(format!("{name}.json"));
+    std::fs::write(
+        &info,
+        serde_json::to_vec(&connection::SessionInfo {
+            name: name.clone(),
+            display: display.name(),
+            root: display.root(),
+        })?,
+    )?;
+    let _published = Published {
+        socket,
+        info,
+        _lock: lock,
+    };
+    drop(display);
+    let endpoint = connection::endpoint(no_relay).await?;
+    if !no_relay {
+        let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.online()).await;
+    }
+    let grants: Grants = Arc::default();
+    let limit = Arc::new(Semaphore::new(8));
+    eprintln!("Publishing session {name}; endpoint {}", endpoint.id());
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = terminate.recv() => break,
+            accept = listener.accept() => {
+                let (mut socket, _) = accept?;
+                if socket.peer_cred()?.uid() != unsafe { libc::geteuid() } { continue; }
+                let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
+                let grants = grants.clone(); let endpoint = endpoint.clone(); let name = name.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let result: Result<()> = async {
+                        let request: BootstrapRequest = tokio::time::timeout(Duration::from_secs(5), read_message(&mut socket)).await??;
+                        ensure!(request.version == VERSION, "incompatible protocol");
+                        {
+                            let mut grants = grants.lock().unwrap(); grants.retain(|_, t| t.elapsed() < Duration::from_secs(30));
+                            ensure!(grants.len() < 64, "too many pending authorizations");
+                            grants.insert(request.client, Instant::now());
+                        }
+                        write_message(&mut socket, &BootstrapReply { version: VERSION, addr: endpoint.addr(), session: name }).await
+                    }.await;
+                    if let Err(e) = result { eprintln!("bootstrap: {e:#}"); }
+                });
+            }
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break };
+                let Ok(permit) = limit.clone().try_acquire_owned() else { incoming.refuse(); continue };
+                let grants = grants.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let result: Result<()> = async {
+                        let conn = tokio::time::timeout(Duration::from_secs(10), incoming).await??;
+                        let authorized = grants.lock().unwrap().remove(&conn.remote_id()).is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+                        if !authorized { conn.close(1u32.into(), b"SSH or local bootstrap required"); return Ok(()); }
+                        serve(conn).await
+                    }.await;
+                    if let Err(e) = result { eprintln!("client: {e:#}"); }
+                });
+            }
+        }
+    }
+    endpoint.close().await;
+    Ok(())
+}
+
+enum Output {
+    Control(ServerMessage),
+    Frame(MediaFrame),
+}
+struct Track {
+    source: Source,
+    capture: x11::Capture,
+    encoder: Encoder,
+    key: bool,
+    capture_failures: u32,
+}
+
+fn capture(
+    request: StreamRequest,
+    tx: mpsc::Sender<Output>,
+    commands: std::sync::mpsc::Receiver<ClientMessage>,
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
+    let display = x11::Display::open()?;
+    let mut input = if request.input {
+        Some(x11::InputSink::new()?)
+    } else {
+        None
+    };
+    let mut tracks: HashMap<u64, Track> = HashMap::new();
+    let mut sequences: HashMap<u64, u64> = HashMap::new();
+    let mut sources = Vec::new();
+    let mut initialized = false;
+    let mut refresh = Instant::now() - Duration::from_secs(1);
+    let period = Duration::from_secs_f64(1.0 / request.fps as f64);
+    while !stop.load(Ordering::Relaxed) {
+        let start = Instant::now();
+        if refresh.elapsed() >= Duration::from_millis(250) {
+            let selected = display.select(&request.selection)?;
+            ensure!(
+                initialized
+                    || !selected.is_empty()
+                    || matches!(request.selection, Selection::App(_)),
+                "selected window or monitor does not exist"
+            );
+            if !initialized || selected != sources {
+                initialized = true;
+                if sources
+                    .iter()
+                    .any(|old| !selected.iter().any(|new| new.id == old.id))
+                    && let Some(input) = &mut input
+                {
+                    input.apply(&Input::ReleaseAll, &[]);
+                }
+                tx.blocking_send(Output::Control(ServerMessage::Sources(selected.clone())))?;
+                let ids: HashSet<_> = selected.iter().map(|s| s.id).collect();
+                tracks.retain(|id, _| ids.contains(id));
+                for source in &selected {
+                    if tracks.get(&source.id).is_some_and(|t| {
+                        t.source.width != source.width || t.source.height != source.height
+                    }) {
+                        tracks.remove(&source.id);
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        tracks.entry(source.id)
+                    {
+                        let capture = x11::Capture::new(source)?;
+                        let encoder = Encoder::new(
+                            source.width,
+                            source.height,
+                            request.fps,
+                            request.bitrate,
+                            &request.encoder,
+                        )?;
+                        tx.blocking_send(Output::Control(ServerMessage::Encoder {
+                            source: source.id,
+                            name: encoder.name.clone(),
+                            capture: "XComposite/MIT-SHM (CPU copy)".into(),
+                        }))?;
+                        entry.insert(Track {
+                            source: source.clone(),
+                            capture,
+                            encoder,
+                            key: true,
+                            capture_failures: 0,
+                        });
+                    }
+                }
+                sources = selected;
+            }
+            refresh = Instant::now();
+        }
+        for command in commands.try_iter() {
+            match command {
+                ClientMessage::Keyframe(id) => {
+                    if let Some(t) = tracks.get_mut(&id) {
+                        t.key = true;
+                    }
+                }
+                ClientMessage::Input(event) => {
+                    if let Some(input) = &mut input {
+                        input.apply(&event, &sources);
+                    }
+                }
+                ClientMessage::Stop => return Ok(()),
+                _ => (),
+            }
+        }
+        for (id, track) in &mut tracks {
+            let frame = match track.capture.frame() {
+                Ok(f) => f,
+                Err(e) => {
+                    track.capture_failures += 1;
+                    ensure!(
+                        track.capture_failures < request.fps.max(10),
+                        "capture {} failed repeatedly: {e:#}",
+                        track.source.title
+                    );
+                    if std::env::var_os("IROH_VIEW_TRACE").is_some() {
+                        eprintln!("capture {id}: {e:#}");
+                    }
+                    refresh = Instant::now() - Duration::from_secs(1);
+                    continue;
+                }
+            };
+            track.capture_failures = 0;
+            let packets = track.encoder.encode(frame, track.key)?;
+            if std::env::var_os("IROH_VIEW_TRACE").is_some()
+                && sequences.get(id).copied().unwrap_or(0) < 3
+            {
+                eprintln!("encoded {id}: {} packets", packets.len());
+            }
+            track.key = false;
+            for (key, data) in packets {
+                let sequence = sequences.entry(*id).or_default();
+                *sequence += 1;
+                let frame = MediaFrame {
+                    source: *id,
+                    sequence: *sequence,
+                    key,
+                    data,
+                };
+                if tx.try_send(Output::Frame(frame)).is_err() {
+                    track.key = true;
+                }
+            }
+        }
+        std::thread::sleep(period.saturating_sub(start.elapsed()));
+    }
+    Ok(())
+}
+
+async fn serve(conn: Connection) -> Result<()> {
+    let _connection = ConnectionGuard(conn.clone());
+    let (mut send, mut recv) =
+        tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await??;
+    let first = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_message::<_, ClientMessage>(&mut recv),
+    )
+    .await??;
+    let request = match first {
+        ClientMessage::List => {
+            let sources = tokio::task::spawn_blocking(|| x11::Display::open()?.sources()).await??;
+            write_message(&mut send, &ServerMessage::Sources(sources)).await?;
+            send.finish()?;
+            let _ = tokio::time::timeout(Duration::from_secs(3), send.stopped()).await;
+            return Ok(());
+        }
+        ClientMessage::Subscribe(request) => request,
+        _ => anyhow::bail!("expected list or subscribe"),
+    };
+    request.validate()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stop = Stop(stop.clone());
+    let (tx, mut rx) = mpsc::channel(8);
+    let (commands, command_rx) = std::sync::mpsc::sync_channel(256);
+    if request.audio {
+        let tx = tx.clone();
+        let stop = stop.clone();
+        std::thread::Builder::new()
+            .name("audio-capture".into())
+            .spawn(move || {
+                let result: Result<()> = (|| {
+                    let mut audio = audio::Capture::new()?;
+                    while !stop.load(Ordering::Relaxed) {
+                        let frame = audio.frame()?;
+                        let _ = tx.try_send(Output::Frame(frame));
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    let _ = tx.blocking_send(Output::Control(ServerMessage::Error(format!(
+                        "audio: {e:#}"
+                    ))));
+                }
+            })?;
+    }
+    let worker_stop = stop.clone();
+    std::thread::Builder::new()
+        .name("video-capture".into())
+        .spawn(move || {
+            if let Err(e) = capture(request, tx.clone(), command_rx, worker_stop) {
+                let _ = tx.blocking_send(Output::Control(ServerMessage::Error(format!(
+                    "capture: {e:#}"
+                ))));
+            }
+        })?;
+    let (control_tx, mut control_rx) = mpsc::channel(32);
+    let reader = ReaderGuard(tokio::spawn(async move {
+        while let Ok(message) = read_message::<_, ClientMessage>(&mut recv).await {
+            if control_tx.send(message).await.is_err() {
+                break;
+            }
+        }
+    }));
+    loop {
+        tokio::select! {
+            message = control_rx.recv() => {
+                let Some(message) = message else { break };
+                if matches!(message, ClientMessage::Stop) { break; }
+                // A client flooding input cannot grow the capture queue without bound.
+                if commands.try_send(message).is_err() { anyhow::bail!("input queue overflow"); }
+            }
+            output = rx.recv() => {
+                let Some(output) = output else { break };
+                match output {
+                    Output::Control(message) => write_message(&mut send, &message).await?,
+                    Output::Frame(frame) => {
+                        let mtu = conn.max_datagram_size().context("peer does not support datagrams")?;
+                        let packets = fragments(&frame, mtu)?;
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+                        for packet in packets {
+                            match tokio::time::timeout_at(deadline, conn.send_datagram_wait(packet)).await {
+                                Ok(result) => result?,
+                                Err(_) => { let _ = commands.try_send(ClientMessage::Keyframe(frame.source)); break; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop(reader);
+    conn.close(0u32.into(), b"stream ended");
+    Ok(())
+}

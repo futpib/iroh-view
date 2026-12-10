@@ -38,7 +38,7 @@ Audio was checked with two temporary null sinks, without playback through the ho
 
 The original VT was restored after each graphics run. Temporary Openbox, streaming, SSH, and iroh-ssh processes were stopped; temporary SSH keys and audio devices were removed. Input used XTest, so no `/dev/uinput` permission change was needed.
 
-## Still unverified or unimplemented
+## Unverified or unimplemented at the initial prototype
 
 - Two physical machines, real LAN/WAN loss and congestion, NAT traversal, and relay fallback.
 - Input-to-photon/capture-to-display latency and a matched Sunshine/Moonlight comparison.

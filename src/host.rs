@@ -207,6 +207,11 @@ enum InputCommand {
     Event(Input),
 }
 
+enum CaptureCommand {
+    Keyframe(u64),
+    Bitrate(u32),
+}
+
 fn input(commands: std::sync::mpsc::Receiver<InputCommand>, stop: Arc<AtomicBool>) -> Result<()> {
     let mut sink = x11::InputSink::new()?;
     let mut sources: Vec<Source> = Vec::new();
@@ -232,7 +237,7 @@ fn input(commands: std::sync::mpsc::Receiver<InputCommand>, stop: Arc<AtomicBool
 fn capture(
     request: StreamRequest,
     tx: mpsc::Sender<Output>,
-    commands: std::sync::mpsc::Receiver<ClientMessage>,
+    commands: std::sync::mpsc::Receiver<CaptureCommand>,
     stop: Arc<AtomicBool>,
     input: Option<std::sync::mpsc::SyncSender<InputCommand>>,
 ) -> Result<()> {
@@ -241,6 +246,7 @@ fn capture(
     let mut sequences: HashMap<u64, u64> = HashMap::new();
     let mut sources = Vec::new();
     let mut initialized = false;
+    let mut bitrate = request.bitrate;
     let mut measured = Instant::now();
     let mut refresh = Instant::now() - Duration::from_secs(1);
     let period = Duration::from_secs_f64(1.0 / request.fps as f64);
@@ -275,7 +281,7 @@ fn capture(
                             source.width,
                             source.height,
                             request.fps,
-                            request.bitrate,
+                            bitrate,
                             &request.encoder,
                             request.qp,
                         )?;
@@ -285,6 +291,7 @@ fn capture(
                             name: encoder.name.clone(),
                             capture: capture.name().into(),
                             qp: encoder.qp,
+                            adaptive_bitrate: request.adaptive_bitrate,
                         }))?;
                         entry.insert(Track {
                             source: source.clone(),
@@ -304,13 +311,37 @@ fn capture(
         }
         for command in commands.try_iter() {
             match command {
-                ClientMessage::Keyframe(id) => {
+                CaptureCommand::Keyframe(id) => {
                     if let Some(t) = tracks.get_mut(&id) {
                         t.key = true;
                     }
                 }
-                ClientMessage::Stop => return Ok(()),
-                _ => (),
+                CaptureCommand::Bitrate(next) => {
+                    if !request.adaptive_bitrate || next == bitrate {
+                        continue;
+                    }
+                    bitrate = next;
+                    for track in tracks.values_mut() {
+                        let encoder = Encoder::new(
+                            track.source.width,
+                            track.source.height,
+                            request.fps,
+                            bitrate,
+                            &request.encoder,
+                            None,
+                        )?;
+                        track.capture = x11::Capture::new(&track.source, encoder.gpu_conversion())?;
+                        track.encoder = encoder;
+                        track.key = true;
+                        tx.blocking_send(Output::Control(ServerMessage::Encoder {
+                            source: track.source.id,
+                            name: track.encoder.name.clone(),
+                            capture: track.capture.name().into(),
+                            qp: None,
+                            adaptive_bitrate: true,
+                        }))?;
+                    }
+                }
             }
         }
         for (id, track) in &mut tracks {
@@ -350,6 +381,7 @@ fn capture(
                     name: track.encoder.name.clone(),
                     capture: track.capture.name().into(),
                     qp: track.encoder.qp,
+                    adaptive_bitrate: request.adaptive_bitrate,
                 }))?;
             }
             let packets = track.encoder.encode(frame, track.key)?;
@@ -383,6 +415,7 @@ fn capture(
                     gpu_conversion: t.encoder.gpu_conversion(),
                     qp: t.encoder.qp,
                     low_power: t.encoder.low_power,
+                    bitrate_kbps: t.encoder.qp.is_none().then_some(t.encoder.bitrate),
                     capture_backend: t.capture.name().into(),
                     capture: t.capture_time.summary(),
                     encode: t.encode_time.summary(),
@@ -428,6 +461,9 @@ async fn serve(conn: Connection) -> Result<()> {
         _ => anyhow::bail!("expected list or subscribe"),
     };
     request.validate()?;
+    let adaptive = request.adaptive_bitrate;
+    let requested_bitrate = request.bitrate;
+    let audio_requested = request.audio;
     let stop = Arc::new(AtomicBool::new(false));
     let _stop = Stop(stop.clone());
     let (tx, mut rx) = mpsc::channel(8);
@@ -500,20 +536,56 @@ async fn serve(conn: Connection) -> Result<()> {
         }
     }));
     let mut delivery: HashMap<u64, Delivery> = HashMap::new();
+    let mut active_tracks = 0;
+    let mut path_id = None;
+    let mut controller = None;
+    if adaptive && let Some(path) = conn.paths().iter().find(|p| p.is_selected()) {
+        path_id = Some(path.id());
+        controller = Some(crate::rate::Controller::new(requested_bitrate, path.rtt()));
+    }
+    let mut sampled = Instant::now();
+    let mut sent_bytes = conn.stats().udp_tx.bytes;
+    let mut previous_timeouts = 0;
+    let mut timeout_count = 0;
+    let mut rate_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
+    rate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _ = rate_tick.tick(), if adaptive => {
+                let now = Instant::now();
+                let bytes = conn.stats().udp_tx.bytes;
+                let transmitted = ((bytes.saturating_sub(sent_bytes) as f64 * 8.0 / sampled.elapsed().as_secs_f64() / 1000.0) as u64).min(u32::MAX as u64) as u32;
+                if let Some(path) = conn.paths().iter().find(|p| p.is_selected()) {
+                    let control = controller.get_or_insert_with(|| crate::rate::Controller::new(requested_bitrate, path.rtt()));
+                    if path_id != Some(path.id()) { control.reset_path(path.rtt()); path_id = Some(path.id()); }
+                    if let Some(bitrate) = control.sample(path.rtt(), transmitted, timeout_count > previous_timeouts, active_tracks, audio_requested) {
+                        commands.try_send(CaptureCommand::Bitrate(bitrate)).context("capture command queue unavailable")?;
+                        eprintln!("adjusting video bitrate to {bitrate} kbit/s per track; RTT {:.1} ms, sent {transmitted} kbit/s, backpressure {}", path.rtt().as_secs_f64() * 1000.0, timeout_count > previous_timeouts);
+                    }
+                }
+                sampled = now;
+                sent_bytes = bytes;
+                previous_timeouts = timeout_count;
+            }
             message = control_rx.recv() => {
                 let Some(message) = message else { break };
                 if matches!(message, ClientMessage::Stop) { break; }
-                // A client flooding input cannot grow the capture queue without bound.
-                if commands.try_send(message).is_err() { anyhow::bail!("input queue overflow"); }
+                if let ClientMessage::Keyframe(source) = message {
+                    commands.try_send(CaptureCommand::Keyframe(source)).context("capture command queue unavailable")?;
+                }
             }
             output = rx.recv() => {
                 let Some(output) = output else { break };
                 match output {
                     Output::Control(mut message) => {
                         match &mut message {
-                            ServerMessage::Sources(sources) => delivery.retain(|id, _| *id == 0 || sources.iter().any(|s| s.id == *id)),
+                            ServerMessage::Sources(sources) => {
+                                active_tracks = sources.len();
+                                delivery.retain(|id, _| *id == 0 || sources.iter().any(|s| s.id == *id));
+                            }
                             ServerMessage::Performance(metrics) => {
                                 for timing in metrics {
                                     if let Some(sent) = delivery.get(&timing.source) {
@@ -534,7 +606,7 @@ async fn serve(conn: Connection) -> Result<()> {
                         let now = Instant::now();
                         let Some(deadline) = state.deadline(&frame, captured, now) else {
                             if state.request_recovery(frame.source, now) {
-                                let _ = commands.try_send(ClientMessage::Keyframe(frame.source));
+                                let _ = commands.try_send(CaptureCommand::Keyframe(frame.source));
                             }
                             continue;
                         };
@@ -557,9 +629,10 @@ async fn serve(conn: Connection) -> Result<()> {
                             state.delivered(frame.key);
                         } else {
                             state.timeouts += 1;
+                            timeout_count += 1;
                             state.waiting = frame.source != 0;
                             if state.request_recovery(frame.source, Instant::now()) {
-                                let _ = commands.try_send(ClientMessage::Keyframe(frame.source));
+                                let _ = commands.try_send(CaptureCommand::Keyframe(frame.source));
                             }
                         }
                     }

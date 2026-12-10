@@ -6,6 +6,7 @@ mod graphics;
 mod host;
 mod metrics;
 mod protocol;
+mod rate;
 mod viewer;
 mod x11;
 
@@ -58,6 +59,9 @@ enum Command {
         /// Target kbit/s per active video track.
         #[arg(long, default_value_t = 12000)]
         bitrate: u32,
+        /// Reduce bitrate during congestion and recover up to the requested target.
+        #[arg(long, conflicts_with = "qp")]
+        adaptive_bitrate: bool,
         /// Use a fixed H264 quantizer (0..51; lower means higher quality) without a bitrate cap.
         #[arg(long, conflicts_with = "bitrate")]
         qp: Option<u8>,
@@ -117,6 +121,7 @@ async fn main() -> Result<()> {
             separate,
             fps,
             bitrate,
+            adaptive_bitrate,
             qp,
             encoder,
             audio,
@@ -145,6 +150,7 @@ async fn main() -> Result<()> {
                 selection,
                 fps,
                 bitrate,
+                adaptive_bitrate,
                 qp,
                 encoder,
                 audio,

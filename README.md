@@ -88,7 +88,9 @@ SSH here authenticates the session and bootstrap; it is not a fallback media tun
 | 5 | Presentation | EGL/OpenGL imports VAAPI NV12 planes and converts YUV in a shader. CPU RGBA upload and GLX remain fallbacks. Grouped canvas and separate X11 windows are supported; vsync blocking is disabled where supported. |
 | 6 | Audio | Optional 48 kHz stereo Opus with 10 ms packets, using PulseAudio or PipeWire's PulseAudio server. Captures the desktop monitor, not per-app audio. |
 
-The default is 60 fps and 12,000 kbit/s **per active window/track**. Change these with `--fps`, `--bitrate`, and `--encoder auto|h264_vaapi|h264_nvenc|libx264`. There is no adaptive bitrate or forward error correction yet. On a congested path, dependent frames are discarded until a keyframe arrives; sending queues are bounded to avoid accumulating old video. Many app windows multiply encoder sessions and bandwidth.
+The default is 60 fps and 12,000 kbit/s **per active window/track**. Change these with `--fps`, `--bitrate`, and `--encoder auto|h264_vaapi|h264_nvenc|libx264`. On a congested path, dependent frames are discarded until a keyframe arrives; sending queues are bounded to avoid accumulating old video. Many app windows multiply encoder sessions and bandwidth. Forward error correction is not implemented yet.
+
+`--adaptive-bitrate` optionally reduces video bitrate when send buffers block or Iroh's RTT rises, and increases it cautiously after quiet intervals, up to `--bitrate`. It shares the estimated budget across active windows and leaves some room for audio and packet overhead. The tradeoff is lower image quality when bandwidth is constrained. Changes recreate each encoder and start a fresh keyframe; there can be a brief interruption. `host_timing[].bitrate_kbps` reports the current target. This is an initial controller, not a bandwidth or latency guarantee. It cannot be combined with `--qp`, and requires an updated host.
 
 The sender stops submitting a frame to Iroh after 50 ms from the start of capture, with at most 20 ms spent waiting for datagram buffer space. Expired or partially submitted video triggers keyframe recovery; dependent video is skipped in the meantime. This limits application backlog, not Iroh's internal buffers, network queues, or end-to-end latency. `capture_to_send`, `datagram_enqueue`, `expired_frames`, `send_timeouts`, and `dependent_drops` in host timings expose that behavior.
 
@@ -105,6 +107,8 @@ iroh-view view ssh:alice@host --window 0x400002 \
 
 Statistics include decoded frames, render passes, recovery requests, actual encoder/decoder selection, OpenGL renderer, and the selected Iroh path and its RTT at exit. Capture, color conversion, hardware upload, codec, decode, import/upload, and presentation timings expose their mean and recent p50/p95 values. `gpu_frames`, `copied_frames`, and `presentation_drops` show which presentation path actually ran. `frames / seconds` aggregates all active video tracks; it is not fps per window. Render passes can include redraws. These timings and transport RTT are not capture-to-display or input-to-photon latency. Set `IROH_VIEW_TRACE=1` for capture/X11/reassembly diagnostics.
 
+With adaptive bitrate, the encoder's conversion/import/codec counters restart when the encoder is recreated. Capture, total encode-path, and sender counters continue for the source's lifetime. `IROH_VIEW_NATIVE_ADAPTIVE=1` runs the native suite with adaptation enabled; use it separately from `IROH_VIEW_NATIVE_QP`.
+
 For controlled comparisons or driver troubleshooting, set `IROH_VIEW_GPU_IMPORT=0` on the viewer to use CPU copies, or `IROH_VIEW_RENDERER=glx` to force the legacy GLX context. Automatic EGL/import failures also select a fallback. Exported frame references are retained until GL completion fences signal, so the decoder cannot overwrite a surface still being presented.
 
 Set `IROH_VIEW_GPU_CONVERT=0` on the host to force CPU color conversion. Otherwise VAAPI uses its video processing engine for BGRA-to-NV12 conversion when supported. `host_timing[].gpu_conversion` reports the active path. GPU conversion submission is asynchronous, so compare total `encode` time rather than just `color_convert` time.
@@ -113,7 +117,7 @@ Set `IROH_VIEW_GPU_CAPTURE=0` on the host to force MIT-SHM capture. GPU capture 
 
 Native same-machine testing on an Intel UHD GPU demonstrated approximately 59 fps per 640×360 window for two simultaneous tracks. Single-window streams also passed through SSH and iroh-ssh bootstrap. This establishes working media and authentication paths, **not LAN/WAN latency or parity with Sunshine/Moonlight**. See [validation.md](validation.md) for the exact tested scope.
 
-The next performance work is pacing and bitrate adaptation, then benchmarks on two machines against Sunshine/Moonlight. [Performance measurements](performance.md) track improvements against the initial prototype. Those changes preserve the SSH bootstrap and Iroh protocol structure. Remote cursor shapes, clipboard, HDR, per-app audio, and Wayland capture/input are not implemented. The host currently shares one X11 screen's monitor layout; multiple independent X screens require separate host sessions.
+The next performance work is packet-loss recovery, pacing, and benchmarks on two machines against Sunshine/Moonlight. [Performance measurements](performance.md) track improvements against the initial prototype. Those changes preserve the SSH bootstrap and Iroh protocol structure. Remote cursor shapes, clipboard, HDR, per-app audio, and Wayland capture/input are not implemented. The host currently shares one X11 screen's monitor layout; multiple independent X screens require separate host sessions.
 
 ## Verification
 

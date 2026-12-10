@@ -56,6 +56,8 @@ pub struct HostTiming {
     #[serde(default)]
     pub low_power: bool,
     #[serde(default)]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default)]
     pub gpu_conversion: bool,
     #[serde(default)]
     pub capture_backend: String,

@@ -74,10 +74,6 @@ At QP 28, the same 15-second 1080p60 layout test decoded 893 frames (59.5 fps) w
 
 The native feature suite passed with QP 28, the low-power engine, GPU capture/conversion, and GPU presentation required. A second complete run passed with the default bitrate mode and CPU capture/conversion plus GLX presentation forced. Its 1 fps input regression observed key delivery after 46 ms. Real libx264 round trips cover both bitrate and QP modes, including forced keyframes; eight unit tests, Clippy, and formatting passed. NVENC CQP is implemented but unverified on this host.
 
-## Remaining verification and work
-
-Bounded latency under load, transport loss recovery and congestion behavior, long-running multi-window stress, actual LAN/WAN tests, and a matched Sunshine/Moonlight comparison remain outstanding. The existing Sunshine service on the host is not changed by these tests. No two-machine or physical-display latency conclusion follows from these figures.
-
 ## Sender deadlines and constrained-network measurements
 
 The sender now gives each frame a deadline measured from capture start. Frames older than 50 ms are discarded; datagram-buffer waits are additionally limited to 20 ms. Partial submissions and expired video trigger keyframe recovery, and queued dependent frames are skipped until a fresh keyframe is submitted. Audio expiry does not generate video recovery requests. New host metrics report capture-to-send age, datagram enqueue time, expiry, timeouts, and dependent-frame drops. These deadlines do not cancel datagrams already inside Iroh or bound network/receiver delay; scheduler delays can also overrun a timeout.
@@ -89,6 +85,7 @@ A native Xorg window was streamed over Iroh between the host network namespace a
 | 1 | 20 Mbit/s, previous sender | 59.5 | 0 | 15.7 ms |
 | 2 | 8 Mbit/s, previous sender | 7.1 | 24 | 513.7 ms |
 | 3 | 8 Mbit/s, capture deadlines and dependency skipping | 21.7 | 13 | 411.1 ms |
+| 4 | 20 Mbit/s, capture deadlines and dependency skipping | 59.5 | 0 | 16.7 ms |
 
 The constrained run improved throughput but still has unacceptable queueing. It recorded 273 send timeouts and skipped 314 dependent frames. Capture-to-send age stayed below 12.3 ms, so this particular run primarily exercised partial-send recovery, not the 50 ms expiry case. Unit coverage explicitly checks stale-frame deadlines and recovery gating. Reducing offered bitrate to fit the path and addressing packet loss remain necessary.
 
@@ -99,3 +96,17 @@ All ten unit tests, Clippy, and formatting passed. The complete native suite pas
 A separate temporary Sunshine 2026.914.233613 instance and Moonlight 6.2.0 client were paired on loopback, with native Xorg, Intel VAAPI, KMS capture, a 1080p60 H.264 stream, a 1280×720 viewer, and vsync/frame pacing disabled. Sunshine selected low-power CQP at QP 28 on this driver, despite the requested CBR setting. Moonlight's actual EGL/GLES and VAAPI stream was confirmed in its log and visible screenshot. Its overlay reported 60.14 fps, mean host processing 4.1 ms, decode 0.41 ms, queue delay 0.06 ms, and rendering 1.31 ms. The existing Sunshine service, pairing state, and configuration were untouched; temporary credentials, audio sinks, DRM ACL changes, and VT changes were cleaned up.
 
 This is a useful component-level reference for iroh-view's approximately 4 ms QP-28 host path, not a matched parity result. Both local layout viewers recapture themselves, their placement/content differ, and rate-control, color-range, GOP, telemetry definitions, and actual traffic are not fully matched. Physical input-to-photon latency and real LAN/WAN performance remain unmeasured.
+
+## Opt-in bitrate adaptation
+
+`--adaptive-bitrate` uses send backpressure and RTT inflation to reduce the per-track bitrate, then cautiously probes upward after quiet intervals. It accounts for active track count, resets its RTT baseline when the selected Iroh path changes, and never increases above the requested target. Falling RTT and a short cooldown allow queues to drain before another reduction. Encoder recreation starts a new keyframe while retaining source identity and frame sequence. Old hosts cannot silently ignore the option: the viewer requires acknowledgment. QP mode remains a separate, fixed-quality choice.
+
+The same 8 Mbit/s, 5 ms per-direction network setup, starting from a 12 Mbit/s request, ran for 45 seconds at **59.4 decoded fps**, with zero recovery requests, send timeouts, expired frames, or dependent-frame drops. Final Iroh RTT was **18.5 ms** and the final bitrate target was 6,573 kbit/s. The target initially fell to 6,000, probed toward 8,000, and returned to roughly 6,000 when the path filled. Visible screenshots from the preceding 30-second controller run confirmed the red fixture marker moved after encoder reconfiguration.
+
+This is a quality-for-bandwidth tradeoff, not equal-quality throughput. The startup RTT sample reached 383.7 ms, and upward probes produced RTT samples near 100 ms. Final RTT is not peak latency or input-to-photon latency. The initial controller is conservative and can oscillate; it does not guarantee optimal quality, arbitrary-loss recovery, or a latency bound. Packet loss still needs separate treatment.
+
+On the 20 Mbit/s path, adaptation retained the full 12 Mbit/s target: 59.5 fps over 20 seconds, zero recovery requests, and 15.2 ms final RTT. All thirteen unit tests passed, including real libx264 bitrate reconfiguration into the same decoder and rate-controller recovery/bounds cases. Clippy and formatting passed. The complete native feature suite passed with adaptation enabled and GPU stages required, then with CPU capture/conversion and GLX presentation forced. The latter's 1 fps key delivery took 26 ms. These native runs cover window/app/monitor/layout modes, separate windows, dialogs, resizing, input, software encoding, and authorization rejection.
+
+## Remaining verification and work
+
+Packet-loss recovery and pacing, longer multi-window/audio stress, actual LAN/WAN tests, and a matched Sunshine/Moonlight comparison remain outstanding. The existing Sunshine service on the host is not changed by these tests. No two-machine or physical-display latency conclusion follows from these figures.

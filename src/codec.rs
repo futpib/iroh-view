@@ -119,6 +119,7 @@ pub struct Encoder {
     pub name: String,
     pub qp: Option<u8>,
     pub low_power: bool,
+    pub bitrate: u32,
     encoder: encoder::Video,
     scaler: Option<Scaler>,
     converter: Option<VaapiConverter>,
@@ -282,6 +283,7 @@ impl Encoder {
             name: name.into(),
             qp,
             low_power,
+            bitrate,
             encoder,
             scaler,
             converter,
@@ -543,19 +545,22 @@ impl Decoder {
 mod tests {
     use super::*;
     #[test]
-    fn software_codec_round_trip_and_forced_keyframe() {
+    fn software_codec_modes_reconfigure_and_force_keyframes() {
         ff::init().unwrap();
         for qp in [None, Some(28)] {
             let mut encoder = Encoder::new(128, 64, 60, 1000, "libx264", qp).unwrap();
             let mut decoder = Decoder::new().unwrap();
             for i in 0..5 {
+                if i == 2 && qp.is_none() {
+                    encoder = Encoder::new(128, 64, 60, 500, "libx264", None).unwrap();
+                }
                 let mut frame = frame::Video::new(Pixel::BGRA, 128, 64);
                 for p in frame.data_mut(0).as_chunks_mut::<4>().0 {
                     p.copy_from_slice(&[20, 100, 200, 255]);
                 }
                 let packets = encoder.encode(frame, i == 3).unwrap();
                 assert_eq!(packets.len(), 1);
-                if i == 0 || i == 3 {
+                if i == 0 || i == 3 || (i == 2 && qp.is_none()) {
                     assert!(packets[0].0);
                 }
                 let decoded = decoder.decode(&packets[0].1).unwrap().unwrap();

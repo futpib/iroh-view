@@ -562,10 +562,15 @@ fn ui(
                     name,
                     capture,
                     qp,
+                    adaptive_bitrate,
                 } => {
                     ensure!(
                         qp == request.qp,
                         "server did not select the requested quantizer mode; update the host"
+                    );
+                    ensure!(
+                        !request.adaptive_bitrate || adaptive_bitrate,
+                        "host does not support adaptive bitrate; update the host"
                     );
                     stats.encoders.insert(source, name);
                     stats.capture = capture;

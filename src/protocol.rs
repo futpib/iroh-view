@@ -43,6 +43,8 @@ pub struct StreamRequest {
     pub fps: u32,
     pub bitrate: u32,
     #[serde(default)]
+    pub adaptive_bitrate: bool,
+    #[serde(default)]
     pub qp: Option<u8>,
     pub encoder: String,
     pub audio: bool,
@@ -59,6 +61,10 @@ impl StreamRequest {
         ensure!(
             self.qp.is_none_or(|qp| qp <= 51),
             "H264 quantizer must be 0..51"
+        );
+        ensure!(
+            !self.adaptive_bitrate || self.qp.is_none(),
+            "adaptive bitrate requires bitrate mode"
         );
         ensure!(
             ["auto", "h264_nvenc", "h264_vaapi", "libx264"].contains(&self.encoder.as_str()),
@@ -119,6 +125,8 @@ pub enum ServerMessage {
         capture: String,
         #[serde(default)]
         qp: Option<u8>,
+        #[serde(default)]
+        adaptive_bitrate: bool,
     },
     Error(String),
 }
@@ -298,6 +306,7 @@ mod tests {
         let request: StreamRequest = serde_json::from_str(r#"{"selection":"Layout","fps":60,"bitrate":12000,"encoder":"auto","audio":false,"input":false}"#).unwrap();
         assert!(!request.profile);
         assert_eq!(request.qp, None);
+        assert!(!request.adaptive_bitrate);
         request.validate().unwrap();
     }
     #[test]

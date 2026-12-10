@@ -275,3 +275,29 @@ The local Comet Lake-H UHD GPU reports `HuC disabled` through its i915 debug int
 The encoder now attempts low-power VAAPI for both fixed quantization and bitrate requests, then tries the normal engine if initialization fails. This permits the faster engine on systems that support low-power CBR without removing bitrate control on systems that do not. The local hardware codec regression passed in both modes, including immediate packet output, reconfiguration, keyframes, and decoded pixels. The complete native suite also passed with CBR/adaptation/FEC 20, explicitly requiring normal-engine fallback, DRI3 capture, VAAPI GPU conversion, and GPU presentation. Local 1 fps input delivery was 30.6 ms. This change establishes fallback correctness here; it does not claim a local CBR speedup or verification on a HuC-enabled system. Logs are in `target/performance/intel-lowpower-*`.
 
 Sunshine's current VAAPI implementation queries the selected engine's supported rate-control modes and can fall back to CQP when CBR is unavailable. Future comparisons must check its selected mode in the logs, not just the requested bitrate or configuration. An uncapped CQP run is not an equivalent CBR result.
+
+## Matched native 4K NVIDIA reference
+
+A completed comparison uses two separate screens of the same native NVIDIA Xorg server. Screen 0 contains only the fullscreen 3840×2160 scrolling fixture; screen 1 has a 4096×2304 root containing a fully visible 3840×2160 viewer. Both programs capture the entire source desktop. Source geometry, decoded resolution, client geometry, and screenshots establish native 4K content without viewer self-capture or clipping. The Quadro T1000 Max-Q and driver 615.71.09 handle capture, encoding, decoding, and presentation for both runs. There is no physical 4K scanout.
+
+The reference uses the official Sunshine 2026.1210.14002 prerelease AppImage, extracted and run without installing its system configuration, plus installed Moonlight 6.2.0. The installed September Sunshine release could not capture this headless desktop; the December prerelease supports NvFBC virtual-desktop capture. The AppImage SHA256 is `be2b3d19065812db0b6139b8dd5995651fea3cf24fdf074496aca1539e0190b3`, matching the release asset digest; its release commit is `f8e5db537bc0171be9996ea4b53c93e9eb10ccb3`. The local reference source checkouts remain separate from the tested executables.
+
+Both runs request 60 fps H.264 and use 20% FEC. Moonlight's 50,000 kbit/s total request makes Sunshine log a 38,988 kbit/s video target; Iroh explicitly uses that same video target. Iroh uses Cubic and direct loopback datagrams, after real OpenSSH authentication through a temporary server with fresh keys and a pinned host key. Each stream runs for approximately 60 seconds. These are video-only runs: Moonlight uses dummy audio and reports no received audio traffic.
+
+| # | Measurement | Sunshine / Moonlight | Iroh at `09718b1` |
+|---|---|---:|---:|
+| 1 | Decoded fps | 60.02 | 58.93 |
+| 2 | Rendered / GPU-presented fps | 60.02 | 58.93 |
+| 3 | Capture and encoder | NvFBC / NVENC | DRI3, EGL, CUDA / NVENC |
+| 4 | Decoder and presentation | VDPAU | CUDA / OpenGL |
+| 5 | Iroh capture mean | Not measured | 0.88 ms |
+| 6 | Iroh encode path mean | Not measured | 10.16 ms |
+| 7 | Iroh decode plus import mean | Not comparable | 5.81 ms |
+| 8 | CPU uploads / presentation copies | Not instrumented | 0 / 0 |
+| 9 | Iroh expired frames / sender timeouts / presentation drops | Not applicable | 0 / 0 / 0 |
+
+Iroh delivered 98.2% of the reference's throughput, with 3,536 GPU-presented frames, 38.30 Mbit/s of received compressed video, and one viewer keyframe recovery request. The fixture sustained 59.69 fps during its run. Moonlight reported zero network and jitter drops. This establishes close local NVIDIA throughput on this workload, not equal visual quality, input-to-photon latency, audio behavior, or LAN/WAN performance. Sunshine's NvFBC path supplies no capture timestamp for host-processing telemetry in this run. Moonlight's asynchronous VDPAU timings also have different synchronization boundaries from Iroh's synchronous CUDA copies, so their stage times must not be added into a latency comparison.
+
+Raw logs, source/viewer geometry, full-resolution screenshots, and Iroh counters are in `target/performance/sunshine-native4k-final`, `iroh-native4k-final`, and their `-display` directories in this isolated worktree. The helpers restore the original VT and remove owned X servers, processes, temporary SSH/pairing identities, and audio sinks. The existing user services remain running.
+
+A further experiment converted captured RGB to NV12 in an OpenGL shader before NVENC. It passed the complete NVIDIA native suite, including 4K, but did not improve the paired 30-second window benchmark: 58.69 versus 58.80 fps, 10.32 versus 10.15 ms encode-path mean, and 11.19 versus 10.99 ms capture-to-send mean. The extra plane copies offset the small reduction in encoder submission time. The experiment was removed; the committed capture path remains RGBA. Its patch and evidence are retained only under ignored `target/performance/nv12-capture-experiment.patch` and `cuda-nv12-4k-cbr`.

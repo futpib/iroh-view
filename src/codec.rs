@@ -150,6 +150,7 @@ pub struct Encoder {
     scaler: Option<Scaler>,
     converter: Option<VaapiConverter>,
     cuda: Option<CudaConverter>,
+    qsv_input: Option<FramePool>,
     capture_lease: Option<(i64, frame::Video)>,
     sequence: i64,
     pub color_convert: crate::metrics::Samples,
@@ -187,6 +188,13 @@ impl Encoder {
                 &[false]
             };
             for &low_power in modes {
+                if choice == "auto" && *name == "h264_vaapi" && !low_power && qp.is_none() {
+                    // Software BRC can avoid the slower normal-engine VAAPI rate control.
+                    match Self::open(width, height, fps, bitrate, "h264_qsv", qp, false) {
+                        Ok(encoder) => return Ok(encoder),
+                        Err(e) => errors.push(format!("h264_qsv: {e:#}")),
+                    }
+                }
                 match Self::open(width, height, fps, bitrate, name, qp, low_power) {
                     Ok(encoder) => return Ok(encoder),
                     Err(e) => errors.push(format!("{name} low_power={low_power}: {e:#}")),
@@ -222,14 +230,14 @@ impl Encoder {
         encoder.set_max_b_frames(0);
         encoder.set_gop(fps);
         let mut pixel = match name {
-            "h264_vaapi" => Pixel::NV12,
+            "h264_vaapi" | "h264_qsv" => Pixel::NV12,
             "h264_nvenc" => Pixel::BGRA,
             _ => Pixel::YUV420P,
         };
-        encoder.set_format(if name == "h264_vaapi" {
-            Pixel::VAAPI
-        } else {
-            pixel
+        encoder.set_format(match name {
+            "h264_vaapi" => Pixel::VAAPI,
+            "h264_qsv" => Pixel::QSV,
+            _ => pixel,
         });
         let mut options = ff::Dictionary::new();
         match name {
@@ -258,20 +266,47 @@ impl Encoder {
                     options.set("low_power", "1");
                 }
             }
+            "h264_qsv" => {
+                options.set("preset", "veryfast");
+                options.set("async_depth", "1");
+                options.set("low_power", "0");
+                options.set("extbrc", if qp.is_some() { "0" } else { "1" });
+                options.set("look_ahead", "0");
+                options.set("look_ahead_depth", "0");
+                options.set("adaptive_i", "0");
+                options.set("adaptive_b", "0");
+                options.set("forced_idr", "1");
+                options.set("repeat_pps", "1");
+            }
             _ => (),
         }
-        if let Some(qp) = qp {
+        if let Some(qp) = qp
+            && name != "h264_qsv"
+        {
             options.set("qp", &qp.to_string());
         }
         let mut converter = None;
         let mut cuda = None;
+        let mut qsv_input = None;
         unsafe {
             (*encoder.as_mut_ptr()).thread_count = 1;
+            if name == "h264_qsv"
+                && let Some(qp) = qp
+            {
+                (*encoder.as_mut_ptr()).flags |= ff::ffi::AV_CODEC_FLAG_QSCALE as i32;
+                (*encoder.as_mut_ptr()).global_quality = i32::from(qp) * ff::ffi::FF_QP2LAMBDA;
+            }
             if qp.is_none() {
                 (*encoder.as_mut_ptr()).rc_buffer_size = (bitrate * 1000 / fps * 2) as i32;
+                if name == "h264_qsv" {
+                    // ExtBRC needs room for detailed keyframes; this does not queue frames.
+                    (*encoder.as_mut_ptr()).rc_buffer_size = (*encoder.as_ptr())
+                        .rc_buffer_size
+                        .max((bitrate * 100) as i32);
+                }
                 (*encoder.as_mut_ptr()).rc_max_rate = i64::from(bitrate) * 1000;
             }
-            if name == "h264_vaapi" {
+            if matches!(name, "h264_vaapi" | "h264_qsv") {
                 let mut device = ptr::null_mut();
                 av_result(ff::ffi::av_hwdevice_ctx_create(
                     &mut device,
@@ -297,6 +332,38 @@ impl Encoder {
                 (*context).height = height as i32;
                 (*context).initial_pool_size = 4;
                 av_result(ff::ffi::av_hwframe_ctx_init(frames))?;
+                if name == "h264_qsv" {
+                    let mut qsv_device = ptr::null_mut();
+                    av_result(ff::ffi::av_hwdevice_ctx_create_derived(
+                        &mut qsv_device,
+                        ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_QSV,
+                        device,
+                        0,
+                    ))?;
+                    ff::ffi::av_buffer_unref(&mut (*encoder.as_mut_ptr()).hw_device_ctx);
+                    (*encoder.as_mut_ptr()).hw_device_ctx = qsv_device;
+                    let source = if let Some(converter) = &mut converter {
+                        ff::ffi::av_buffersink_get_hw_frames_ctx(
+                            converter.graph.get("out").unwrap().as_ptr(),
+                        )
+                    } else {
+                        frames
+                    };
+                    ensure!(!source.is_null(), "QSV requires a VAAPI input pool");
+                    let input = FramePool(ff::ffi::av_buffer_ref(source));
+                    ensure!(!input.0.is_null(), "cannot reference QSV input pool");
+                    let mut qsv_frames = ptr::null_mut();
+                    av_result(ff::ffi::av_hwframe_ctx_create_derived(
+                        &mut qsv_frames,
+                        Pixel::QSV.into(),
+                        qsv_device,
+                        input.0,
+                        ff::ffi::AV_HWFRAME_MAP_READ as i32,
+                    ))?;
+                    ff::ffi::av_buffer_unref(&mut (*encoder.as_mut_ptr()).hw_frames_ctx);
+                    (*encoder.as_mut_ptr()).hw_frames_ctx = qsv_frames;
+                    qsv_input = Some(input);
+                }
             }
             if name == "h264_nvenc" && std::env::var("IROH_VIEW_GPU_CONVERT").as_deref() != Ok("0")
             {
@@ -353,6 +420,7 @@ impl Encoder {
             scaler,
             converter,
             cuda,
+            qsv_input,
             capture_lease: None,
             sequence: 0,
             color_convert: Default::default(),
@@ -367,7 +435,7 @@ impl Encoder {
         mut input: frame::Video,
         force_key: bool,
     ) -> Result<Vec<(bool, Vec<u8>)>> {
-        if input.format() != Pixel::VAAPI
+        if !matches!(input.format(), Pixel::VAAPI | Pixel::QSV)
             && let Some(converter) = &mut self.converter
         {
             let converted = (|| -> Result<_> {
@@ -390,7 +458,7 @@ impl Encoder {
                 }
             }
         }
-        if !matches!(input.format(), Pixel::VAAPI | Pixel::CUDA)
+        if !matches!(input.format(), Pixel::VAAPI | Pixel::CUDA | Pixel::QSV)
             && let Some(scaler) = &mut self.scaler
         {
             let start = std::time::Instant::now();
@@ -424,6 +492,39 @@ impl Encoder {
             input = gpu;
             self.hw_upload.record(start.elapsed());
         }
+        if let Some(pool) = &self.qsv_input
+            && input.format() != Pixel::QSV
+        {
+            if input.format() != Pixel::VAAPI {
+                let start = std::time::Instant::now();
+                input = pool.upload(&input)?;
+                self.hw_upload.record(start.elapsed());
+            }
+            let start = std::time::Instant::now();
+            let mut mapped = frame::Video::empty();
+            mapped.set_format(Pixel::QSV);
+            unsafe {
+                (*mapped.as_mut_ptr()).hw_frames_ctx =
+                    ff::ffi::av_buffer_ref((*self.encoder.as_ptr()).hw_frames_ctx);
+                ensure!(
+                    !(*mapped.as_ptr()).hw_frames_ctx.is_null(),
+                    "cannot reference QSV frame pool"
+                );
+                // VAAPI rejects DIRECT before QSV can import the surface handle.
+                av_result(ff::ffi::av_hwframe_map(
+                    mapped.as_mut_ptr(),
+                    input.as_ptr(),
+                    ff::ffi::AV_HWFRAME_MAP_READ as i32,
+                ))
+                .context("map VAAPI surface into QSV")?;
+                av_result(ff::ffi::av_frame_copy_props(
+                    mapped.as_mut_ptr(),
+                    input.as_ptr(),
+                ))?;
+            }
+            input = mapped;
+            self.hw_import.record(start.elapsed());
+        }
         input.set_pts(Some(self.sequence));
         self.sequence += 1;
         input.set_kind(if force_key {
@@ -432,7 +533,9 @@ impl Encoder {
             ff::picture::Type::None
         });
         let start = std::time::Instant::now();
-        self.encoder.send_frame(&input)?;
+        self.encoder
+            .send_frame(&input)
+            .context("submit video frame to encoder")?;
         self.submit.record(start.elapsed());
         let start = std::time::Instant::now();
         let mut out = Vec::new();
@@ -657,8 +760,58 @@ mod tests {
     fn vaapi_emits_each_frame_without_delay() {
         codec_modes_reconfigure_and_force_keyframes("h264_vaapi");
     }
+    #[test]
+    #[ignore = "requires Intel QSV runtime and VAAPI H264 encoding and decoding"]
+    fn qsv_emits_each_frame_without_delay() {
+        codec_modes_reconfigure_and_force_keyframes("h264_qsv");
+    }
+    #[test]
+    #[ignore = "requires Intel QSV runtime and native 4K encoding"]
+    fn qsv_detailed_4k_keyframes_keep_bitrate_control() {
+        ff::init().unwrap();
+        let mut encoder = Encoder::new(3840, 2160, 60, 12_000, "h264_qsv", None).unwrap();
+        let mut frame = frame::Video::new(Pixel::BGRA, 3840, 2160);
+        let stride = frame.stride(0);
+        for (y, row) in frame.data_mut(0).chunks_mut(stride).enumerate() {
+            for (x, pixel) in row[..3840 * 4]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                pixel.copy_from_slice(
+                    if (3..=6).contains(&(y % 16)) && (8..=52).contains(&(x % 64)) {
+                        &[210, 210, 210, 255]
+                    } else {
+                        &[80, 130, 25, 255]
+                    },
+                );
+            }
+        }
+        let mut bytes = 0;
+        for index in 0..60 {
+            let packets = encoder.encode(frame.clone(), index == 30).unwrap();
+            assert_eq!(
+                packets.len(),
+                1,
+                "each input must produce its packet immediately"
+            );
+            assert!(!packets[0].1.is_empty());
+            if index == 0 || index == 30 {
+                assert!(packets[0].0, "detailed keyframe was not emitted");
+            }
+            bytes += packets[0].1.len();
+        }
+        assert!(
+            bytes * 8 <= 12_000_000 + 2 * 1_200_000,
+            "CBR budget exceeded: {bytes} bytes"
+        );
+    }
     fn codec_modes_reconfigure_and_force_keyframes(choice: &str) {
         ff::init().unwrap();
+        if std::env::var_os("IROH_VIEW_TRACE").is_some() {
+            ff::util::log::set_level(ff::util::log::Level::Debug);
+        }
         for qp in [None, Some(28)] {
             let mut encoder = Encoder::new(128, 64, 60, 1000, choice, qp).unwrap();
             let mut decoder =

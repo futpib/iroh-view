@@ -8,6 +8,8 @@ Linux X11 window, application, monitor, and desktop streaming over Iroh. All pro
 
 Requires Rust/Cargo, a C toolchain and libclang for generated FFmpeg bindings, pkg-config, FFmpeg development libraries, libopus, libpulse, libX11, libXext, libXcomposite, and OpenGL. The runtime also uses libXrandr and libXtst. Tested with Rust 1.99, FFmpeg 9, Mesa Intel VAAPI, and native Xorg on Linux x86-64.
 
+Optional Intel QSV encoding requires FFmpeg's `h264_qsv` encoder and a compatible Intel hardware runtime, in addition to the MFX/oneVPL dispatcher. The tested Comet Lake GPU uses `intel-media-sdk` 23.2.2; a dispatcher alone could not initialize it. A missing or incompatible runtime retains the existing automatic encoder fallbacks. Other Intel generations have not been validated.
+
 ```sh
 cargo build --release
 cargo install --path . --locked
@@ -84,13 +86,13 @@ SSH here authenticates the session and bootstrap; it is not a fallback media tun
 | # | Stage | Current implementation |
 |---|---|---|
 | 1 | Capture | XComposite named pixmaps for windows. DRI3 GPU snapshots with VAAPI import or EGL/OpenGL-to-CUDA copies for windows, monitors, and root layouts, with MIT-SHM fallback. 8-bit TrueColor, little-endian pixels. Odd dimensions are rounded down for H.264. |
-| 2 | Encode | In-process FFmpeg. `auto` prefers NVENC on an NVIDIA X11 renderer and VAAPI otherwise, with the other hardware encoder and libx264 as fallbacks. VAAPI GPU color conversion or CUDA RGB input to NVENC, with CPU fallback. No B frames, short GOP, low-delay settings, keyframe requests after loss. |
+| 2 | Encode | In-process FFmpeg. `auto` prefers NVENC on an NVIDIA X11 renderer and low-power VAAPI otherwise. In bitrate mode, QSV software rate control is tried before normal-engine VAAPI; other hardware and libx264 remain fallbacks. VAAPI GPU color conversion feeds VAAPI/QSV, or CUDA RGB feeds NVENC, with CPU fallback. No B frames, short GOP, low-delay settings, keyframe requests after loss. |
 | 3 | Transport | Reliable framed control messages and fragmented, unreliable QUIC datagrams. Bounded queues and reassembly, expiry of incomplete frames, rejection of stale packets. |
 | 4 | Decode | In-process H.264. CUDA is preferred for NVIDIA renderers; VAAPI is preferred otherwise. Hardware-device and software fallbacks remain available. |
 | 5 | Presentation | VAAPI NV12 planes use EGL DMA-BUF import. CUDA NV12 planes copy directly into OpenGL textures on the GPU. Both use shader YUV conversion, with CPU RGBA fallback. EGL and GLX, grouped canvases, and separate X11 windows are supported. |
 | 6 | Audio | Optional 48 kHz stereo Opus with 10 ms packets, using PulseAudio or PipeWire's PulseAudio server. Captures the desktop monitor, not per-app audio. |
 
-The default is 60 fps and 12,000 kbit/s **per active window/track**. Change these with `--fps`, `--bitrate`, and `--encoder auto|h264_vaapi|h264_nvenc|libx264`. On a congested path, dependent frames are discarded until a keyframe arrives; sending queues are bounded to avoid accumulating old video. Many app windows multiply encoder sessions and bandwidth.
+The default is 60 fps and 12,000 kbit/s **per active window/track**. Change these with `--fps`, `--bitrate`, and `--encoder auto|h264_vaapi|h264_qsv|h264_nvenc|libx264`. On a congested path, dependent frames are discarded until a keyframe arrives; sending queues are bounded to avoid accumulating old video. Many app windows multiply encoder sessions and bandwidth.
 
 `--adaptive-bitrate` optionally reduces video bitrate when send buffers block or Iroh's RTT rises, and increases it cautiously after quiet intervals, up to `--bitrate`. It shares the estimated budget across active windows and leaves some room for audio and packet overhead. The tradeoff is lower image quality when bandwidth is constrained. Changes recreate each encoder and start a fresh keyframe; there can be a brief interruption. `host_timing[].bitrate_kbps` reports the current target. This is an initial controller, not a bandwidth or latency guarantee. It cannot be combined with `--qp`, and requires an updated host.
 
@@ -103,6 +105,8 @@ For a fast LAN, `--qp 28` selects fixed H.264 quantization instead of a bitrate 
 Use `IROH_VIEW_AUDIO_SOURCE=some_sink.monitor` on the host to select an audio source. Standard PulseAudio environment settings such as `PULSE_SINK` select viewer playback. Audio is off by default, including for local mirrors where feedback would otherwise be possible.
 
 VAAPI also tries its low-power engine for bitrate-controlled encoding, retaining the normal engine if the driver rejects that mode. Intel low-power bitrate control requires suitable HuC firmware support; this machine currently reports HuC disabled and supports only fixed quantization on that engine. A bitrate request remains bitrate-controlled when falling back; it is never silently changed to uncapped fixed quantization.
+
+In `auto` bitrate mode, failure of low-power VAAPI first tries QSV's normal engine with software rate control (ExtBRC). On this Intel GPU, that increased the matched native 4K result from 29.34 to 49.97 fps without enabling HuC. VAAPI surfaces are mapped into QSV without CPU pixel copies; the VAAPI decoder and renderer remain unchanged. Explicit `--encoder h264_vaapi` retains its VAAPI-only behavior, while `--encoder h264_qsv` requires QSV and also supports `--qp`. QSV uses a rate-control buffer of at least 100 ms to accommodate detailed keyframes; this allows larger bitrate bursts, but does not queue 100 ms of video. Hardware tests require immediate packet output, including forced keyframes and bitrate changes. See [the QSV measurements](performance.md#intel-qsv-software-rate-control) for the local runtime setup and limits.
 
 For measurements:
 
@@ -151,5 +155,7 @@ Set `IROH_VIEW_NATIVE_4K=1` to add a 3840×2160 scrolling-pattern capture and pr
 Set `IROH_VIEW_NATIVE_ENCODER=h264_nvenc` to exercise NVENC in the native suite; its explicit libx264 case still tests software fallback. Set `IROH_VIEW_NATIVE_ENCODER=auto` and `IROH_VIEW_EXPECT_ENCODER=h264_nvenc` or `h264_vaapi` to check automatic encoder selection. Set `IROH_VIEW_EXPECT_DECODER="H264 CUDA"` or `"H264 VAAPI"` to require the actual decoder. On an NVIDIA machine, `cargo test --bin iroh-view nvenc_emits_each_frame_without_delay -- --ignored` additionally checks immediate packet output, CUDA decoding and pixel download, forced keyframes, and encoder recreation in both bitrate and fixed-QP modes.
 
 On a VAAPI machine, `cargo test --bin iroh-view vaapi_emits_each_frame_without_delay -- --ignored` runs the corresponding hardware codec checks in both rate-control modes, including low-power selection or normal-engine fallback.
+
+With a compatible Intel QSV runtime, `cargo test --bin iroh-view qsv_ -- --ignored` checks both rate-control modes, immediate packets, forced keyframes, bitrate changes, decoded pixels, and a detailed 4K keyframe bitrate budget. Use `IROH_VIEW_NATIVE_ENCODER=h264_qsv`, or `auto` with `IROH_VIEW_EXPECT_ENCODER=h264_qsv`, for the full native feature suite. The QSV path uses the normal engine, so its expected `low_power` value is `0`.
 
 `iroh-view fixture --stress` animates a detailed pattern across the whole window and follows window resizing. With `--stats`, the viewer records each source's latest `decoded_sizes`, final `presentation_sizes`, and `video_bytes` submitted to the decoder. The byte count excludes transport headers, FEC, and frames discarded before decoding; it is not wire bandwidth. [4K measurements](performance.md#4k-baseline-and-measurement-coverage) distinguish the source, encoded stream, viewport, and physical display resolutions.

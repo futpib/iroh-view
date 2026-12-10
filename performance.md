@@ -324,12 +324,59 @@ This reference verifies native 4K detail through Sunshine's X11 capture path. It
 
 The successful evidence is in `target/performance/iroh-intel-pixmap4k`, `sunshine-intel-pixmap4k-final`, and their `-display` directories. The preceding reference is `sunshine-intel-pixmap4k`. Each completed helper restores the framebuffer and original VT and removes owned processes, temporary authentication, and audio sinks. Host boot configuration remains unchanged.
 
-A separate Iroh run on exactly this display/workload requested 38,988 kbit/s CBR with FEC 20. The normal-engine fallback delivered 29.34 decoded fps, with 0.34 ms capture, 33.28 ms encode-path mean, and 19.07 Mbit/s of received video. It had no CPU uploads/presentation copies, no recovery requests, no sender timeouts, one presentation drop, and five expired frames. The lower actual traffic accompanies the lower delivered frame rate; the encoder is configured for 60 fps. This is not comparable to Sunshine's uncapped CQP as an equal-rate-control result. It confirms that capped-bitrate Intel performance remains unfinished. Evidence is in `iroh-intel-pixmap4k-cbr` and its `-display` directory.
+A separate Iroh run on exactly this display/workload requested 38,988 kbit/s CBR with FEC 20. The normal-engine fallback delivered 29.34 decoded fps, with 0.34 ms capture, 33.28 ms encode-path mean, and 19.07 Mbit/s of received video. It had no CPU uploads/presentation copies, no recovery requests, no sender timeouts, one presentation drop, and five expired frames. The lower actual traffic accompanies the lower delivered frame rate; the encoder is configured for 60 fps. This is not comparable to Sunshine's uncapped CQP as an equal-rate-control result. It supplies the VAAPI baseline for the QSV improvement below. Evidence is in `iroh-intel-pixmap4k-cbr` and its `-display` directory.
+
+## Intel QSV software rate control
+
+The installed MFX/oneVPL dispatcher could not initialize QSV on this Comet Lake GPU without the legacy hardware runtime. The official Manjaro package `intel-media-sdk-23.2.2-6-x86_64.pkg.tar.zst` was downloaded, checked against the local pacman sync database's SHA-256 (`6ac7cd3a8ee6b890ba771c28252b7ab883499fb4c71f722e28fa8daf69f6861a`), and extracted only into ignored `target/performance/qsv-reference/runtime`. It was not installed systemwide. Test processes set `LD_LIBRARY_PATH` and `ONEVPL_SEARCH_PATH` to that directory's `usr/lib`; QSV then loaded hardware API 1.35. HuC remains disabled and boot configuration is unchanged. [Intel documents runtime discovery through these loader paths](https://intel.github.io/libvpl/latest/programming_guide/VPL_prg_session.html).
+
+To use that already-extracted runtime from this isolated checkout, start the graphical host with:
+
+```sh
+qsv_lib="$PWD/target/performance/qsv-reference/runtime/usr/lib"
+LD_LIBRARY_PATH="$qsv_lib" ONEVPL_SEARCH_PATH="$qsv_lib" \
+  target/release/iroh-view host
+```
+
+The viewer does not need this encoder runtime. The extracted package is a local test artifact, not bundled with the project; other installations need their own compatible Intel runtime.
+
+[Intel's support matrix](https://github.com/intel/media-delivery/blob/master/doc/quality.rst) identifies software ExtBRC on the normal encoding engine as a supported Gen9 path; it does not make Gen9 low-power bitrate control work without HuC. An isolated FFmpeg 180-frame 4K synthetic encoding probe reached 89 fps with normal-engine QSV/ExtBRC versus 42 fps with normal-engine VAAPI CBR. These are encoder-only probes, not streaming results.
+
+The application now offers `h264_qsv` and automatically tries it after low-power VAAPI rejects a bitrate request, before normal-engine VAAPI. NVIDIA still prefers NVENC; explicit VAAPI and fixed-QP auto selection retain their existing order. Missing QSV support falls through to the existing encoders. The host converts captured BGRA to NV12 through VAAPI, imports the VA surface handles into QSV without a CPU pixel transfer, and keeps the capture lease through packet completion. The decoder and presenter stay on the existing VAAPI path. CPU capture/conversion remain available.
+
+QSV uses the veryfast preset, ExtBRC for CBR, no lookahead or B frames, disabled adaptive I/B decisions, one outstanding encode operation, and forced IDR keyframes. Detailed 4K keyframes exposed a driver failure (`Invalid FrameType: 0`) with the existing two-frame VBV at 12 Mbit/s. Stock FFmpeg reproduced it with the same source pixels and with both CPU upload and VAAPI mapping. A VBV of at least 100 ms resolves that case. This is a larger rate-control burst allowance, not a 100 ms frame queue. Hardware tests require one nonempty packet immediately per input, forced keyframes, bitrate recreation, and decoded pixel correctness; a separate detailed 4K case checks the one-second bitrate budget with two allowed keyframe bursts.
+
+The final 60-second run uses exactly the preceding Intel 3840×2160 source and redirected full-resolution viewer, 60 fps requested, a 38,988 kbit/s target, FEC 20, OpenSSH bootstrap, and direct Iroh/Cubic. The source produces 59.65 fps. Full pixmap readback confirms both complete 4K images and movement of the 10,000-pixel red marker. There are no CPU video uploads or presentation copies.
+
+| # | Measurement | VAAPI normal-engine CBR | QSV normal-engine ExtBRC |
+|---|---|---:|---:|
+| 1 | Decoded fps | 29.34 | 49.97 |
+| 2 | Capture mean | 0.34 ms | 0.32 ms |
+| 3 | Encode path mean | 33.28 ms | 19.44 ms |
+| 4 | Decode plus import mean | 4.43 ms | 4.14 ms |
+| 5 | Capture-to-send mean / p95 | 33.67 / 44.18 ms | 19.82 / 22.47 ms |
+| 6 | Received video payload | 19.07 Mbit/s | 32.45 Mbit/s |
+| 7 | CPU uploads / presentation copies | 0 / 0 | 0 / 0 |
+| 8 | Presentation drops / expired frames / send timeouts | 1 / 5 / 0 | 1 / 0 / 1 |
+
+QSV presents 2,998 GPU frames, has no recovery requests, and drops one dependent frame after the sender timeout. An initial QSV run with adaptive I/B decisions enabled reached 48.09 fps; the final setting reaches 49.97 fps, about 70% above the VAAPI baseline. The runs use the same target bitrate, but a larger VBV and different rate-control implementations; they do not prove equal perceptual quality. Received payload also reflects the delivered frame rate.
+
+This improves capped-bitrate Intel streaming without a reboot, but does not establish sustained 4K60. Sunshine's verified Intel X11 reference above uses uncapped QP 28, so it is not an equal-rate-control comparison. The physical panel is still 1080p; all new measurements are same-machine 4K capture/decode/render throughput, not physical 4K scanout, real LAN/WAN performance, or input-to-photon latency. Evidence is in `qsv-intel-pixmap4k-cbr`, `qsv-intel-tuned4k-cbr`, their `-display` directories, and `qsv-reference`. Runtime package metadata and the encoder probes are retained under `qsv-reference`.
+
+The automatic QSV path passed the full native feature suite with a 4096×2304 desktop, including the separate 3840×2160 scrolling source, adaptive bitrate, FEC 20, all source selections, grouped/separate windows, transient lifecycle, resize, input, and authorization checks. Its eight-second 4K case at the default 12 Mbit/s reached 41.01 fps with 329 GPU frames and no presentation copies or drops. This lower-bitrate case is distinct from the 38.988 Mbit/s comparison. Forced MIT-SHM capture, CPU conversion, and GLX/CPU presentation also passed the complete non-4K suite with QSV. Evidence: `qsv-auto-native4k`, its `-display` directory, and `qsv-native-cpu-fallback`.
+
+Without the checkout-local runtime, automatic fallback to VAAPI passed the complete 1920×1080 native feature suite (`qsv-absent-auto-vaapi-native`). A separate enlarged 4096×2304 root-layout attempt failed in the VAAPI driver with `Failed to end picture encode issue: 24 (internal encoding error)`. The saved pre-QSV binary reproduces the same failure at that size, so it is an existing VAAPI limitation on this host, not a successful fallback result at that resolution. QSV handles the enlarged layout in the passing suite. Failure evidence is in `qsv-absent-auto-vaapi4k/failure-artifacts` and `vaapi-preqsv-large-layout` with their display logs.
+
+An exact 3840×2160 no-runtime fallback recheck completes the same 60-second SSH/Iroh benchmark at 29.91 fps, with 32.80 ms encode-path mean, 1,792 GPU frames, no CPU uploads/copies or recoveries, three presentation drops, two expired frames, and no sender timeouts. The source maintains 59.63 fps. This confirms that the new automatic selection retains the working native 4K VAAPI fallback separately from the oversized-layout failure. Evidence: `qsv-absent-auto-vaapi4k-exact` and its `-display` directory.
+
+The NVIDIA regression also passed the complete native suite on its separate hardware Xorg 4096×2304 display, including 4K, adaptive bitrate, and FEC 20. Assertions require automatic NVENC selection, CUDA decoding, DRI3 capture, GPU conversion/presentation, and zero CPU video copies. Evidence: `qsv-nvidia-regression4k`. Every completed display helper restored the original VT and framebuffer and removed its owned processes and temporary authentication files.
+
+Final checks passed: 16 ordinary unit tests; all four opt-in hardware codec tests (VAAPI, NVENC, and both QSV cases); both QSV cases again with GPU conversion disabled; `cargo clippy --workspace --all-targets --all-features -- -D warnings`; `cargo fmt --all --check`; and `git diff --check`. Hardware codec tests run sequentially. Their NVENC case uses CPU input without an X11 display, while the separate NVIDIA native suite verifies the complete GPU capture path. Logs are retained under `qsv-reference`.
 
 ## Proposed Intel HuC verification
 
 The running kernel is Manjaro `6.12.112-1-MANJARO`; `i915.enable_guc` is at its automatic default (`-1`) and the runtime reports HuC disabled. The Comet Lake HuC firmware is already installed at `/usr/lib/firmware/i915/cml_huc_4.0.0.bin.zst`. The module documents bit 2 as HuC loading; [Intel recommends `enable_guc=2` for low-power bitrate control on these older platforms](https://github.com/intel/media-driver#known-issues-and-limitations). This host has early KMS and `modconf` in its initramfs hooks, and one `linux612` initramfs preset.
 
-The concrete next experiment is to create `/etc/modprobe.d/iroh-view-huc.conf` containing `options i915 enable_guc=2`, preserve the current `/boot/initramfs-6.12-x86_64.img`, rebuild only the `linux612` preset, and verify that the new configuration and required firmware are present in the image. This needs a later reboot to load the setting. After reboot, check HuC authentication, repeat the low-power CBR hardware-codec probe, and run the full native 4K/adaptive-CBR/FEC suite plus a matched bitrate benchmark. Enabling firmware alone would not establish performance or stability.
+An optional further experiment is to create `/etc/modprobe.d/iroh-view-huc.conf` containing `options i915 enable_guc=2`, preserve the current `/boot/initramfs-6.12-x86_64.img`, rebuild only the `linux612` preset, and verify that the new configuration and required firmware are present in the image. This needs a later reboot to load the setting. After reboot, check HuC authentication, repeat the low-power CBR hardware-codec probe, and run the full native 4K/adaptive-CBR/FEC suite plus a matched bitrate benchmark. Enabling firmware alone would not establish performance or stability. QSV now supplies a faster capped-bitrate path independently of this proposal.
 
 This host-wide configuration change and reboot have not been performed. They are outside the isolated checkout work. Rollback would remove the new configuration and restore the saved initramfs, or rebuild it without the option, before rebooting. The running desktop driver will not be unloaded as a shortcut.

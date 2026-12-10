@@ -112,7 +112,10 @@ fn assert_video(stats: &Value, tracks: usize) {
     if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_LOW_POWER") {
         for timing in stats["host_timing"].as_array().unwrap() {
             let source = timing["source"].as_u64().unwrap().to_string();
-            if stats["encoders"][&source] == "h264_vaapi" {
+            if matches!(
+                stats["encoders"][&source].as_str(),
+                Some("h264_vaapi" | "h264_qsv")
+            ) {
                 assert_eq!(timing["low_power"], expected == "1");
             }
         }
@@ -122,7 +125,7 @@ fn assert_video(stats: &Value, tracks: usize) {
             let source = timing["source"].as_u64().unwrap().to_string();
             if matches!(
                 stats["encoders"][&source].as_str(),
-                Some("h264_vaapi" | "h264_nvenc")
+                Some("h264_vaapi" | "h264_nvenc" | "h264_qsv")
             ) {
                 assert_eq!(
                     timing["capture_backend"].as_str().unwrap().contains("DRI3"),
@@ -144,7 +147,7 @@ fn assert_video(stats: &Value, tracks: usize) {
             let source = timing["source"].as_u64().unwrap().to_string();
             if matches!(
                 stats["encoders"][&source].as_str(),
-                Some("h264_vaapi" | "h264_nvenc")
+                Some("h264_vaapi" | "h264_nvenc" | "h264_qsv")
             ) {
                 assert_eq!(
                     timing["gpu_conversion"],

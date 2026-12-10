@@ -102,6 +102,8 @@ For a fast LAN, `--qp 28` selects fixed H.264 quantization instead of a bitrate 
 
 Use `IROH_VIEW_AUDIO_SOURCE=some_sink.monitor` on the host to select an audio source. Standard PulseAudio environment settings such as `PULSE_SINK` select viewer playback. Audio is off by default, including for local mirrors where feedback would otherwise be possible.
 
+VAAPI also tries its low-power engine for bitrate-controlled encoding, retaining the normal engine if the driver rejects that mode. Intel low-power bitrate control requires suitable HuC firmware support; this machine currently reports HuC disabled and supports only fixed quantization on that engine. A bitrate request remains bitrate-controlled when falling back; it is never silently changed to uncapped fixed quantization.
+
 For measurements:
 
 ```sh
@@ -147,5 +149,7 @@ It checks displayed colors, orientation and visible animation, hardware OpenGL, 
 Set `IROH_VIEW_NATIVE_4K=1` to add a 3840×2160 scrolling-pattern capture and presentation check. The active Xorg framebuffer must have enough room for that viewer and its window decorations (4096×2304 was tested). This checks actual decoded and viewer dimensions, visible motion, and orientation. It does not require or establish physical 4K scanout.
 
 Set `IROH_VIEW_NATIVE_ENCODER=h264_nvenc` to exercise NVENC in the native suite; its explicit libx264 case still tests software fallback. Set `IROH_VIEW_NATIVE_ENCODER=auto` and `IROH_VIEW_EXPECT_ENCODER=h264_nvenc` or `h264_vaapi` to check automatic encoder selection. Set `IROH_VIEW_EXPECT_DECODER="H264 CUDA"` or `"H264 VAAPI"` to require the actual decoder. On an NVIDIA machine, `cargo test --bin iroh-view nvenc_emits_each_frame_without_delay -- --ignored` additionally checks immediate packet output, CUDA decoding and pixel download, forced keyframes, and encoder recreation in both bitrate and fixed-QP modes.
+
+On a VAAPI machine, `cargo test --bin iroh-view vaapi_emits_each_frame_without_delay -- --ignored` runs the corresponding hardware codec checks in both rate-control modes, including low-power selection or normal-engine fallback.
 
 `iroh-view fixture --stress` animates a detailed pattern across the whole window and follows window resizing. With `--stats`, the viewer records each source's latest `decoded_sizes`, final `presentation_sizes`, and `video_bytes` submitted to the decoder. The byte count excludes transport headers, FEC, and frames discarded before decoding; it is not wire bandwidth. [4K measurements](performance.md#4k-baseline-and-measurement-coverage) distinguish the source, encoded stream, viewport, and physical display resolutions.

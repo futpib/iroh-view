@@ -181,7 +181,7 @@ impl Encoder {
         };
         let mut errors = Vec::new();
         for name in candidates {
-            let modes: &[bool] = if *name == "h264_vaapi" && qp.is_some() {
+            let modes: &[bool] = if *name == "h264_vaapi" {
                 &[true, false]
             } else {
                 &[false]
@@ -651,6 +651,11 @@ mod tests {
     #[ignore = "requires NVIDIA NVENC and CUDA H264 decoding"]
     fn nvenc_emits_each_frame_without_delay() {
         codec_modes_reconfigure_and_force_keyframes("h264_nvenc");
+    }
+    #[test]
+    #[ignore = "requires VAAPI H264 encoding and decoding"]
+    fn vaapi_emits_each_frame_without_delay() {
+        codec_modes_reconfigure_and_force_keyframes("h264_vaapi");
     }
     fn codec_modes_reconfigure_and_force_keyframes(choice: &str) {
         ff::init().unwrap();

@@ -58,6 +58,9 @@ enum Command {
         /// Target kbit/s per active video track.
         #[arg(long, default_value_t = 12000)]
         bitrate: u32,
+        /// Use a fixed H264 quantizer (0..51; lower means higher quality) without a bitrate cap.
+        #[arg(long, conflicts_with = "bitrate")]
+        qp: Option<u8>,
         #[arg(long, default_value = "auto")]
         encoder: String,
         #[arg(long)]
@@ -114,6 +117,7 @@ async fn main() -> Result<()> {
             separate,
             fps,
             bitrate,
+            qp,
             encoder,
             audio,
             input,
@@ -141,6 +145,7 @@ async fn main() -> Result<()> {
                 selection,
                 fps,
                 bitrate,
+                qp,
                 encoder,
                 audio,
                 input,

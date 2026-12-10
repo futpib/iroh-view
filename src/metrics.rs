@@ -52,6 +52,10 @@ impl Samples {
 pub struct HostTiming {
     pub source: u64,
     #[serde(default)]
+    pub qp: Option<u8>,
+    #[serde(default)]
+    pub low_power: bool,
+    #[serde(default)]
     pub gpu_conversion: bool,
     #[serde(default)]
     pub capture_backend: String,

@@ -226,12 +226,14 @@ fn capture(
                             request.fps,
                             request.bitrate,
                             &request.encoder,
+                            request.qp,
                         )?;
                         let capture = x11::Capture::new(source, encoder.gpu_conversion())?;
                         tx.blocking_send(Output::Control(ServerMessage::Encoder {
                             source: source.id,
                             name: encoder.name.clone(),
                             capture: capture.name().into(),
+                            qp: encoder.qp,
                         }))?;
                         entry.insert(Track {
                             source: source.clone(),
@@ -296,6 +298,7 @@ fn capture(
                     source: *id,
                     name: track.encoder.name.clone(),
                     capture: track.capture.name().into(),
+                    qp: track.encoder.qp,
                 }))?;
             }
             let packets = track.encoder.encode(frame, track.key)?;
@@ -327,6 +330,8 @@ fn capture(
                 .map(|(id, t)| crate::metrics::HostTiming {
                     source: *id,
                     gpu_conversion: t.encoder.gpu_conversion(),
+                    qp: t.encoder.qp,
+                    low_power: t.encoder.low_power,
                     capture_backend: t.capture.name().into(),
                     capture: t.capture_time.summary(),
                     encode: t.encode_time.summary(),

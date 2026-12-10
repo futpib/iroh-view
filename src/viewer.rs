@@ -561,7 +561,12 @@ fn ui(
                     source,
                     name,
                     capture,
+                    qp,
                 } => {
+                    ensure!(
+                        qp == request.qp,
+                        "server did not select the requested quantizer mode; update the host"
+                    );
                     stats.encoders.insert(source, name);
                     stats.capture = capture;
                 }

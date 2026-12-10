@@ -117,6 +117,8 @@ impl VaapiConverter {
 
 pub struct Encoder {
     pub name: String,
+    pub qp: Option<u8>,
+    pub low_power: bool,
     encoder: encoder::Video,
     scaler: Option<Scaler>,
     converter: Option<VaapiConverter>,
@@ -130,7 +132,14 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    pub fn new(width: u32, height: u32, fps: u32, bitrate: u32, choice: &str) -> Result<Self> {
+    pub fn new(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        choice: &str,
+        qp: Option<u8>,
+    ) -> Result<Self> {
         let candidates: &[&str] = if choice == "auto" {
             &["h264_vaapi", "h264_nvenc", "libx264"]
         } else {
@@ -138,14 +147,29 @@ impl Encoder {
         };
         let mut errors = Vec::new();
         for name in candidates {
-            match Self::open(width, height, fps, bitrate, name) {
-                Ok(encoder) => return Ok(encoder),
-                Err(e) => errors.push(format!("{name}: {e:#}")),
+            let modes: &[bool] = if *name == "h264_vaapi" && qp.is_some() {
+                &[true, false]
+            } else {
+                &[false]
+            };
+            for &low_power in modes {
+                match Self::open(width, height, fps, bitrate, name, qp, low_power) {
+                    Ok(encoder) => return Ok(encoder),
+                    Err(e) => errors.push(format!("{name} low_power={low_power}: {e:#}")),
+                }
             }
         }
         bail!("no usable encoder: {}", errors.join("; "))
     }
-    fn open(width: u32, height: u32, fps: u32, bitrate: u32, name: &str) -> Result<Self> {
+    fn open(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        name: &str,
+        qp: Option<u8>,
+        low_power: bool,
+    ) -> Result<Self> {
         let width = width & !1;
         let height = height & !1;
         let codec = encoder::find_by_name(name).context("encoder not installed")?;
@@ -156,7 +180,11 @@ impl Encoder {
         encoder.set_height(height);
         encoder.set_time_base((1, fps as i32));
         encoder.set_frame_rate(Some((fps as i32, 1)));
-        encoder.set_bit_rate(bitrate as usize * 1000);
+        encoder.set_bit_rate(if qp.is_some() {
+            0
+        } else {
+            bitrate as usize * 1000
+        });
         encoder.set_max_b_frames(0);
         encoder.set_gop(fps);
         let pixel = match name {
@@ -185,18 +213,29 @@ impl Encoder {
                 options.set("zerolatency", "1");
                 options.set("rc-lookahead", "0");
                 options.set("forced-idr", "1");
+                if qp.is_some() {
+                    options.set("rc", "constqp");
+                }
             }
             "h264_vaapi" => {
                 options.set("async_depth", "1");
-                options.set("rc_mode", "CBR");
+                options.set("rc_mode", if qp.is_some() { "CQP" } else { "CBR" });
+                if low_power {
+                    options.set("low_power", "1");
+                }
             }
             _ => (),
+        }
+        if let Some(qp) = qp {
+            options.set("qp", &qp.to_string());
         }
         let mut converter = None;
         unsafe {
             (*encoder.as_mut_ptr()).thread_count = 1;
-            (*encoder.as_mut_ptr()).rc_buffer_size = (bitrate * 1000 / fps * 2) as i32;
-            (*encoder.as_mut_ptr()).rc_max_rate = i64::from(bitrate) * 1000;
+            if qp.is_none() {
+                (*encoder.as_mut_ptr()).rc_buffer_size = (bitrate * 1000 / fps * 2) as i32;
+                (*encoder.as_mut_ptr()).rc_max_rate = i64::from(bitrate) * 1000;
+            }
             if name == "h264_vaapi" {
                 let mut device = ptr::null_mut();
                 av_result(ff::ffi::av_hwdevice_ctx_create(
@@ -241,6 +280,8 @@ impl Encoder {
         };
         Ok(Self {
             name: name.into(),
+            qp,
+            low_power,
             encoder,
             scaler,
             converter,
@@ -504,22 +545,24 @@ mod tests {
     #[test]
     fn software_codec_round_trip_and_forced_keyframe() {
         ff::init().unwrap();
-        let mut encoder = Encoder::new(128, 64, 60, 1000, "libx264").unwrap();
-        let mut decoder = Decoder::new().unwrap();
-        for i in 0..5 {
-            let mut frame = frame::Video::new(Pixel::BGRA, 128, 64);
-            for p in frame.data_mut(0).as_chunks_mut::<4>().0 {
-                p.copy_from_slice(&[20, 100, 200, 255]);
+        for qp in [None, Some(28)] {
+            let mut encoder = Encoder::new(128, 64, 60, 1000, "libx264", qp).unwrap();
+            let mut decoder = Decoder::new().unwrap();
+            for i in 0..5 {
+                let mut frame = frame::Video::new(Pixel::BGRA, 128, 64);
+                for p in frame.data_mut(0).as_chunks_mut::<4>().0 {
+                    p.copy_from_slice(&[20, 100, 200, 255]);
+                }
+                let packets = encoder.encode(frame, i == 3).unwrap();
+                assert_eq!(packets.len(), 1);
+                if i == 0 || i == 3 {
+                    assert!(packets[0].0);
+                }
+                let decoded = decoder.decode(&packets[0].1).unwrap().unwrap();
+                let decoded = decoder.rgba(&decoded).unwrap();
+                assert_eq!((decoded.width(), decoded.height()), (128, 64));
+                assert!((decoded.data(0)[0] as i32 - 200).abs() < 10);
             }
-            let packets = encoder.encode(frame, i == 3).unwrap();
-            assert_eq!(packets.len(), 1);
-            if i == 0 || i == 3 {
-                assert!(packets[0].0);
-            }
-            let decoded = decoder.decode(&packets[0].1).unwrap().unwrap();
-            let decoded = decoder.rgba(&decoded).unwrap();
-            assert_eq!((decoded.width(), decoded.height()), (128, 64));
-            assert!((decoded.data(0)[0] as i32 - 200).abs() < 10);
         }
     }
 }

@@ -62,8 +62,18 @@ The faster path exposed a local-input issue: a forwarded key could arrive while 
 
 The strengthened native suite passed with GPU capture, conversion, and presentation required, and again with all three CPU/GLX fallbacks forced. Eight unit tests, Clippy with warnings denied, and formatting checks also passed. Every native run restored the original VT and removed its temporary Xauthority copy and processes.
 
-## Remaining verification and work
+## Input scheduling
 
 Input handling now runs separately from capture/encoding and media sending. A native regression streams at 1 fps/1 Mbit/s, injects a held key through the viewer, and requires delivery within 300 ms rather than waiting for the next video frame. The GPU suite passed; a forced CPU/GLX run observed the updated fixture key counter after 41 ms, including CLI startup and polling. This measures event delivery on one machine, not input-to-photon latency. All eight unit tests and Clippy passed.
+
+## Fixed quantization and the low-power encoder
+
+`--qp` provides an explicit quality/traffic tradeoff for fast paths. VAAPI first tries low-power CQP encoding and falls back to its normal engine if initialization fails. The default bitrate mode remains unchanged. The tested Intel iHD driver supports CQP, but not CBR, on its low-power engine, so enabling that engine requires an explicit rate-control change. This is not a performance improvement at equivalent bitrate or image quality.
+
+At QP 28, the same 15-second 1080p60 layout test decoded 893 frames (59.5 fps) with no recovery requests, presentation drops, or CPU video uploads/downloads. Capture averaged 0.40 ms and the encode path 3.57 ms, versus 0.33 ms and 6.44 ms in the preceding CBR run. Decode plus import averaged 1.29 ms and presentation submission 0.28 ms. The measured host capture/encode total is now approximately 4 ms. There is no bitrate cap in this mode.
+
+The native feature suite passed with QP 28, the low-power engine, GPU capture/conversion, and GPU presentation required. A second complete run passed with the default bitrate mode and CPU capture/conversion plus GLX presentation forced. Its 1 fps input regression observed key delivery after 46 ms. Real libx264 round trips cover both bitrate and QP modes, including forced keyframes; eight unit tests, Clippy, and formatting passed. NVENC CQP is implemented but unverified on this host.
+
+## Remaining verification and work
 
 Bounded latency under load, transport loss recovery and congestion behavior, long-running multi-window stress, actual LAN/WAN tests, and a matched Sunshine/Moonlight comparison remain outstanding. The existing Sunshine service on the host is not changed by these tests. No two-machine or physical-display latency conclusion follows from these figures.

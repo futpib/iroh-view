@@ -78,7 +78,26 @@ fn spawn(command: &mut Command, log: &std::path::Path) -> Process {
             .unwrap(),
     )
 }
+fn profile(command: &mut Command) -> &mut Command {
+    if let Ok(qp) = std::env::var("IROH_VIEW_NATIVE_QP") {
+        command.args(["--qp", &qp]);
+    }
+    command
+}
 fn assert_video(stats: &Value, tracks: usize) {
+    if let Ok(qp) = std::env::var("IROH_VIEW_NATIVE_QP") {
+        for timing in stats["host_timing"].as_array().unwrap() {
+            assert_eq!(timing["qp"], qp.parse::<u8>().unwrap());
+        }
+    }
+    if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_LOW_POWER") {
+        for timing in stats["host_timing"].as_array().unwrap() {
+            let source = timing["source"].as_u64().unwrap().to_string();
+            if stats["encoders"][&source] == "h264_vaapi" {
+                assert_eq!(timing["low_power"], expected == "1");
+            }
+        }
+    }
     if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_GPU_CAPTURE") {
         for timing in stats["host_timing"].as_array().unwrap() {
             let source = timing["source"].as_u64().unwrap().to_string();
@@ -368,7 +387,7 @@ fn native_capture_render_input_and_source_lifecycle() {
         if index == 0 {
             command.arg("--input");
         }
-        let mut viewer = spawn(&mut command, &log);
+        let mut viewer = spawn(profile(&mut command), &log);
         if index == 0 {
             sleep(Duration::from_secs(1));
             let first = red_marker_position();
@@ -406,19 +425,21 @@ fn native_capture_render_input_and_source_lifecycle() {
     }
     let stats_path = dir.path().join("dynamic.json");
     let mut viewer = spawn(
-        binary()
-            .args([
-                "view",
-                "--session",
-                &session,
-                "--app",
-                "IrohViewFixture",
-                "--input",
-                "--duration",
-                "8",
-                "--stats",
-            ])
-            .arg(&stats_path),
+        profile(
+            binary()
+                .args([
+                    "view",
+                    "--session",
+                    &session,
+                    "--app",
+                    "IrohViewFixture",
+                    "--input",
+                    "--duration",
+                    "8",
+                    "--stats",
+                ])
+                .arg(&stats_path),
+        ),
         &dir.path().join("dynamic.log"),
     );
     sleep(Duration::from_secs(1));

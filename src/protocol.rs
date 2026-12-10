@@ -42,6 +42,8 @@ pub struct StreamRequest {
     pub selection: Selection,
     pub fps: u32,
     pub bitrate: u32,
+    #[serde(default)]
+    pub qp: Option<u8>,
     pub encoder: String,
     pub audio: bool,
     pub input: bool,
@@ -53,6 +55,10 @@ impl StreamRequest {
         ensure!(
             (100..=200_000).contains(&self.bitrate),
             "bitrate must be 100..200000 kbit/s"
+        );
+        ensure!(
+            self.qp.is_none_or(|qp| qp <= 51),
+            "H264 quantizer must be 0..51"
         );
         ensure!(
             ["auto", "h264_nvenc", "h264_vaapi", "libx264"].contains(&self.encoder.as_str()),
@@ -111,6 +117,8 @@ pub enum ServerMessage {
         source: u64,
         name: String,
         capture: String,
+        #[serde(default)]
+        qp: Option<u8>,
     },
     Error(String),
 }
@@ -289,6 +297,7 @@ mod tests {
     fn profiling_requires_client_opt_in() {
         let request: StreamRequest = serde_json::from_str(r#"{"selection":"Layout","fps":60,"bitrate":12000,"encoder":"auto","audio":false,"input":false}"#).unwrap();
         assert!(!request.profile);
+        assert_eq!(request.qp, None);
         request.validate().unwrap();
     }
     #[test]

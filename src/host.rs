@@ -138,7 +138,58 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
 
 enum Output {
     Control(ServerMessage),
-    Frame(MediaFrame),
+    Frame(MediaFrame, Instant),
+}
+
+const MAX_FRAME_AGE: Duration = Duration::from_millis(50);
+const SEND_BUDGET: Duration = Duration::from_millis(20);
+
+#[derive(Default)]
+struct Delivery {
+    waiting: bool,
+    last_request: Option<Instant>,
+    capture_to_send: crate::metrics::Samples,
+    enqueue: crate::metrics::Samples,
+    expired: u64,
+    timeouts: u64,
+    dependent: u64,
+}
+
+impl Delivery {
+    fn deadline(&mut self, frame: &MediaFrame, captured: Instant, now: Instant) -> Option<Instant> {
+        self.capture_to_send.record(now.duration_since(captured));
+        if now >= captured + MAX_FRAME_AGE {
+            self.expired += 1;
+            self.waiting = frame.source != 0;
+            return None;
+        }
+        if self.waiting && !frame.key {
+            self.dependent += 1;
+            return None;
+        }
+        Some((now + SEND_BUDGET).min(captured + MAX_FRAME_AGE))
+    }
+
+    fn request_recovery(&mut self, source: u64, now: Instant) -> bool {
+        if source != 0
+            && self.waiting
+            && self
+                .last_request
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(100))
+        {
+            self.last_request = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn delivered(&mut self, key: bool) {
+        if key {
+            self.waiting = false;
+            self.last_request = None;
+        }
+    }
 }
 struct Track {
     source: Source,
@@ -318,7 +369,7 @@ fn capture(
                     key,
                     data,
                 };
-                if tx.try_send(Output::Frame(frame)).is_err() {
+                if tx.try_send(Output::Frame(frame, capture_start)).is_err() {
                     track.key = true;
                     track.producer_drops += 1;
                 }
@@ -341,6 +392,11 @@ fn capture(
                     hw_import: t.encoder.hw_import.summary(),
                     encode_submit: t.encoder.submit.summary(),
                     encode_receive: t.encoder.receive.summary(),
+                    capture_to_send: Default::default(),
+                    datagram_enqueue: Default::default(),
+                    expired_frames: 0,
+                    send_timeouts: 0,
+                    dependent_drops: 0,
                 })
                 .collect();
             let _ = tx.try_send(Output::Control(ServerMessage::Performance(metrics)));
@@ -402,8 +458,9 @@ async fn serve(conn: Connection) -> Result<()> {
                 let result: Result<()> = (|| {
                     let mut audio = audio::Capture::new()?;
                     while !stop.load(Ordering::Relaxed) {
+                        let captured = Instant::now();
                         let frame = audio.frame()?;
-                        let _ = tx.try_send(Output::Frame(frame));
+                        let _ = tx.try_send(Output::Frame(frame, captured));
                     }
                     Ok(())
                 })();
@@ -442,6 +499,7 @@ async fn serve(conn: Connection) -> Result<()> {
             }
         }
     }));
+    let mut delivery: HashMap<u64, Delivery> = HashMap::new();
     loop {
         tokio::select! {
             message = control_rx.recv() => {
@@ -453,15 +511,55 @@ async fn serve(conn: Connection) -> Result<()> {
             output = rx.recv() => {
                 let Some(output) = output else { break };
                 match output {
-                    Output::Control(message) => write_message(&mut send, &message).await?,
-                    Output::Frame(frame) => {
+                    Output::Control(mut message) => {
+                        match &mut message {
+                            ServerMessage::Sources(sources) => delivery.retain(|id, _| *id == 0 || sources.iter().any(|s| s.id == *id)),
+                            ServerMessage::Performance(metrics) => {
+                                for timing in metrics {
+                                    if let Some(sent) = delivery.get(&timing.source) {
+                                        timing.capture_to_send = sent.capture_to_send.summary();
+                                        timing.datagram_enqueue = sent.enqueue.summary();
+                                        timing.expired_frames = sent.expired;
+                                        timing.send_timeouts = sent.timeouts;
+                                        timing.dependent_drops = sent.dependent;
+                                    }
+                                }
+                            }
+                            _ => (),
+                        }
+                        write_message(&mut send, &message).await?;
+                    }
+                    Output::Frame(frame, captured) => {
+                        let state = delivery.entry(frame.source).or_default();
+                        let now = Instant::now();
+                        let Some(deadline) = state.deadline(&frame, captured, now) else {
+                            if state.request_recovery(frame.source, now) {
+                                let _ = commands.try_send(ClientMessage::Keyframe(frame.source));
+                            }
+                            continue;
+                        };
                         let mtu = conn.max_datagram_size().context("peer does not support datagrams")?;
                         let packets = fragments(&frame, mtu)?;
-                        let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+                        let mut complete = true;
                         for packet in packets {
-                            match tokio::time::timeout_at(deadline, conn.send_datagram_wait(packet)).await {
+                            // Count time already spent capturing, encoding, and waiting in the queue.
+                            if Instant::now() >= deadline {
+                                complete = false;
+                                break;
+                            }
+                            match tokio::time::timeout_at(deadline.into(), conn.send_datagram_wait(packet)).await {
                                 Ok(result) => result?,
-                                Err(_) => { let _ = commands.try_send(ClientMessage::Keyframe(frame.source)); break; }
+                                Err(_) => { complete = false; break; }
+                            }
+                        }
+                        state.enqueue.record(now.elapsed());
+                        if complete {
+                            state.delivered(frame.key);
+                        } else {
+                            state.timeouts += 1;
+                            state.waiting = frame.source != 0;
+                            if state.request_recovery(frame.source, Instant::now()) {
+                                let _ = commands.try_send(ClientMessage::Keyframe(frame.source));
                             }
                         }
                     }
@@ -472,4 +570,52 @@ async fn serve(conn: Connection) -> Result<()> {
     drop(reader);
     conn.close(0u32.into(), b"stream ended");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_frames_do_not_receive_a_new_send_budget() {
+        let captured = Instant::now();
+        let mut state = Delivery::default();
+        let mut frame = MediaFrame {
+            source: 1,
+            sequence: 1,
+            key: false,
+            data: vec![1],
+        };
+        assert_eq!(
+            state.deadline(&frame, captured, captured + Duration::from_millis(40)),
+            Some(captured + MAX_FRAME_AGE)
+        );
+        let now = captured + MAX_FRAME_AGE;
+        assert!(state.deadline(&frame, captured, now).is_none());
+        assert!(state.request_recovery(1, now));
+        assert!(!state.request_recovery(1, now));
+        assert!(state.deadline(&frame, now, now).is_none());
+        frame.key = true;
+        assert!(state.deadline(&frame, now, now).is_some());
+        state.delivered(true);
+        frame.key = false;
+        assert!(state.deadline(&frame, now, now).is_some());
+        assert_eq!((state.expired, state.dependent), (1, 1));
+    }
+
+    #[test]
+    fn expired_audio_does_not_request_a_video_keyframe() {
+        let captured = Instant::now();
+        let now = captured + MAX_FRAME_AGE;
+        let mut state = Delivery::default();
+        let frame = MediaFrame {
+            source: 0,
+            sequence: 1,
+            key: true,
+            data: vec![1],
+        };
+        assert!(state.deadline(&frame, captured, now).is_none());
+        assert!(!state.request_recovery(0, now));
+        assert!(state.deadline(&frame, now, now).is_some());
+    }
 }

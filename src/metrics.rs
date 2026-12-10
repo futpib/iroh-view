@@ -68,4 +68,14 @@ pub struct HostTiming {
     pub hw_import: Timing,
     pub encode_submit: Timing,
     pub encode_receive: Timing,
+    #[serde(default)]
+    pub capture_to_send: Timing,
+    #[serde(default)]
+    pub datagram_enqueue: Timing,
+    #[serde(default)]
+    pub expired_frames: u64,
+    #[serde(default)]
+    pub send_timeouts: u64,
+    #[serde(default)]
+    pub dependent_drops: u64,
 }

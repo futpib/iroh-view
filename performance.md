@@ -77,3 +77,25 @@ The native feature suite passed with QP 28, the low-power engine, GPU capture/co
 ## Remaining verification and work
 
 Bounded latency under load, transport loss recovery and congestion behavior, long-running multi-window stress, actual LAN/WAN tests, and a matched Sunshine/Moonlight comparison remain outstanding. The existing Sunshine service on the host is not changed by these tests. No two-machine or physical-display latency conclusion follows from these figures.
+
+## Sender deadlines and constrained-network measurements
+
+The sender now gives each frame a deadline measured from capture start. Frames older than 50 ms are discarded; datagram-buffer waits are additionally limited to 20 ms. Partial submissions and expired video trigger keyframe recovery, and queued dependent frames are skipped until a fresh keyframe is submitted. Audio expiry does not generate video recovery requests. New host metrics report capture-to-send age, datagram enqueue time, expiry, timeouts, and dependent-frame drops. These deadlines do not cancel datagrams already inside Iroh or bound network/receiver delay; scheduler delays can also overrun a timeout.
+
+A native Xorg window was streamed over Iroh between the host network namespace and an isolated namespace connected by a temporary veth pair. Both directions had 5 ms of netem delay, a 100-packet queue, and the stated rate limit. The source was one 640×360 animated window, VAAPI CBR at 12 Mbit/s and 60 fps, with GPU presentation. Each run lasted 20 seconds. No random packet loss was requested, but the oversubscribed 8 Mbit/s queue did drop packets. This exercises real Iroh traffic and graphics on one machine; it is simulated networking, not a two-machine LAN/WAN measurement.
+
+| # | Network and sender | Decoded fps | Viewer recovery requests | Final Iroh RTT |
+|---|---|---:|---:|---:|
+| 1 | 20 Mbit/s, previous sender | 59.5 | 0 | 15.7 ms |
+| 2 | 8 Mbit/s, previous sender | 7.1 | 24 | 513.7 ms |
+| 3 | 8 Mbit/s, capture deadlines and dependency skipping | 21.7 | 13 | 411.1 ms |
+
+The constrained run improved throughput but still has unacceptable queueing. It recorded 273 send timeouts and skipped 314 dependent frames. Capture-to-send age stayed below 12.3 ms, so this particular run primarily exercised partial-send recovery, not the 50 ms expiry case. Unit coverage explicitly checks stale-frame deadlines and recovery gating. Reducing offered bitrate to fit the path and addressing packet loss remain necessary.
+
+All ten unit tests, Clippy, and formatting passed. The complete native suite passed with QP 28 and all GPU stages required, and again with the default bitrate mode and CPU/GLX fallbacks forced. Temporary network namespaces, interfaces, session processes, and Xauthority files were removed, and the original VT was restored.
+
+## Local Sunshine/Moonlight reference
+
+A separate temporary Sunshine 2026.914.233613 instance and Moonlight 6.2.0 client were paired on loopback, with native Xorg, Intel VAAPI, KMS capture, a 1080p60 H.264 stream, a 1280×720 viewer, and vsync/frame pacing disabled. Sunshine selected low-power CQP at QP 28 on this driver, despite the requested CBR setting. Moonlight's actual EGL/GLES and VAAPI stream was confirmed in its log and visible screenshot. Its overlay reported 60.14 fps, mean host processing 4.1 ms, decode 0.41 ms, queue delay 0.06 ms, and rendering 1.31 ms. The existing Sunshine service, pairing state, and configuration were untouched; temporary credentials, audio sinks, DRM ACL changes, and VT changes were cleaned up.
+
+This is a useful component-level reference for iroh-view's approximately 4 ms QP-28 host path, not a matched parity result. Both local layout viewers recapture themselves, their placement/content differ, and rate-control, color-range, GOP, telemetry definitions, and actual traffic are not fully matched. Physical input-to-photon latency and real LAN/WAN performance remain unmeasured.

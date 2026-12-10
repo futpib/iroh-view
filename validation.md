@@ -1,5 +1,7 @@
 # Validation record
 
+This records the initial prototype. Subsequent GPU capture, conversion, presentation, and regression-test results are recorded in [performance.md](performance.md).
+
 Checked on 2026-12-09, on one Linux x86-64 host with a native Xorg 1920×1080 display, Openbox, Mesa Intel UHD Graphics (CML GT2), and an NVIDIA Quadro T1000 Max-Q. Rust 1.99 and FFmpeg 9 were used. Sender and viewer ran on the same machine; Iroh media used a direct path. This is a functional validation and short throughput sample, not a controlled latency benchmark.
 
 ## Automated checks

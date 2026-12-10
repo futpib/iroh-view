@@ -53,11 +53,15 @@ pub struct HostTiming {
     pub source: u64,
     #[serde(default)]
     pub gpu_conversion: bool,
+    #[serde(default)]
+    pub capture_backend: String,
     pub capture: Timing,
     pub encode: Timing,
     pub producer_drops: u64,
     pub color_convert: Timing,
     pub hw_upload: Timing,
+    #[serde(default)]
+    pub hw_import: Timing,
     pub encode_submit: Timing,
     pub encode_receive: Timing,
 }

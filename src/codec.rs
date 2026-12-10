@@ -120,9 +120,11 @@ pub struct Encoder {
     encoder: encoder::Video,
     scaler: Option<Scaler>,
     converter: Option<VaapiConverter>,
+    capture_lease: Option<(i64, frame::Video)>,
     sequence: i64,
     pub color_convert: crate::metrics::Samples,
     pub hw_upload: crate::metrics::Samples,
+    pub hw_import: crate::metrics::Samples,
     pub submit: crate::metrics::Samples,
     pub receive: crate::metrics::Samples,
 }
@@ -242,9 +244,11 @@ impl Encoder {
             encoder,
             scaler,
             converter,
+            capture_lease: None,
             sequence: 0,
             color_convert: Default::default(),
             hw_upload: Default::default(),
+            hw_import: Default::default(),
             submit: Default::default(),
             receive: Default::default(),
         })
@@ -254,7 +258,9 @@ impl Encoder {
         mut input: frame::Video,
         force_key: bool,
     ) -> Result<Vec<(bool, Vec<u8>)>> {
-        if let Some(converter) = &mut self.converter {
+        if input.format() != Pixel::VAAPI
+            && let Some(converter) = &mut self.converter
+        {
             let converted = (|| -> Result<_> {
                 let start = std::time::Instant::now();
                 let mut gpu = converter.input.upload(&input)?;
@@ -317,7 +323,17 @@ impl Encoder {
         let mut packet = ff::Packet::empty();
         loop {
             match self.encoder.receive_packet(&mut packet) {
-                Ok(()) => out.push((packet.is_key(), packet.data().unwrap_or_default().to_vec())),
+                Ok(()) => {
+                    out.push((packet.is_key(), packet.data().unwrap_or_default().to_vec()));
+                    if self
+                        .capture_lease
+                        .as_ref()
+                        .is_some_and(|(pts, _)| packet.pts() == Some(*pts))
+                    {
+                        // The completed packet proves the encoder and VPP finished reading it.
+                        self.capture_lease = None;
+                    }
+                }
                 Err(ff::Error::Other { errno }) if errno == libc::EAGAIN => break,
                 Err(e) => return Err(e.into()),
             }
@@ -327,6 +343,40 @@ impl Encoder {
     }
     pub fn gpu_conversion(&self) -> bool {
         self.converter.is_some()
+    }
+    pub fn prepare_capture(&mut self, input: &frame::Video) -> Result<frame::Video> {
+        ensure!(
+            self.capture_lease.is_none(),
+            "previous GPU capture still in flight"
+        );
+        let converter = self
+            .converter
+            .as_mut()
+            .context("GPU conversion unavailable")?;
+        let start = std::time::Instant::now();
+        let mut gpu = frame::Video::empty();
+        gpu.set_format(Pixel::VAAPI);
+        unsafe {
+            (*gpu.as_mut_ptr()).hw_frames_ctx = ff::ffi::av_buffer_ref(converter.input.0);
+            ensure!(
+                !(*gpu.as_ptr()).hw_frames_ctx.is_null(),
+                "cannot reference GPU input pool"
+            );
+            av_result(ff::ffi::av_hwframe_map(
+                gpu.as_mut_ptr(),
+                input.as_ptr(),
+                ff::ffi::AV_HWFRAME_MAP_READ as i32 | ff::ffi::AV_HWFRAME_MAP_DIRECT as i32,
+            ))?;
+        }
+        self.hw_import.record(start.elapsed());
+        gpu.set_pts(Some(self.sequence));
+        gpu.set_color_space(ff::color::Space::RGB);
+        gpu.set_color_range(ff::color::Range::JPEG);
+        let start = std::time::Instant::now();
+        let converted = converter.convert(&gpu)?;
+        self.color_convert.record(start.elapsed());
+        self.capture_lease = Some((self.sequence, gpu));
+        Ok(converted)
     }
 }
 

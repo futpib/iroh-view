@@ -307,10 +307,11 @@ pub struct Capture {
     shm: xshm::Xext,
     image: *mut xlib::XImage,
     info: Box<xshm::XShmSegmentInfo>,
+    gpu: Option<crate::capture_gpu::Capture>,
 }
 
 impl Capture {
-    pub fn new(source: &Source) -> Result<Self> {
+    pub fn new(source: &Source, gpu: bool) -> Result<Self> {
         ensure!(
             source.width >= 2
                 && source.height >= 2
@@ -377,6 +378,29 @@ impl Capture {
             (shm.XShmAttach)(display.raw, &mut *info);
             (display.x.XSync)(display.raw, 0);
             libc::shmctl(info.shmid, libc::IPC_RMID, ptr::null_mut());
+            let gpu = if gpu && std::env::var("IROH_VIEW_GPU_CAPTURE").as_deref() != Ok("0") {
+                let (drawable, x, y) = if composite {
+                    (pixmap, 0, 0)
+                } else {
+                    (display.root(), source.x, source.y)
+                };
+                match crate::capture_gpu::Capture::new(
+                    drawable,
+                    x,
+                    y,
+                    source.width,
+                    source.height,
+                    attr.depth,
+                ) {
+                    Ok(capture) => Some(capture),
+                    Err(e) => {
+                        eprintln!("DRI3 capture unavailable; using MIT-SHM: {e:#}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             Ok(Self {
                 display,
                 source: source.clone(),
@@ -385,10 +409,17 @@ impl Capture {
                 shm,
                 image,
                 info,
+                gpu,
             })
         }
     }
     pub fn frame(&mut self) -> Result<ffmpeg_next::frame::Video> {
+        if let Some(gpu) = &self.gpu {
+            match gpu.frame() {
+                Ok(frame) => return Ok(frame),
+                Err(e) => self.disable_gpu(&e),
+            }
+        }
         unsafe {
             let (drawable, x, y) = if self.pixmap != 0 {
                 (self.pixmap, 0, 0)
@@ -417,6 +448,17 @@ impl Capture {
                     .copy_from_slice(&src[row * src_stride..row * src_stride + w as usize * 4]);
             }
             Ok(frame)
+        }
+    }
+    pub fn disable_gpu(&mut self, error: &anyhow::Error) {
+        eprintln!("DRI3 capture failed; using MIT-SHM: {error:#}");
+        self.gpu = None;
+    }
+    pub fn name(&self) -> &'static str {
+        if self.gpu.is_some() {
+            "XComposite/DRI3 (GPU snapshot)"
+        } else {
+            "XComposite/MIT-SHM (CPU copy)"
         }
     }
 }
@@ -546,6 +588,15 @@ impl InputSink {
                     }
                     let code = (d.x.XKeysymToKeycode)(d.raw, *keysym) as u32;
                     if code > 0 {
+                        if *down && !self.keys.contains(&code) {
+                            let mut keys = [0i8; 32];
+                            (d.x.XQueryKeymap)(d.raw, keys.as_mut_ptr());
+                            // A local viewer shares the originating device's pressed state.
+                            // Re-arm it so the focused source receives a fresh press.
+                            if keys[code as usize / 8] & (1 << (code % 8)) != 0 {
+                                (self.test.XTestFakeKeyEvent)(d.raw, code, 0, 0);
+                            }
+                        }
                         (self.test.XTestFakeKeyEvent)(d.raw, code, i32::from(*down), 0);
                         if *down {
                             self.keys.insert(code);

@@ -201,7 +201,6 @@ fn capture(
                     if let std::collections::hash_map::Entry::Vacant(entry) =
                         tracks.entry(source.id)
                     {
-                        let capture = x11::Capture::new(source)?;
                         let encoder = Encoder::new(
                             source.width,
                             source.height,
@@ -209,10 +208,11 @@ fn capture(
                             request.bitrate,
                             &request.encoder,
                         )?;
+                        let capture = x11::Capture::new(source, encoder.gpu_conversion())?;
                         tx.blocking_send(Output::Control(ServerMessage::Encoder {
                             source: source.id,
                             name: encoder.name.clone(),
-                            capture: "XComposite/MIT-SHM (CPU copy)".into(),
+                            capture: capture.name().into(),
                         }))?;
                         entry.insert(Track {
                             source: source.clone(),
@@ -247,8 +247,9 @@ fn capture(
             }
         }
         for (id, track) in &mut tracks {
+            let previous_capture = track.capture.name();
             let capture_start = Instant::now();
-            let frame = match track.capture.frame() {
+            let mut frame = match track.capture.frame() {
                 Ok(f) => f,
                 Err(e) => {
                     track.capture_failures += 1;
@@ -267,6 +268,22 @@ fn capture(
             track.capture_failures = 0;
             track.capture_time.record(capture_start.elapsed());
             let encode_start = Instant::now();
+            if frame.format() == ffmpeg_next::format::Pixel::DRM_PRIME {
+                frame = match track.encoder.prepare_capture(&frame) {
+                    Ok(gpu) => gpu,
+                    Err(e) => {
+                        track.capture.disable_gpu(&e);
+                        track.capture.frame()?
+                    }
+                };
+            }
+            if previous_capture != track.capture.name() {
+                tx.blocking_send(Output::Control(ServerMessage::Encoder {
+                    source: *id,
+                    name: track.encoder.name.clone(),
+                    capture: track.capture.name().into(),
+                }))?;
+            }
             let packets = track.encoder.encode(frame, track.key)?;
             track.encode_time.record(encode_start.elapsed());
             if std::env::var_os("IROH_VIEW_TRACE").is_some()
@@ -296,11 +313,13 @@ fn capture(
                 .map(|(id, t)| crate::metrics::HostTiming {
                     source: *id,
                     gpu_conversion: t.encoder.gpu_conversion(),
+                    capture_backend: t.capture.name().into(),
                     capture: t.capture_time.summary(),
                     encode: t.encode_time.summary(),
                     producer_drops: t.producer_drops,
                     color_convert: t.encoder.color_convert.summary(),
                     hw_upload: t.encoder.hw_upload.summary(),
+                    hw_import: t.encoder.hw_import.summary(),
                     encode_submit: t.encoder.submit.summary(),
                     encode_receive: t.encoder.receive.summary(),
                 })

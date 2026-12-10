@@ -7,6 +7,22 @@ use std::{
 };
 
 struct Process(Child);
+struct TestDirectory(Option<tempfile::TempDir>);
+impl TestDirectory {
+    fn path(&self) -> &std::path::Path {
+        self.0.as_ref().unwrap().path()
+    }
+}
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "native failure artifacts: {}",
+                self.0.take().unwrap().keep().display()
+            );
+        }
+    }
+}
 struct SessionFiles(std::path::PathBuf);
 impl Drop for SessionFiles {
     fn drop(&mut self) {
@@ -63,6 +79,25 @@ fn spawn(command: &mut Command, log: &std::path::Path) -> Process {
     )
 }
 fn assert_video(stats: &Value, tracks: usize) {
+    if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_GPU_CAPTURE") {
+        for timing in stats["host_timing"].as_array().unwrap() {
+            let source = timing["source"].as_u64().unwrap().to_string();
+            if stats["encoders"][&source] == "h264_vaapi" {
+                assert_eq!(
+                    timing["capture_backend"].as_str().unwrap().contains("DRI3"),
+                    expected == "1",
+                    "unexpected capture path: {stats}"
+                );
+                if expected == "1" {
+                    assert_eq!(
+                        timing["hw_upload"]["count"], 0,
+                        "GPU capture was uploaded again"
+                    );
+                    assert!(timing["hw_import"]["count"].as_u64().unwrap() > 40);
+                }
+            }
+        }
+    }
     if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_GPU_CONVERT") {
         for timing in stats["host_timing"].as_array().unwrap() {
             let source = timing["source"].as_u64().unwrap().to_string();
@@ -273,7 +308,7 @@ fn native_capture_render_input_and_source_lifecycle() {
         !String::from_utf8_lossy(&info.stdout).contains("XWAYLAND"),
         "XWayland is not native Xorg coverage"
     );
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TestDirectory(Some(tempfile::tempdir().unwrap()));
     let report = dir.path().join("fixture.json");
     let _fixture = spawn(
         binary()
@@ -399,7 +434,7 @@ fn native_capture_render_input_and_source_lifecycle() {
         .to_owned();
     assert!(
         Command::new("xdotool")
-            .args(["key", "--window", &id, "a"])
+            .args(["key", "--delay", "100", "--window", &id, "a"])
             .status()
             .unwrap()
             .success()

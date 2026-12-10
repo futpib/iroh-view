@@ -42,6 +42,26 @@ VAAPI now uploads BGRA and converts to NV12 with `scale_vaapi`. Unsupported filt
 
 The full native feature suite passed with GPU conversion and presentation required. A separate run forces CPU conversion and GLX presentation to exercise both fallbacks. These tests check visible moving pixels as well as frame counters. Capture and upload copies remain significant costs; eliminating those is the next target.
 
+## GPU capture, 2026-12-10
+
+The VAAPI path now takes GPU snapshots through XCopyArea into owned pixmaps, waits on XSync fences, exports DRI3 DMA-BUFs, and maps them directly into VAAPI. Snapshot references survive through encoded packet completion, preventing premature reuse. MIT-SHM remains available for unsupported drivers/layouts and for software/NVENC encoding.
+
+The same 15-second 1080p layout run produced 893 frames (59.5 fps), with no recovery requests, presentation drops, or CPU uploads/downloads in the video path. This still performs GPU copies for the snapshots and color conversion.
+
+| # | Measurement, mean | Original prototype | GPU capture, conversion and presentation |
+|---|---|---:|---:|
+| 1 | Capture | 3.65 ms | 0.33 ms |
+| 2 | Encode path, including conversion/import | 16.06 ms | 6.44 ms |
+| 3 | Decode plus import/upload | 12.46 ms | 1.37 ms |
+| 4 | Presentation submission | 0.15 ms | 0.21 ms |
+| 5 | Decoded fps | 50.0 | 59.5 |
+
+These are stage measurements, not a measured end-to-end latency. GPU import averaged 0.029 ms and CPU hardware upload count was zero. The encoder retained its original quality/rate-control settings. The native suite additionally checks that VAAPI sources actually use DRI3 and perform no uploads.
+
+The faster path exposed a local-input issue: a forwarded key could arrive while the originating key was still down on the same X server. XTest then did not deliver a fresh press to the source, despite its correct focus. Input now re-arms such a key before forwarding its first press. The native test holds its originating key for 100 ms to exercise this case.
+
+The strengthened native suite passed with GPU capture, conversion, and presentation required, and again with all three CPU/GLX fallbacks forced. Eight unit tests, Clippy with warnings denied, and formatting checks also passed. Every native run restored the original VT and removed its temporary Xauthority copy and processes.
+
 ## Remaining verification and work
 
-GPU capture and encoder imports, bounded latency under load, transport loss recovery and congestion behavior, long-running multi-window stress, actual LAN/WAN tests, and a matched Sunshine/Moonlight comparison remain outstanding. The existing Sunshine service on the host is not changed by these tests. No two-machine or physical-display latency conclusion follows from these figures.
+Bounded latency under load, transport loss recovery and congestion behavior, long-running multi-window stress, actual LAN/WAN tests, and a matched Sunshine/Moonlight comparison remain outstanding. The existing Sunshine service on the host is not changed by these tests. No two-machine or physical-display latency conclusion follows from these figures.

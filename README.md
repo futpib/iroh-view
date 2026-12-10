@@ -2,7 +2,7 @@
 
 Linux X11 window, application, monitor, and desktop streaming over Iroh. All project-owned runtime code is Rust. FFmpeg, Opus, PulseAudio, X11, and OpenGL are native libraries accessed through Rust bindings or Rust FFI; this is not a pure-Rust codec or graphics stack.
 
-**Working prototype, not yet a Sunshine/Moonlight performance replacement.** Hardware encoding/decoding works. VAAPI converts captured RGB pixels on the GPU, and decoded frames can be presented through EGL/DMA-BUF without CPU downloads or RGBA uploads. Capture still copies through CPU memory. Wayland is future work.
+**Working prototype, not yet a Sunshine/Moonlight performance replacement.** On supported Xorg/VAAPI drivers, capture, color conversion, encoding, decoding, and presentation now stay in GPU memory. CPU capture/conversion and RGBA presentation remain fallbacks. Wayland is future work.
 
 ## Build and run
 
@@ -79,7 +79,7 @@ SSH here authenticates the session and bootstrap; it is not a fallback media tun
 
 | # | Stage | Current implementation |
 |---|---|---|
-| 1 | Capture | XComposite named pixmaps for windows; MIT-SHM reads for windows, monitors, and the root layout. 8-bit TrueColor, little-endian pixels. Odd dimensions are rounded down for H.264. |
+| 1 | Capture | XComposite named pixmaps for windows. DRI3 GPU snapshots and VAAPI imports for windows, monitors, and root layouts, with MIT-SHM fallback. 8-bit TrueColor, little-endian pixels. Odd dimensions are rounded down for H.264. |
 | 2 | Encode | In-process FFmpeg. `auto` tries VAAPI, NVENC, then libx264. VAAPI GPU color conversion with CPU fallback. No B frames, short GOP, low-delay settings, keyframe requests after loss. |
 | 3 | Transport | Reliable framed control messages and fragmented, unreliable QUIC datagrams. Bounded queues and reassembly, expiry of incomplete frames, rejection of stale packets. |
 | 4 | Decode | In-process H.264, VAAPI when available with software fallback. GPU frames stay on the GPU when DMA-BUF import is supported. |
@@ -103,9 +103,11 @@ For controlled comparisons or driver troubleshooting, set `IROH_VIEW_GPU_IMPORT=
 
 Set `IROH_VIEW_GPU_CONVERT=0` on the host to force CPU color conversion. Otherwise VAAPI uses its video processing engine for BGRA-to-NV12 conversion when supported. `host_timing[].gpu_conversion` reports the active path. GPU conversion submission is asynchronous, so compare total `encode` time rather than just `color_convert` time.
 
+Set `IROH_VIEW_GPU_CAPTURE=0` on the host to force MIT-SHM capture. GPU capture requires DRI3 1.2, XSync fences, a supported single-plane RGB DMA-BUF layout, and VAAPI GPU conversion/import support. It copies into owned GPU pixmaps, waits for X11 rendering completion, and keeps each snapshot leased until its encoded packet completes. It never reads a mutable application backing buffer directly. Per-source `capture_backend` and `hw_import` timings identify the actual path; `hw_upload.count` stays zero for GPU capture. Unsupported layouts, drivers, and imports fall back automatically. NVENC and libx264 currently use MIT-SHM.
+
 Native same-machine testing on an Intel UHD GPU demonstrated approximately 59 fps per 640×360 window for two simultaneous tracks. Single-window streams also passed through SSH and iroh-ssh bootstrap. This establishes working media and authentication paths, **not LAN/WAN latency or parity with Sunshine/Moonlight**. See [validation.md](validation.md) for the exact tested scope.
 
-The next performance work is DMA-BUF/DRI3 capture and encoder imports, pacing and bitrate adaptation, then benchmarks on two machines against Sunshine/Moonlight. [Performance measurements](performance.md) track improvements against the initial prototype. Those changes preserve the SSH bootstrap and Iroh protocol structure. Remote cursor shapes, clipboard, HDR, per-app audio, and Wayland capture/input are not implemented. The host currently shares one X11 screen's monitor layout; multiple independent X screens require separate host sessions.
+The next performance work is pacing and bitrate adaptation, then benchmarks on two machines against Sunshine/Moonlight. [Performance measurements](performance.md) track improvements against the initial prototype. Those changes preserve the SSH bootstrap and Iroh protocol structure. Remote cursor shapes, clipboard, HDR, per-app audio, and Wayland capture/input are not implemented. The host currently shares one X11 screen's monitor layout; multiple independent X screens require separate host sessions.
 
 ## Verification
 
@@ -122,4 +124,4 @@ DISPLAY=:0 XAUTHORITY=/path/to/authorized/cookie \
   cargo test --test native -- --ignored --nocapture
 ```
 
-It checks displayed colors, orientation and visible animation, hardware OpenGL, all selection/presentation modes, software encoding fallback, transient-dialog addition/removal, resizing, keyboard and mouse delivery, unauthorized Iroh identity rejection, and one-use authorization. `IROH_VIEW_EXPECT_GPU_IMPORT=1` additionally requires DMA-BUF presentation; `IROH_VIEW_EXPECT_GPU_IMPORT=0` requires the copy fallback. `IROH_VIEW_EXPECT_GPU_CONVERT=1` requires VAAPI GPU conversion; `0` requires CPU conversion. XWayland is rejected and a software OpenGL renderer fails the test. It does not switch VTs, grant device permissions, or start a window manager for you. Unit tests cover datagram reassembly and a real codec round trip. Temporary session processes and files are cleaned up by the test.
+It checks displayed colors, orientation and visible animation, hardware OpenGL, all selection/presentation modes, software encoding fallback, transient-dialog addition/removal, resizing, held-key and mouse delivery, unauthorized Iroh identity rejection, and one-use authorization. `IROH_VIEW_EXPECT_GPU_IMPORT=1` additionally requires DMA-BUF presentation; `IROH_VIEW_EXPECT_GPU_IMPORT=0` requires the copy fallback. `IROH_VIEW_EXPECT_GPU_CONVERT=1` requires VAAPI GPU conversion; `0` requires CPU conversion. `IROH_VIEW_EXPECT_GPU_CAPTURE=1` requires DRI3 capture without uploads; `0` requires MIT-SHM. XWayland is rejected and a software OpenGL renderer fails the test. It does not switch VTs, grant device permissions, or start a window manager for you. Unit tests cover datagram reassembly and a real codec round trip. Temporary session processes and files are cleaned up by the test; diagnostic logs are retained on failure.

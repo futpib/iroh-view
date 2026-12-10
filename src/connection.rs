@@ -89,7 +89,7 @@ pub fn session_name() -> Result<String> {
     })
 }
 
-fn local_display(display: &str) -> Result<(u32, u32)> {
+pub(crate) fn local_display(display: &str) -> Result<(u32, u32)> {
     let suffix = display
         .strip_prefix(':')
         .or_else(|| display.strip_prefix("unix:"))

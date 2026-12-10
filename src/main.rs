@@ -2,6 +2,7 @@ mod audio;
 mod capture_gpu;
 mod codec;
 mod connection;
+mod desktop;
 mod graphics;
 mod host;
 mod metrics;
@@ -86,6 +87,8 @@ enum Command {
         #[arg(long)]
         session: String,
     },
+    #[command(hide = true)]
+    ProbeDisplay,
     /// Animated X11 windows and input counters for end-to-end verification.
     Fixture {
         #[arg(long)]
@@ -102,14 +105,25 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let command = Cli::parse().command;
+    if matches!(command, Command::Host { .. }) {
+        desktop::prepare_host()?;
+    }
     x11::init()?;
+    if matches!(command, Command::ProbeDisplay) {
+        return desktop::probe();
+    }
     ffmpeg_next::init()?;
     ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Error);
-    match Cli::parse().command {
+    tokio::runtime::Runtime::new()?.block_on(run(command))
+}
+
+async fn run(command: Command) -> Result<()> {
+    match command {
         Command::Host { session, no_relay } => host::run(session, no_relay).await,
         Command::Bootstrap { session } => connection::bootstrap_stdio(&session).await,
+        Command::ProbeDisplay => desktop::probe(),
         Command::Sources { target } => {
             let mut peer = connection::connect(&target).await?;
             protocol::write_message(&mut peer.send, &protocol::ClientMessage::List).await?;

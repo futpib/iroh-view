@@ -356,11 +356,47 @@ fn native_capture_render_input_and_source_lifecycle() {
     let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap();
     let _session_files =
         SessionFiles(std::path::Path::new(&runtime).join(format!("iroh-view/{session}")));
-    let _host = spawn(
-        binary().args(["host", "--no-relay", "--session", &session]),
+    let mut host = spawn(
+        binary()
+            .args(["host", "--no-relay", "--session", &session])
+            .env_remove("DISPLAY")
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("XDG_SESSION_TYPE", "tty"),
         &dir.path().join("host.log"),
     );
-    wait_file(&std::path::Path::new(&runtime).join(format!("iroh-view/{session}.json")));
+    let published = std::path::Path::new(&runtime).join(format!("iroh-view/{session}.json"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !published.exists() {
+        if host.0.try_wait().unwrap().is_some() {
+            let error = fs::read_to_string(dir.path().join("host.log")).unwrap();
+            assert!(
+                error.contains("multiple accessible X11 desktops"),
+                "{error}"
+            );
+            assert!(
+                error.contains(&display),
+                "the native test display was not discovered: {error}"
+            );
+            eprintln!(
+                "Discovery reported multiple desktops; selecting {display} without XAUTHORITY"
+            );
+            host = spawn(
+                binary()
+                    .args(["host", "--no-relay", "--session", &session])
+                    .env("DISPLAY", &display)
+                    .env_remove("XAUTHORITY")
+                    .env_remove("WAYLAND_DISPLAY")
+                    .env("XDG_SESSION_TYPE", "tty"),
+                &dir.path().join("host-selected.log"),
+            );
+            wait_file(&published);
+            break;
+        }
+        assert!(Instant::now() < deadline, "desktop discovery timed out");
+        sleep(Duration::from_millis(20));
+    }
+    let _host = host;
     sleep(Duration::from_millis(500));
     assert_bootstrap_authorization(&session);
     let list = binary()

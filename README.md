@@ -13,11 +13,15 @@ cargo build --release
 cargo install --path . --locked
 ```
 
-Run the host **inside the graphical session being shared**, as its ordinary user:
+Run the host as the desktop's ordinary user, from its graphical terminal or an SSH shell:
 
 ```sh
 iroh-view host
 ```
+
+When `DISPLAY` is unset, the host first queries systemd-logind's session API and the systemd user manager's published environment over D-Bus. It verifies X11 access before attaching. If those interfaces are unavailable or lack usable credentials, it falls back to display and Xauthority paths from processes owned by the same user. The SSH shell's `XDG_SESSION_TYPE=tty` is expected and does not prevent discovery. An X11 desktop must already be logged in; this command does not start one.
+
+Registered X11 login sessions take priority over unregistered displays. With multiple accessible candidates, select one with `DISPLAY=:N iroh-view host`. A working explicit display is preserved; if it lacks credentials, the host looks for matching credentials. An explicit `XAUTHORITY` is always honored. Discovery does not read other users' environments or elevate privileges. XWayland is excluded from automatic selection because full Wayland desktop capture is not implemented.
 
 The host defaults to a session name derived from `DISPLAY`, such as `x11-0`. An explicit name is useful with multiple desktops:
 

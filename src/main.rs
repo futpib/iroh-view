@@ -1,4 +1,5 @@
 mod audio;
+mod capture_cuda;
 mod capture_gpu;
 mod codec;
 mod connection;

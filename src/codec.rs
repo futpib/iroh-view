@@ -28,7 +28,12 @@ impl FramePool {
             let pool = Self(ff::ffi::av_hwframe_ctx_alloc(device));
             ensure!(!pool.0.is_null(), "cannot allocate GPU frame pool");
             let context = (*pool.0).data.cast::<ff::ffi::AVHWFramesContext>();
-            (*context).format = Pixel::VAAPI.into();
+            let kind = (*(*device).data.cast::<ff::ffi::AVHWDeviceContext>()).type_;
+            (*context).format = if kind == ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA {
+                Pixel::CUDA.into()
+            } else {
+                Pixel::VAAPI.into()
+            };
             (*context).sw_format = format.into();
             (*context).width = width as i32;
             (*context).height = height as i32;
@@ -37,10 +42,16 @@ impl FramePool {
             Ok(pool)
         }
     }
-    fn upload(&self, input: &frame::Video) -> Result<frame::Video> {
+    fn allocate(&self) -> Result<frame::Video> {
         let mut gpu = frame::Video::empty();
         unsafe {
             av_result(ff::ffi::av_hwframe_get_buffer(self.0, gpu.as_mut_ptr(), 0))?;
+        }
+        Ok(gpu)
+    }
+    fn upload(&self, input: &frame::Video) -> Result<frame::Video> {
+        let mut gpu = self.allocate()?;
+        unsafe {
             av_result(ff::ffi::av_hwframe_transfer_data(
                 gpu.as_mut_ptr(),
                 input.as_ptr(),
@@ -60,6 +71,21 @@ impl Drop for FramePool {
 struct VaapiConverter {
     graph: ff::filter::Graph,
     input: FramePool,
+}
+
+struct CudaConverter {
+    capture: crate::capture_cuda::Capture,
+    input: FramePool,
+}
+
+impl CudaConverter {
+    unsafe fn new(device: *mut ff::ffi::AVBufferRef, width: u32, height: u32) -> Result<Self> {
+        unsafe {
+            let input = FramePool::new(device, width, height, Pixel::RGBA)?;
+            let capture = crate::capture_cuda::Capture::new(device, width, height)?;
+            Ok(Self { capture, input })
+        }
+    }
 }
 
 impl VaapiConverter {
@@ -123,6 +149,7 @@ pub struct Encoder {
     encoder: encoder::Video,
     scaler: Option<Scaler>,
     converter: Option<VaapiConverter>,
+    cuda: Option<CudaConverter>,
     capture_lease: Option<(i64, frame::Video)>,
     sequence: i64,
     pub color_convert: crate::metrics::Samples,
@@ -142,7 +169,13 @@ impl Encoder {
         qp: Option<u8>,
     ) -> Result<Self> {
         let candidates: &[&str] = if choice == "auto" {
-            &["h264_vaapi", "h264_nvenc", "libx264"]
+            if crate::graphics::renderer_vendor()
+                .is_ok_and(|vendor| vendor.to_lowercase().contains("nvidia"))
+            {
+                &["h264_nvenc", "h264_vaapi", "libx264"]
+            } else {
+                &["h264_vaapi", "h264_nvenc", "libx264"]
+            }
         } else {
             &[choice]
         };
@@ -188,7 +221,7 @@ impl Encoder {
         });
         encoder.set_max_b_frames(0);
         encoder.set_gop(fps);
-        let pixel = match name {
+        let mut pixel = match name {
             "h264_vaapi" => Pixel::NV12,
             "h264_nvenc" => Pixel::BGRA,
             _ => Pixel::YUV420P,
@@ -231,6 +264,7 @@ impl Encoder {
             options.set("qp", &qp.to_string());
         }
         let mut converter = None;
+        let mut cuda = None;
         unsafe {
             (*encoder.as_mut_ptr()).thread_count = 1;
             if qp.is_none() {
@@ -264,6 +298,37 @@ impl Encoder {
                 (*context).initial_pool_size = 4;
                 av_result(ff::ffi::av_hwframe_ctx_init(frames))?;
             }
+            if name == "h264_nvenc" && std::env::var("IROH_VIEW_GPU_CONVERT").as_deref() != Ok("0")
+            {
+                let mut device = ptr::null_mut();
+                let initialized = ff::ffi::av_hwdevice_ctx_create(
+                    &mut device,
+                    ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                );
+                if initialized >= 0 {
+                    match CudaConverter::new(device, width, height) {
+                        Ok(capture) => {
+                            (*encoder.as_mut_ptr()).hw_device_ctx = device;
+                            (*encoder.as_mut_ptr()).hw_frames_ctx =
+                                ff::ffi::av_buffer_ref(capture.input.0);
+                            ensure!(
+                                !(*encoder.as_ptr()).hw_frames_ctx.is_null(),
+                                "cannot reference CUDA input pool"
+                            );
+                            pixel = Pixel::RGBA;
+                            encoder.set_format(Pixel::CUDA);
+                            cuda = Some(capture);
+                        }
+                        Err(e) => {
+                            eprintln!("CUDA capture unavailable; using CPU frames: {e:#}");
+                            ff::ffi::av_buffer_unref(&mut device);
+                        }
+                    }
+                }
+            }
         }
         let encoder = encoder.open_with(options)?;
         let scaler = if pixel == Pixel::BGRA {
@@ -287,6 +352,7 @@ impl Encoder {
             encoder,
             scaler,
             converter,
+            cuda,
             capture_lease: None,
             sequence: 0,
             color_convert: Default::default(),
@@ -324,7 +390,7 @@ impl Encoder {
                 }
             }
         }
-        if input.format() != Pixel::VAAPI
+        if !matches!(input.format(), Pixel::VAAPI | Pixel::CUDA)
             && let Some(scaler) = &mut self.scaler
         {
             let start = std::time::Instant::now();
@@ -332,6 +398,13 @@ impl Encoder {
             scaler.run(&input, &mut output)?;
             input = output;
             self.color_convert.record(start.elapsed());
+        }
+        if input.format() != Pixel::CUDA
+            && let Some(cuda) = &self.cuda
+        {
+            let start = std::time::Instant::now();
+            input = cuda.input.upload(&input)?;
+            self.hw_upload.record(start.elapsed());
         }
         if self.name == "h264_vaapi" && input.format() != Pixel::VAAPI {
             let start = std::time::Instant::now();
@@ -385,9 +458,16 @@ impl Encoder {
         Ok(out)
     }
     pub fn gpu_conversion(&self) -> bool {
-        self.converter.is_some()
+        self.converter.is_some() || self.cuda.is_some()
     }
     pub fn prepare_capture(&mut self, input: &frame::Video) -> Result<frame::Video> {
+        if let Some(cuda) = &mut self.cuda {
+            let start = std::time::Instant::now();
+            let mut output = cuda.input.allocate()?;
+            cuda.capture.copy(input, &mut output)?;
+            self.hw_import.record(start.elapsed());
+            return Ok(output);
+        }
         ensure!(
             self.capture_lease.is_none(),
             "previous GPU capture still in flight"

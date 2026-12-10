@@ -213,3 +213,106 @@ impl Drop for Textures {
         unsafe { ffi::av_buffer_unref(&mut self.device) };
     }
 }
+
+pub struct CaptureTexture {
+    driver: Driver,
+    device: *mut ffi::AVBufferRef,
+    context: Handle,
+    stream: Handle,
+    resource: Handle,
+    shape: (u32, u32),
+}
+
+impl CaptureTexture {
+    pub unsafe fn new(
+        device: *mut ffi::AVBufferRef,
+        texture: glow::Texture,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        unsafe {
+            let driver = Driver::load()?;
+            let device = ffi::av_buffer_ref(device);
+            ensure!(!device.is_null(), "cannot reference CUDA capture device");
+            let hw = &*(*device).data.cast::<ffi::AVHWDeviceContext>();
+            let context = &*hw.hwctx.cast::<ffi::AVCUDADeviceContext>();
+            let mut result = Self {
+                driver,
+                device,
+                context: context.cuda_ctx.cast(),
+                stream: context.stream.cast(),
+                resource: ptr::null_mut(),
+                shape: (width, height),
+            };
+            result.driver.in_context(result.context, || {
+                checked(
+                    (result.driver.register)(
+                        &mut result.resource,
+                        texture.0.get(),
+                        glow::TEXTURE_2D,
+                        1,
+                    ),
+                    "register capture texture",
+                )
+            })?;
+            Ok(result)
+        }
+    }
+    pub fn copy_to(&mut self, frame: &mut Video) -> Result<()> {
+        ensure!(
+            frame.format() == Pixel::CUDA && self.shape == (frame.width(), frame.height()),
+            "CUDA capture frame dimensions changed"
+        );
+        unsafe {
+            let frames = (*frame.as_ptr()).hw_frames_ctx;
+            ensure!(!frames.is_null(), "missing CUDA capture frame pool");
+            let frames = &*(*frames).data.cast::<ffi::AVHWFramesContext>();
+            let device = &*(*frames.device_ref).data.cast::<ffi::AVHWDeviceContext>();
+            let context = &*device.hwctx.cast::<ffi::AVCUDADeviceContext>();
+            ensure!(
+                frames.sw_format == Pixel::RGBA.into() && context.cuda_ctx.cast() == self.context,
+                "incompatible CUDA capture frame pool"
+            );
+            self.driver.in_context(self.context, || {
+                checked(
+                    (self.driver.map)(1, &mut self.resource, self.stream),
+                    "map capture texture",
+                )?;
+                let copied = (|| -> Result<()> {
+                    let mut array = ptr::null_mut();
+                    checked(
+                        (self.driver.array)(&mut array, self.resource, 0, 0),
+                        "capture array",
+                    )?;
+                    let mut copy: Copy2d = std::mem::zeroed();
+                    copy.src_type = 3;
+                    copy.src_array = array;
+                    copy.dst_type = 2;
+                    copy.dst_device = (*frame.as_ptr()).data[0] as usize;
+                    copy.dst_pitch = (*frame.as_ptr()).linesize[0].try_into()?;
+                    copy.width = frame.width() as usize * 4;
+                    copy.height = frame.height() as usize;
+                    checked((self.driver.copy)(&copy), "copy capture texture")
+                })();
+                let unmapped = checked(
+                    (self.driver.unmap)(1, &mut self.resource, self.stream),
+                    "unmap capture texture",
+                );
+                copied?;
+                unmapped
+            })
+        }
+    }
+}
+
+impl Drop for CaptureTexture {
+    fn drop(&mut self) {
+        let _ = self.driver.in_context(self.context, || {
+            if !self.resource.is_null() {
+                unsafe { (self.driver.unregister)(self.resource) };
+            }
+            Ok(())
+        });
+        unsafe { ffi::av_buffer_unref(&mut self.device) };
+    }
+}

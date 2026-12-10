@@ -12,6 +12,65 @@ pub struct Egl {
 }
 
 impl Egl {
+    pub fn offscreen(native: *mut x11_dl::xlib::Display) -> Result<(Self, glow::Context)> {
+        let api = unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required()? };
+        let display = unsafe { api.get_display(native.cast()) }.context("no EGL display")?;
+        api.initialize(display)?;
+        let config = (|| -> Result<_> {
+            api.bind_api(egl::OPENGL_API)?;
+            api.choose_first_config(
+                display,
+                &[
+                    egl::SURFACE_TYPE,
+                    egl::PBUFFER_BIT,
+                    egl::RENDERABLE_TYPE,
+                    egl::OPENGL_BIT,
+                    egl::RED_SIZE,
+                    8,
+                    egl::GREEN_SIZE,
+                    8,
+                    egl::BLUE_SIZE,
+                    8,
+                    egl::NONE,
+                ],
+            )?
+            .context("no EGL pbuffer configuration")
+        })();
+        let config = match config {
+            Ok(config) => config,
+            Err(e) => {
+                let _ = api.terminate(display);
+                return Err(e);
+            }
+        };
+        let mut result = Self {
+            api,
+            display,
+            config,
+            context: None,
+            surface: None,
+        };
+        result.context = Some(
+            result
+                .api
+                .create_context(display, config, None, &[egl::NONE])?,
+        );
+        result.surface = Some(result.api.create_pbuffer_surface(
+            display,
+            config,
+            &[egl::WIDTH, 1, egl::HEIGHT, 1, egl::NONE],
+        )?);
+        result.make_current()?;
+        let gl = unsafe {
+            glow::Context::from_loader_function(|name| {
+                result
+                    .api
+                    .get_proc_address(name)
+                    .map_or(ptr::null(), |p| p as *const _)
+            })
+        };
+        Ok((result, gl))
+    }
     pub fn prepare(native: *mut x11_dl::xlib::Display) -> Result<(Self, u64)> {
         let api = unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required()? };
         let display = unsafe { api.get_display(native.cast()) }.context("no EGL display")?;
@@ -212,4 +271,10 @@ pub fn export_frame(frame: &ffmpeg_next::frame::Video) -> Result<ffmpeg_next::fr
     mapped.set_width(frame.width());
     mapped.set_height(frame.height());
     Ok(mapped)
+}
+
+pub fn renderer_vendor() -> Result<String> {
+    let display = crate::x11::Display::open()?;
+    let (_egl, gl) = Egl::offscreen(display.raw)?;
+    Ok(unsafe { gl.get_parameter_string(glow::VENDOR) })
 }

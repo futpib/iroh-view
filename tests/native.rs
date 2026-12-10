@@ -120,7 +120,10 @@ fn assert_video(stats: &Value, tracks: usize) {
     if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_GPU_CAPTURE") {
         for timing in stats["host_timing"].as_array().unwrap() {
             let source = timing["source"].as_u64().unwrap().to_string();
-            if stats["encoders"][&source] == "h264_vaapi" {
+            if matches!(
+                stats["encoders"][&source].as_str(),
+                Some("h264_vaapi" | "h264_nvenc")
+            ) {
                 assert_eq!(
                     timing["capture_backend"].as_str().unwrap().contains("DRI3"),
                     expected == "1",
@@ -139,7 +142,10 @@ fn assert_video(stats: &Value, tracks: usize) {
     if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_GPU_CONVERT") {
         for timing in stats["host_timing"].as_array().unwrap() {
             let source = timing["source"].as_u64().unwrap().to_string();
-            if stats["encoders"][&source] == "h264_vaapi" {
+            if matches!(
+                stats["encoders"][&source].as_str(),
+                Some("h264_vaapi" | "h264_nvenc")
+            ) {
                 assert_eq!(
                     timing["gpu_conversion"],
                     expected == "1",
@@ -428,6 +434,13 @@ fn native_capture_render_input_and_source_lifecycle() {
         );
         let stats = wait_file(&stats_path);
         assert_video(&stats, tracks);
+        if index != 5
+            && let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_ENCODER")
+        {
+            for encoder in stats["encoders"].as_object().unwrap().values() {
+                assert_eq!(encoder, &expected);
+            }
+        }
         if index == 0 {
             assert!(
                 wait_file(&report)["buttons"].as_u64().unwrap() > 0,

@@ -173,7 +173,7 @@ impl Capture {
         })
     }
     pub fn frame(&self) -> Result<Video> {
-        // A slot remains leased until VAAPI has finished reading this snapshot.
+        // A slot remains leased until the GPU consumer has finished reading this snapshot.
         let slot = self
             .slots
             .iter()

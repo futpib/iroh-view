@@ -295,6 +295,7 @@ fn capture(
                 .iter()
                 .map(|(id, t)| crate::metrics::HostTiming {
                     source: *id,
+                    gpu_conversion: t.encoder.gpu_conversion(),
                     capture: t.capture_time.summary(),
                     encode: t.encode_time.summary(),
                     producer_drops: t.producer_drops,

@@ -63,6 +63,18 @@ fn spawn(command: &mut Command, log: &std::path::Path) -> Process {
     )
 }
 fn assert_video(stats: &Value, tracks: usize) {
+    if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_GPU_CONVERT") {
+        for timing in stats["host_timing"].as_array().unwrap() {
+            let source = timing["source"].as_u64().unwrap().to_string();
+            if stats["encoders"][&source] == "h264_vaapi" {
+                assert_eq!(
+                    timing["gpu_conversion"],
+                    expected == "1",
+                    "unexpected encoder conversion path: {stats}"
+                );
+            }
+        }
+    }
     if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_GPU_IMPORT") {
         let gpu = stats["gpu_frames"].as_u64().unwrap();
         let copied = stats["copied_frames"].as_u64().unwrap();

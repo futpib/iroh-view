@@ -51,6 +51,8 @@ impl Samples {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostTiming {
     pub source: u64,
+    #[serde(default)]
+    pub gpu_conversion: bool,
     pub capture: Timing,
     pub encode: Timing,
     pub producer_drops: u64,

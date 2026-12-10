@@ -36,6 +36,12 @@ IROH_VIEW_RENDERER=glx iroh-view view local --session bench --layout \
 
 The copy path's conversion work is now charged to `upload_timing`, while the original implementation charged it to `decode_timing`; compare their sum. The graphics server, window layout, GPU clocks, driver, workload and presentation size must be held constant for comparisons. Full-layout local mirroring includes the viewer itself, so an isolated source fixture and separate machines are needed for stronger matched benchmarks.
 
+## GPU encoder conversion, 2026-12-10
+
+VAAPI now uploads BGRA and converts to NV12 with `scale_vaapi`. Unsupported filter/driver combinations fall back to the original CPU conversion. The same 15-second 1080p layout workload produced 868 frames (57.9 fps), all presented with GPU imports, with no recovery requests or presentation drops. Mean encode time fell from 15.20 to 9.86 ms. Capture averaged 4.71 ms, RGB upload 3.41 ms, filter submission 0.22 ms, and encoder submission/completion 6.20 ms. GPU completion is included in later stages; 0.22 ms is not the complete cost of conversion. RGB upload is more expensive than NV12 upload, but total encoding is faster.
+
+The full native feature suite passed with GPU conversion and presentation required. A separate run forces CPU conversion and GLX presentation to exercise both fallbacks. These tests check visible moving pixels as well as frame counters. Capture and upload copies remain significant costs; eliminating those is the next target.
+
 ## Remaining verification and work
 
-GPU capture and encoder conversion, bounded latency under load, transport loss recovery and congestion behavior, long-running multi-window stress, actual LAN/WAN tests, and a matched Sunshine/Moonlight comparison remain outstanding. The existing Sunshine service on the host is not changed by these tests. No two-machine or physical-display latency conclusion follows from these figures.
+GPU capture and encoder imports, bounded latency under load, transport loss recovery and congestion behavior, long-running multi-window stress, actual LAN/WAN tests, and a matched Sunshine/Moonlight comparison remain outstanding. The existing Sunshine service on the host is not changed by these tests. No two-machine or physical-display latency conclusion follows from these figures.

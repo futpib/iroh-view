@@ -15,10 +15,111 @@ fn av_result(code: i32) -> Result<()> {
     Ok(())
 }
 
+struct FramePool(*mut ff::ffi::AVBufferRef);
+
+impl FramePool {
+    unsafe fn new(
+        device: *mut ff::ffi::AVBufferRef,
+        width: u32,
+        height: u32,
+        format: Pixel,
+    ) -> Result<Self> {
+        unsafe {
+            let pool = Self(ff::ffi::av_hwframe_ctx_alloc(device));
+            ensure!(!pool.0.is_null(), "cannot allocate GPU frame pool");
+            let context = (*pool.0).data.cast::<ff::ffi::AVHWFramesContext>();
+            (*context).format = Pixel::VAAPI.into();
+            (*context).sw_format = format.into();
+            (*context).width = width as i32;
+            (*context).height = height as i32;
+            (*context).initial_pool_size = 3;
+            av_result(ff::ffi::av_hwframe_ctx_init(pool.0))?;
+            Ok(pool)
+        }
+    }
+    fn upload(&self, input: &frame::Video) -> Result<frame::Video> {
+        let mut gpu = frame::Video::empty();
+        unsafe {
+            av_result(ff::ffi::av_hwframe_get_buffer(self.0, gpu.as_mut_ptr(), 0))?;
+            av_result(ff::ffi::av_hwframe_transfer_data(
+                gpu.as_mut_ptr(),
+                input.as_ptr(),
+                0,
+            ))?;
+        }
+        Ok(gpu)
+    }
+}
+
+impl Drop for FramePool {
+    fn drop(&mut self) {
+        unsafe { ff::ffi::av_buffer_unref(&mut self.0) };
+    }
+}
+
+struct VaapiConverter {
+    graph: ff::filter::Graph,
+    input: FramePool,
+}
+
+impl VaapiConverter {
+    unsafe fn new(
+        device: *mut ff::ffi::AVBufferRef,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<Self> {
+        let input = unsafe { FramePool::new(device, width, height, Pixel::BGRA)? };
+        let mut graph = ff::filter::Graph::new();
+        unsafe { (*graph.as_mut_ptr()).nb_threads = 1 };
+        unsafe {
+            let buffer = ff::filter::find("buffer").context("buffer filter missing")?;
+            let source = ff::ffi::avfilter_graph_alloc_filter(
+                graph.as_mut_ptr(),
+                buffer.as_ptr(),
+                c"in".as_ptr(),
+            );
+            ensure!(!source.is_null(), "cannot allocate buffer filter");
+            let params = ff::ffi::av_buffersrc_parameters_alloc();
+            ensure!(!params.is_null(), "cannot allocate filter parameters");
+            (*params).format = ff::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI as i32;
+            (*params).width = width as i32;
+            (*params).height = height as i32;
+            (*params).time_base = ff::Rational(1, fps as i32).into();
+            (*params).sample_aspect_ratio = ff::Rational(1, 1).into();
+            (*params).hw_frames_ctx = input.0;
+            (*params).color_space = ff::ffi::AVColorSpace::AVCOL_SPC_RGB;
+            (*params).color_range = ff::ffi::AVColorRange::AVCOL_RANGE_JPEG;
+            let result = ff::ffi::av_buffersrc_parameters_set(source, params);
+            // The filter takes its own reference; params only borrows the input pool.
+            ff::ffi::av_free(params.cast());
+            av_result(result)?;
+            av_result(ff::ffi::avfilter_init_str(source, ptr::null()))?;
+        }
+        graph.add(
+            &ff::filter::find("buffersink").context("buffersink filter missing")?,
+            "out",
+            "",
+        )?;
+        graph.output("in", 0)?.input("out", 0)?.parse(
+            "scale_vaapi=format=nv12:mode=fast:out_color_matrix=smpte170m:out_range=limited",
+        )?;
+        graph.validate()?;
+        Ok(Self { graph, input })
+    }
+    fn convert(&mut self, input: &frame::Video) -> Result<frame::Video> {
+        self.graph.get("in").unwrap().source().add(input)?;
+        let mut output = frame::Video::empty();
+        self.graph.get("out").unwrap().sink().frame(&mut output)?;
+        Ok(output)
+    }
+}
+
 pub struct Encoder {
     pub name: String,
     encoder: encoder::Video,
     scaler: Option<Scaler>,
+    converter: Option<VaapiConverter>,
     sequence: i64,
     pub color_convert: crate::metrics::Samples,
     pub hw_upload: crate::metrics::Samples,
@@ -89,6 +190,7 @@ impl Encoder {
             }
             _ => (),
         }
+        let mut converter = None;
         unsafe {
             (*encoder.as_mut_ptr()).thread_count = 1;
             (*encoder.as_mut_ptr()).rc_buffer_size = (bitrate * 1000 / fps * 2) as i32;
@@ -103,6 +205,12 @@ impl Encoder {
                     0,
                 ))?;
                 (*encoder.as_mut_ptr()).hw_device_ctx = device;
+                if std::env::var("IROH_VIEW_GPU_CONVERT").as_deref() != Ok("0") {
+                    match VaapiConverter::new(device, width, height, fps) {
+                        Ok(vpp) => converter = Some(vpp),
+                        Err(e) => eprintln!("VAAPI color conversion unavailable: {e:#}"),
+                    }
+                }
                 let frames = ff::ffi::av_hwframe_ctx_alloc(device);
                 ensure!(!frames.is_null(), "cannot allocate GPU frame pool");
                 (*encoder.as_mut_ptr()).hw_frames_ctx = frames;
@@ -133,6 +241,7 @@ impl Encoder {
             name: name.into(),
             encoder,
             scaler,
+            converter,
             sequence: 0,
             color_convert: Default::default(),
             hw_upload: Default::default(),
@@ -145,14 +254,37 @@ impl Encoder {
         mut input: frame::Video,
         force_key: bool,
     ) -> Result<Vec<(bool, Vec<u8>)>> {
-        if let Some(scaler) = &mut self.scaler {
+        if let Some(converter) = &mut self.converter {
+            let converted = (|| -> Result<_> {
+                let start = std::time::Instant::now();
+                let mut gpu = converter.input.upload(&input)?;
+                self.hw_upload.record(start.elapsed());
+                gpu.set_pts(Some(self.sequence));
+                gpu.set_color_space(ff::color::Space::RGB);
+                gpu.set_color_range(ff::color::Range::JPEG);
+                let start = std::time::Instant::now();
+                let output = converter.convert(&gpu)?;
+                self.color_convert.record(start.elapsed());
+                Ok(output)
+            })();
+            match converted {
+                Ok(output) => input = output,
+                Err(e) => {
+                    eprintln!("VAAPI color conversion failed; using CPU conversion: {e:#}");
+                    self.converter = None;
+                }
+            }
+        }
+        if input.format() != Pixel::VAAPI
+            && let Some(scaler) = &mut self.scaler
+        {
             let start = std::time::Instant::now();
             let mut output = frame::Video::empty();
             scaler.run(&input, &mut output)?;
             input = output;
             self.color_convert.record(start.elapsed());
         }
-        if self.name == "h264_vaapi" {
+        if self.name == "h264_vaapi" && input.format() != Pixel::VAAPI {
             let start = std::time::Instant::now();
             let mut gpu = frame::Video::empty();
             unsafe {
@@ -192,6 +324,9 @@ impl Encoder {
         }
         self.receive.record(start.elapsed());
         Ok(out)
+    }
+    pub fn gpu_conversion(&self) -> bool {
+        self.converter.is_some()
     }
 }
 

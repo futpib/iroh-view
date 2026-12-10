@@ -487,4 +487,58 @@ fn native_capture_render_input_and_source_lifecycle() {
         "remote key was not delivered: {fixture}"
     );
     eprintln!("native lifecycle and input: {stats}");
+
+    let keys_before = fixture["keys"].as_u64().unwrap();
+    let mut viewer = spawn(
+        binary().args([
+            "view",
+            "--session",
+            &session,
+            "--window",
+            &window,
+            "--input",
+            "--fps",
+            "1",
+            "--bitrate",
+            "1000",
+            "--duration",
+            "3",
+        ]),
+        &dir.path().join("slow-video.log"),
+    );
+    sleep(Duration::from_millis(500));
+    let search = Command::new("xdotool")
+        .args(["search", "--onlyvisible", "--class", "^IrohView$"])
+        .output()
+        .unwrap();
+    let id = String::from_utf8(search.stdout)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    let sent = Instant::now();
+    let mut key = Process(
+        Command::new("xdotool")
+            .args(["key", "--delay", "100", "--window", &id, "a"])
+            .spawn()
+            .unwrap(),
+    );
+    while wait_file(&report)["keys"].as_u64().unwrap() == keys_before
+        && sent.elapsed() < Duration::from_millis(300)
+    {
+        sleep(Duration::from_millis(5));
+    }
+    let delivered = sent.elapsed();
+    assert!(key.0.wait().unwrap().success());
+    assert!(
+        delivered < Duration::from_millis(300),
+        "input waited for a slow video frame"
+    );
+    eprintln!("input delivery with 1 fps video: {delivered:?}");
+    assert!(
+        viewer.0.wait().unwrap().success(),
+        "{}",
+        fs::read_to_string(dir.path().join("slow-video.log")).unwrap()
+    );
 }

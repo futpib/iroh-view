@@ -151,18 +151,41 @@ struct Track {
     producer_drops: u64,
 }
 
+enum InputCommand {
+    Sources(Vec<Source>),
+    Event(Input),
+}
+
+fn input(commands: std::sync::mpsc::Receiver<InputCommand>, stop: Arc<AtomicBool>) -> Result<()> {
+    let mut sink = x11::InputSink::new()?;
+    let mut sources: Vec<Source> = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        match commands.recv_timeout(Duration::from_millis(100)) {
+            Ok(InputCommand::Sources(selected)) => {
+                if sources
+                    .iter()
+                    .any(|old| !selected.iter().any(|new| new.id == old.id))
+                {
+                    sink.apply(&Input::ReleaseAll, &[]);
+                }
+                sources = selected;
+            }
+            Ok(InputCommand::Event(event)) => sink.apply(&event, &sources),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    Ok(())
+}
+
 fn capture(
     request: StreamRequest,
     tx: mpsc::Sender<Output>,
     commands: std::sync::mpsc::Receiver<ClientMessage>,
     stop: Arc<AtomicBool>,
+    input: Option<std::sync::mpsc::SyncSender<InputCommand>>,
 ) -> Result<()> {
     let display = x11::Display::open()?;
-    let mut input = if request.input {
-        Some(x11::InputSink::new()?)
-    } else {
-        None
-    };
     let mut tracks: HashMap<u64, Track> = HashMap::new();
     let mut sequences: HashMap<u64, u64> = HashMap::new();
     let mut sources = Vec::new();
@@ -182,12 +205,8 @@ fn capture(
             );
             if !initialized || selected != sources {
                 initialized = true;
-                if sources
-                    .iter()
-                    .any(|old| !selected.iter().any(|new| new.id == old.id))
-                    && let Some(input) = &mut input
-                {
-                    input.apply(&Input::ReleaseAll, &[]);
+                if let Some(input) = &input {
+                    input.send(InputCommand::Sources(selected.clone()))?;
                 }
                 tx.blocking_send(Output::Control(ServerMessage::Sources(selected.clone())))?;
                 let ids: HashSet<_> = selected.iter().map(|s| s.id).collect();
@@ -235,11 +254,6 @@ fn capture(
                 ClientMessage::Keyframe(id) => {
                     if let Some(t) = tracks.get_mut(&id) {
                         t.key = true;
-                    }
-                }
-                ClientMessage::Input(event) => {
-                    if let Some(input) = &mut input {
-                        input.apply(&event, &sources);
                     }
                 }
                 ClientMessage::Stop => return Ok(()),
@@ -357,6 +371,23 @@ async fn serve(conn: Connection) -> Result<()> {
     let _stop = Stop(stop.clone());
     let (tx, mut rx) = mpsc::channel(8);
     let (commands, command_rx) = std::sync::mpsc::sync_channel(256);
+    let input_tx = if request.input {
+        let (input_tx, input_rx) = std::sync::mpsc::sync_channel(256);
+        let stop = stop.clone();
+        let tx = tx.clone();
+        std::thread::Builder::new()
+            .name("remote-input".into())
+            .spawn(move || {
+                if let Err(e) = input(input_rx, stop) {
+                    let _ = tx.blocking_send(Output::Control(ServerMessage::Error(format!(
+                        "input: {e:#}"
+                    ))));
+                }
+            })?;
+        Some(input_tx)
+    } else {
+        None
+    };
     if request.audio {
         let tx = tx.clone();
         let stop = stop.clone();
@@ -379,10 +410,11 @@ async fn serve(conn: Connection) -> Result<()> {
             })?;
     }
     let worker_stop = stop.clone();
+    let capture_input = input_tx.clone();
     std::thread::Builder::new()
         .name("video-capture".into())
         .spawn(move || {
-            if let Err(e) = capture(request, tx.clone(), command_rx, worker_stop) {
+            if let Err(e) = capture(request, tx.clone(), command_rx, worker_stop, capture_input) {
                 let _ = tx.blocking_send(Output::Control(ServerMessage::Error(format!(
                     "capture: {e:#}"
                 ))));
@@ -391,6 +423,15 @@ async fn serve(conn: Connection) -> Result<()> {
     let (control_tx, mut control_rx) = mpsc::channel(32);
     let reader = ReaderGuard(tokio::spawn(async move {
         while let Ok(message) = read_message::<_, ClientMessage>(&mut recv).await {
+            // Input must not wait for capture, encoding, or a congested media send.
+            if let ClientMessage::Input(event) = message {
+                if let Some(input) = &input_tx
+                    && input.try_send(InputCommand::Event(event)).is_err()
+                {
+                    break;
+                }
+                continue;
+            }
             if control_tx.send(message).await.is_err() {
                 break;
             }

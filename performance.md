@@ -64,4 +64,6 @@ The strengthened native suite passed with GPU capture, conversion, and presentat
 
 ## Remaining verification and work
 
+Input handling now runs separately from capture/encoding and media sending. A native regression streams at 1 fps/1 Mbit/s, injects a held key through the viewer, and requires delivery within 300 ms rather than waiting for the next video frame. The GPU suite passed; a forced CPU/GLX run observed the updated fixture key counter after 41 ms, including CLI startup and polling. This measures event delivery on one machine, not input-to-photon latency. All eight unit tests and Clippy passed.
+
 Bounded latency under load, transport loss recovery and congestion behavior, long-running multi-window stress, actual LAN/WAN tests, and a matched Sunshine/Moonlight comparison remain outstanding. The existing Sunshine service on the host is not changed by these tests. No two-machine or physical-display latency conclusion follows from these figures.

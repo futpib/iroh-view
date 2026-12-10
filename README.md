@@ -58,6 +58,8 @@ iroh-view view local --app Firefox
 
 Input is opt-in. XTest injects into the remote desktop, so keyboard focus and the pointer are shared with anyone using that session. A window receiving input is raised to keep pointer events from hitting an occluding window. Local mirroring with input can move focus away from the viewer. Full-layout local mirroring can include the viewer itself.
 
+Input has a separate worker and is dispatched directly from the reliable control reader. Slow capture, encoding, and media sends do not hold keyboard and pointer events behind video work. Its queue is bounded, and disconnecting releases held inputs.
+
 ## Transport and authentication
 
 ```mermaid

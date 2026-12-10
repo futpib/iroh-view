@@ -211,12 +211,12 @@ impl Encoder {
             "h264_nvenc" => {
                 options.set("preset", "p1");
                 options.set("tune", "ull");
+                options.set("delay", "0");
+                options.set("surfaces", "1");
                 options.set("zerolatency", "1");
                 options.set("rc-lookahead", "0");
                 options.set("forced-idr", "1");
-                if qp.is_some() {
-                    options.set("rc", "constqp");
-                }
+                options.set("rc", if qp.is_some() { "constqp" } else { "cbr" });
             }
             "h264_vaapi" => {
                 options.set("async_depth", "1");
@@ -546,13 +546,21 @@ mod tests {
     use super::*;
     #[test]
     fn software_codec_modes_reconfigure_and_force_keyframes() {
+        codec_modes_reconfigure_and_force_keyframes("libx264");
+    }
+    #[test]
+    #[ignore = "requires an NVIDIA GPU with NVENC"]
+    fn nvenc_emits_each_frame_without_delay() {
+        codec_modes_reconfigure_and_force_keyframes("h264_nvenc");
+    }
+    fn codec_modes_reconfigure_and_force_keyframes(choice: &str) {
         ff::init().unwrap();
         for qp in [None, Some(28)] {
-            let mut encoder = Encoder::new(128, 64, 60, 1000, "libx264", qp).unwrap();
+            let mut encoder = Encoder::new(128, 64, 60, 1000, choice, qp).unwrap();
             let mut decoder = Decoder::new().unwrap();
             for i in 0..5 {
                 if i == 2 && qp.is_none() {
-                    encoder = Encoder::new(128, 64, 60, 500, "libx264", None).unwrap();
+                    encoder = Encoder::new(128, 64, 60, 500, choice, None).unwrap();
                 }
                 let mut frame = frame::Video::new(Pixel::BGRA, 128, 64);
                 for p in frame.data_mut(0).as_chunks_mut::<4>().0 {

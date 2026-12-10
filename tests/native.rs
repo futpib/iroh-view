@@ -79,6 +79,11 @@ fn spawn(command: &mut Command, log: &std::path::Path) -> Process {
     )
 }
 fn profile(command: &mut Command) -> &mut Command {
+    if let Ok(encoder) = std::env::var("IROH_VIEW_NATIVE_ENCODER")
+        && !command.get_args().any(|arg| arg == "--encoder")
+    {
+        command.args(["--encoder", &encoder]);
+    }
     if let Ok(qp) = std::env::var("IROH_VIEW_NATIVE_QP") {
         command.args(["--qp", &qp]);
     }

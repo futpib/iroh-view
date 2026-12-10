@@ -20,6 +20,10 @@ pub struct Encoder {
     encoder: encoder::Video,
     scaler: Option<Scaler>,
     sequence: i64,
+    pub color_convert: crate::metrics::Samples,
+    pub hw_upload: crate::metrics::Samples,
+    pub submit: crate::metrics::Samples,
+    pub receive: crate::metrics::Samples,
 }
 
 impl Encoder {
@@ -130,6 +134,10 @@ impl Encoder {
             encoder,
             scaler,
             sequence: 0,
+            color_convert: Default::default(),
+            hw_upload: Default::default(),
+            submit: Default::default(),
+            receive: Default::default(),
         })
     }
     pub fn encode(
@@ -138,11 +146,14 @@ impl Encoder {
         force_key: bool,
     ) -> Result<Vec<(bool, Vec<u8>)>> {
         if let Some(scaler) = &mut self.scaler {
+            let start = std::time::Instant::now();
             let mut output = frame::Video::empty();
             scaler.run(&input, &mut output)?;
             input = output;
+            self.color_convert.record(start.elapsed());
         }
         if self.name == "h264_vaapi" {
+            let start = std::time::Instant::now();
             let mut gpu = frame::Video::empty();
             unsafe {
                 av_result(ff::ffi::av_hwframe_get_buffer(
@@ -157,6 +168,7 @@ impl Encoder {
                 ))?;
             }
             input = gpu;
+            self.hw_upload.record(start.elapsed());
         }
         input.set_pts(Some(self.sequence));
         self.sequence += 1;
@@ -165,7 +177,10 @@ impl Encoder {
         } else {
             ff::picture::Type::None
         });
+        let start = std::time::Instant::now();
         self.encoder.send_frame(&input)?;
+        self.submit.record(start.elapsed());
+        let start = std::time::Instant::now();
         let mut out = Vec::new();
         let mut packet = ff::Packet::empty();
         loop {
@@ -175,6 +190,7 @@ impl Encoder {
                 Err(e) => return Err(e.into()),
             }
         }
+        self.receive.record(start.elapsed());
         Ok(out)
     }
 }
@@ -248,45 +264,52 @@ impl Decoder {
             match self.decoder.receive_frame(&mut frame) {
                 Ok(()) => {
                     if frame.format() == Pixel::VAAPI {
-                        self.name = "H264 VAAPI; GPU download and RGBA upload".into();
-                        let mut cpu = frame::Video::empty();
-                        unsafe {
-                            av_result(ff::ffi::av_hwframe_transfer_data(
-                                cpu.as_mut_ptr(),
-                                frame.as_ptr(),
-                                0,
-                            ))?;
-                        }
-                        frame = cpu;
+                        self.name = "H264 VAAPI".into();
                     } else {
-                        self.name = "H264 software; RGBA upload".into();
+                        self.name = "H264 software".into();
                     }
-                    let shape = (frame.format(), frame.width(), frame.height());
                     ensure!(
                         u64::from(frame.width()) * u64::from(frame.height()) <= 33_177_600,
                         "decoded frame too large"
                     );
-                    if self.shape != shape {
-                        self.scaler = Some(Scaler::get(
-                            shape.0,
-                            shape.1,
-                            shape.2,
-                            Pixel::RGBA,
-                            shape.1,
-                            shape.2,
-                            Flags::FAST_BILINEAR,
-                        )?);
-                        self.shape = shape;
-                    }
-                    let mut rgba = frame::Video::empty();
-                    self.scaler.as_mut().unwrap().run(&frame, &mut rgba)?;
-                    latest = Some(rgba);
+                    latest = Some(frame);
                 }
                 Err(ff::Error::Other { errno }) if errno == libc::EAGAIN => break,
                 Err(e) => return Err(e.into()),
             }
         }
         Ok(latest)
+    }
+    pub fn rgba(&mut self, input: &frame::Video) -> Result<frame::Video> {
+        let mut downloaded = frame::Video::empty();
+        let input = if input.format() == Pixel::VAAPI {
+            unsafe {
+                av_result(ff::ffi::av_hwframe_transfer_data(
+                    downloaded.as_mut_ptr(),
+                    input.as_ptr(),
+                    0,
+                ))?;
+            }
+            &downloaded
+        } else {
+            input
+        };
+        let shape = (input.format(), input.width(), input.height());
+        if self.shape != shape {
+            self.scaler = Some(Scaler::get(
+                shape.0,
+                shape.1,
+                shape.2,
+                Pixel::RGBA,
+                shape.1,
+                shape.2,
+                Flags::FAST_BILINEAR,
+            )?);
+            self.shape = shape;
+        }
+        let mut rgba = frame::Video::empty();
+        self.scaler.as_mut().unwrap().run(input, &mut rgba)?;
+        Ok(rgba)
     }
 }
 
@@ -309,6 +332,7 @@ mod tests {
                 assert!(packets[0].0);
             }
             let decoded = decoder.decode(&packets[0].1).unwrap().unwrap();
+            let decoded = decoder.rgba(&decoded).unwrap();
             assert_eq!((decoded.width(), decoded.height()), (128, 64));
             assert!((decoded.data(0)[0] as i32 - 200).abs() < 10);
         }

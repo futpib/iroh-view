@@ -146,6 +146,9 @@ struct Track {
     encoder: Encoder,
     key: bool,
     capture_failures: u32,
+    capture_time: crate::metrics::Samples,
+    encode_time: crate::metrics::Samples,
+    producer_drops: u64,
 }
 
 fn capture(
@@ -164,6 +167,7 @@ fn capture(
     let mut sequences: HashMap<u64, u64> = HashMap::new();
     let mut sources = Vec::new();
     let mut initialized = false;
+    let mut measured = Instant::now();
     let mut refresh = Instant::now() - Duration::from_secs(1);
     let period = Duration::from_secs_f64(1.0 / request.fps as f64);
     while !stop.load(Ordering::Relaxed) {
@@ -216,6 +220,9 @@ fn capture(
                             encoder,
                             key: true,
                             capture_failures: 0,
+                            capture_time: Default::default(),
+                            encode_time: Default::default(),
+                            producer_drops: 0,
                         });
                     }
                 }
@@ -240,6 +247,7 @@ fn capture(
             }
         }
         for (id, track) in &mut tracks {
+            let capture_start = Instant::now();
             let frame = match track.capture.frame() {
                 Ok(f) => f,
                 Err(e) => {
@@ -257,7 +265,10 @@ fn capture(
                 }
             };
             track.capture_failures = 0;
+            track.capture_time.record(capture_start.elapsed());
+            let encode_start = Instant::now();
             let packets = track.encoder.encode(frame, track.key)?;
+            track.encode_time.record(encode_start.elapsed());
             if std::env::var_os("IROH_VIEW_TRACE").is_some()
                 && sequences.get(id).copied().unwrap_or(0) < 3
             {
@@ -275,8 +286,26 @@ fn capture(
                 };
                 if tx.try_send(Output::Frame(frame)).is_err() {
                     track.key = true;
+                    track.producer_drops += 1;
                 }
             }
+        }
+        if request.profile && measured.elapsed() >= Duration::from_secs(1) {
+            let metrics = tracks
+                .iter()
+                .map(|(id, t)| crate::metrics::HostTiming {
+                    source: *id,
+                    capture: t.capture_time.summary(),
+                    encode: t.encode_time.summary(),
+                    producer_drops: t.producer_drops,
+                    color_convert: t.encoder.color_convert.summary(),
+                    hw_upload: t.encoder.hw_upload.summary(),
+                    encode_submit: t.encoder.submit.summary(),
+                    encode_receive: t.encoder.receive.summary(),
+                })
+                .collect();
+            let _ = tx.try_send(Output::Control(ServerMessage::Performance(metrics)));
+            measured = Instant::now();
         }
         std::thread::sleep(period.saturating_sub(start.elapsed()));
     }

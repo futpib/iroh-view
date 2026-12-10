@@ -37,6 +37,8 @@ pub enum Selection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamRequest {
+    #[serde(default)]
+    pub profile: bool,
     pub selection: Selection,
     pub fps: u32,
     pub bitrate: u32,
@@ -103,6 +105,7 @@ pub enum Input {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerMessage {
+    Performance(Vec<crate::metrics::HostTiming>),
     Sources(Vec<Source>),
     Encoder {
         source: u64,
@@ -282,6 +285,12 @@ impl Reassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profiling_requires_client_opt_in() {
+        let request: StreamRequest = serde_json::from_str(r#"{"selection":"Layout","fps":60,"bitrate":12000,"encoder":"auto","audio":false,"input":false}"#).unwrap();
+        assert!(!request.profile);
+        request.validate().unwrap();
+    }
     #[test]
     fn reordered_duplicates_and_stale_frames() {
         let frame = MediaFrame {

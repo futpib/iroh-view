@@ -27,11 +27,30 @@ struct Stats {
     last_display_pixel: Vec<u8>,
     selected_path: String,
     path_rtt_ms: Option<f64>,
+    host_timing: Vec<crate::metrics::HostTiming>,
+    decode_timing: crate::metrics::Timing,
+    upload_timing: crate::metrics::Timing,
+    present_timing: crate::metrics::Timing,
+    gpu_frames: u64,
+    copied_frames: u64,
+    presentation_drops: u64,
 }
 struct Texture {
     id: glow::Texture,
     width: u32,
     height: u32,
+    chroma: glow::Texture,
+    // Keep the VA surface alive until the last GL read completes; otherwise the decoder can reuse it.
+    dma: Option<ffmpeg_next::frame::Video>,
+    fence: Option<glow::Fence>,
+    import_failed: bool,
+    matrix: [f32; 9],
+    offset: [f32; 3],
+}
+enum Upload {
+    Gpu,
+    Copy,
+    Busy,
 }
 struct Canvas {
     window: GlWindow,
@@ -61,7 +80,7 @@ impl Canvas {
                 ),
                 (
                     glow::FRAGMENT_SHADER,
-                    "#version 130\nin vec2 uv; out vec4 color; uniform sampler2D image; void main(){color=texture(image,uv);}",
+                    "#version 130\nin vec2 uv; out vec4 color; uniform sampler2D image; uniform sampler2D chroma; uniform int yuv; uniform mat3 conversion; uniform vec3 offset; void main(){ if(yuv==0){color=texture(image,uv);}else{vec3 c=vec3(texture(image,uv).r,texture(chroma,uv).rg);color=vec4(conversion*(c-offset),1);}}",
                 ),
             ] {
                 let shader = gl.create_shader(kind).map_err(anyhow::Error::msg)?;
@@ -91,23 +110,113 @@ impl Canvas {
             })
         }
     }
-    fn upload(&mut self, source: u64, frame: &ffmpeg_next::frame::Video) -> Result<()> {
+    fn upload(
+        &mut self,
+        source: u64,
+        frame: &ffmpeg_next::frame::Video,
+        decoder: &mut Decoder,
+    ) -> Result<Upload> {
         self.window.make_current();
         unsafe {
             let gl = &self.window.gl;
             if let std::collections::hash_map::Entry::Vacant(entry) = self.textures.entry(source) {
                 let id = gl.create_texture().map_err(anyhow::Error::msg)?;
-                gl.bind_texture(glow::TEXTURE_2D, Some(id));
-                for param in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::LINEAR as i32);
+                let chroma = gl.create_texture().map_err(anyhow::Error::msg)?;
+                for texture in [id, chroma] {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    for param in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::LINEAR as i32);
+                    }
+                    for param in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::CLAMP_TO_EDGE as i32);
+                    }
                 }
                 entry.insert(Texture {
                     id,
                     width: 0,
                     height: 0,
+                    chroma,
+                    dma: None,
+                    fence: None,
+                    import_failed: false,
+                    matrix: [
+                        1.164383, 1.164383, 1.164383, 0.0, -0.391762, 2.017232, 1.596027,
+                        -0.812968, 0.0,
+                    ],
+                    offset: [16.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0],
                 });
             }
             let texture = self.textures.get_mut(&source).unwrap();
+            if let Some(fence) = texture.fence {
+                match gl.client_wait_sync(fence, 0, 0) {
+                    glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => {
+                        gl.delete_sync(fence);
+                        texture.fence = None;
+                    }
+                    glow::TIMEOUT_EXPIRED => return Ok(Upload::Busy),
+                    error => bail!("GPU presentation fence failed: {error:#x}"),
+                }
+            }
+            if frame.format() == ffmpeg_next::format::Pixel::VAAPI
+                && !texture.import_failed
+                && std::env::var("IROH_VIEW_GPU_IMPORT").as_deref() != Ok("0")
+                && let Some(egl) = &self.window.egl
+            {
+                let imported = (|| -> Result<ffmpeg_next::frame::Video> {
+                    let dma = crate::graphics::export_frame(frame)?;
+                    let descriptor =
+                        &*(*dma.as_ptr()).data[0].cast::<ffmpeg_next::ffi::AVDRMFrameDescriptor>();
+                    ensure!(
+                        descriptor.nb_layers == 2
+                            && descriptor.layers[0].format == u32::from_le_bytes(*b"R8  ")
+                            && descriptor.layers[1].format == u32::from_le_bytes(*b"GR88"),
+                        "DMA-BUF layout is not separate NV12 planes"
+                    );
+                    egl.import_plane(gl, &dma, 0, frame.width(), frame.height(), texture.id)?;
+                    egl.import_plane(
+                        gl,
+                        &dma,
+                        1,
+                        frame.width().div_ceil(2),
+                        frame.height().div_ceil(2),
+                        texture.chroma,
+                    )?;
+                    Ok(dma)
+                })();
+                match imported {
+                    Ok(dma) => {
+                        let full = (*frame.as_ptr()).color_range
+                            == ffmpeg_next::ffi::AVColorRange::AVCOL_RANGE_JPEG;
+                        let bt709 = (*frame.as_ptr()).colorspace
+                            == ffmpeg_next::ffi::AVColorSpace::AVCOL_SPC_BT709;
+                        let (y, rv, gu, gv, bu) = match (full, bt709) {
+                            (false, false) => (1.164383, 1.596027, -0.391762, -0.812968, 2.017232),
+                            (false, true) => (1.164383, 1.792741, -0.213249, -0.532909, 2.112402),
+                            (true, false) => (1.0, 1.402, -0.344136, -0.714136, 1.772),
+                            (true, true) => (1.0, 1.5748, -0.187324, -0.468124, 1.8556),
+                        };
+                        texture.matrix = [y, y, y, 0.0, gu, bu, rv, gv, 0.0];
+                        texture.offset = [
+                            if full { 0.0 } else { 16.0 / 255.0 },
+                            128.0 / 255.0,
+                            128.0 / 255.0,
+                        ];
+                        texture.dma = Some(dma);
+                        texture.width = frame.width();
+                        texture.height = frame.height();
+                        return Ok(Upload::Gpu);
+                    }
+                    Err(e) => {
+                        eprintln!("DMA-BUF presentation unavailable ({e:#}); using frame copies");
+                        texture.import_failed = true;
+                        texture.width = 0;
+                    }
+                }
+            }
+            if texture.dma.take().is_some() {
+                texture.width = 0;
+            }
+            let frame = decoder.rgba(frame)?;
             gl.bind_texture(glow::TEXTURE_2D, Some(texture.id));
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, (frame.stride(0) / 4) as i32);
             if (texture.width, texture.height) != (frame.width(), frame.height()) {
@@ -139,7 +248,7 @@ impl Canvas {
             }
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
         }
-        Ok(())
+        Ok(Upload::Copy)
     }
     fn bounds(&self) -> (f32, f32, f32, f32) {
         let x = self.sources.iter().map(|s| s.x).min().unwrap_or(0) as f32;
@@ -183,7 +292,7 @@ impl Canvas {
             })
             .map(|s| (s.id, (x - s.x as f32) as i32, (y - s.y as f32) as i32))
     }
-    fn draw(&mut self) -> Vec<u8> {
+    fn draw(&mut self) {
         self.window.make_current();
         let (bx, by, _, _) = self.bounds();
         let (left, top, scale) = self.viewport();
@@ -195,8 +304,32 @@ impl Canvas {
             gl.use_program(Some(self.program));
             gl.bind_vertex_array(Some(self.vao));
             for source in &self.sources {
-                if let Some(texture) = self.textures.get(&source.id) {
+                if let Some(texture) = self.textures.get_mut(&source.id) {
+                    gl.active_texture(glow::TEXTURE0);
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture.id));
+                    gl.uniform_1_i32(gl.get_uniform_location(self.program, "image").as_ref(), 0);
+                    gl.uniform_1_i32(
+                        gl.get_uniform_location(self.program, "yuv").as_ref(),
+                        i32::from(texture.dma.is_some()),
+                    );
+                    if texture.dma.is_some() {
+                        gl.active_texture(glow::TEXTURE1);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(texture.chroma));
+                        gl.uniform_1_i32(
+                            gl.get_uniform_location(self.program, "chroma").as_ref(),
+                            1,
+                        );
+                        gl.uniform_matrix_3_f32_slice(
+                            gl.get_uniform_location(self.program, "conversion").as_ref(),
+                            false,
+                            &texture.matrix,
+                        );
+                        gl.uniform_3_f32_slice(
+                            gl.get_uniform_location(self.program, "offset").as_ref(),
+                            &texture.offset,
+                        );
+                        gl.active_texture(glow::TEXTURE0);
+                    }
                     gl.uniform_4_f32(
                         gl.get_uniform_location(self.program, "rect").as_ref(),
                         (left + (source.x as f32 - bx) * scale) / self.window.width as f32,
@@ -205,11 +338,19 @@ impl Canvas {
                         source.height as f32 * scale / self.window.height as f32,
                     );
                     gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                    if texture.dma.is_some() {
+                        if let Some(fence) = texture.fence.take() {
+                            gl.delete_sync(fence);
+                        }
+                        texture.fence = Some(
+                            gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)
+                                .expect("GPU completion fence"),
+                        );
+                    }
                 }
             }
         }
         self.window.swap();
-        Vec::new()
     }
     fn sample(&self) -> Vec<u8> {
         self.window.make_current();
@@ -231,11 +372,24 @@ impl Canvas {
     }
     fn set_sources(&mut self, sources: Vec<Source>) {
         self.window.make_current();
+        if self
+            .textures
+            .keys()
+            .any(|id| !sources.iter().any(|s| s.id == *id))
+        {
+            unsafe {
+                self.window.gl.finish();
+            }
+        }
         self.textures.retain(|id, texture| {
             let keep = sources.iter().any(|s| s.id == *id);
             if !keep {
                 unsafe {
                     self.window.gl.delete_texture(texture.id);
+                    self.window.gl.delete_texture(texture.chroma);
+                    if let Some(fence) = texture.fence.take() {
+                        self.window.gl.delete_sync(fence);
+                    }
                 }
             }
             keep
@@ -247,8 +401,13 @@ impl Drop for Canvas {
     fn drop(&mut self) {
         self.window.make_current();
         unsafe {
+            self.window.gl.finish();
             for t in self.textures.values() {
                 self.window.gl.delete_texture(t.id);
+                self.window.gl.delete_texture(t.chroma);
+                if let Some(fence) = t.fence {
+                    self.window.gl.delete_sync(fence);
+                }
             }
             self.window.gl.delete_program(self.program);
             self.window.gl.delete_vertex_array(self.vao);
@@ -371,6 +530,9 @@ fn ui(
     let mut canvases: HashMap<u64, Canvas> = HashMap::new();
     let mut tracks: HashMap<u64, Track> = HashMap::new();
     let mut sources: Vec<Source> = Vec::new();
+    let mut decode_time = crate::metrics::Samples::default();
+    let mut upload_time = crate::metrics::Samples::default();
+    let mut present_time = crate::metrics::Samples::default();
     let mut focused = None;
     let start = Instant::now();
     let mut last_frame = Instant::now();
@@ -393,6 +555,7 @@ fn ui(
         }
         for message in control.try_iter() {
             match message {
+                ServerMessage::Performance(timing) => stats.host_timing = timing,
                 ServerMessage::Error(e) => bail!(e),
                 ServerMessage::Encoder {
                     source,
@@ -490,11 +653,19 @@ fn ui(
             };
             stats.decoder = track.decoder.name.clone();
             stats.decode_ms_total += decode_start.elapsed().as_secs_f64() * 1000.0;
+            decode_time.record(decode_start.elapsed());
             if let Some(decoded) = decoded {
                 let id = if separate { frame.source } else { 0 };
                 if let Some(canvas) = canvases.get_mut(&id) {
-                    canvas.upload(frame.source, &decoded)?;
-                    dirty = true;
+                    let upload_start = Instant::now();
+                    let uploaded = canvas.upload(frame.source, &decoded, &mut track.decoder)?;
+                    match uploaded {
+                        Upload::Gpu => stats.gpu_frames += 1,
+                        Upload::Copy => stats.copied_frames += 1,
+                        Upload::Busy => stats.presentation_drops += 1,
+                    }
+                    upload_time.record(upload_start.elapsed());
+                    dirty |= !matches!(uploaded, Upload::Busy);
                     stats.frames += 1;
                     last_frame = Instant::now();
                 }
@@ -557,7 +728,9 @@ fn ui(
                 }
             }
             if dirty {
+                let present_start = Instant::now();
                 canvas.draw();
+                present_time.record(present_start.elapsed());
                 stats.rendered += 1;
             }
         }
@@ -578,6 +751,9 @@ fn ui(
             .map_err(|_| anyhow::anyhow!("audio thread panicked"))??;
     }
     stats.seconds = start.elapsed().as_secs_f64();
+    stats.decode_timing = decode_time.summary();
+    stats.upload_timing = upload_time.summary();
+    stats.present_timing = present_time.summary();
     stats.active_sources = sources.len();
     Ok(stats)
 }

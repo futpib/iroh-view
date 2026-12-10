@@ -1,0 +1,61 @@
+use serde::{Deserialize, Serialize};
+use std::{collections::VecDeque, time::Duration};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Timing {
+    pub count: u64,
+    pub mean_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+}
+
+#[derive(Default)]
+pub struct Samples {
+    count: u64,
+    total: f64,
+    max: f64,
+    recent: VecDeque<f64>,
+}
+
+impl Samples {
+    pub fn record(&mut self, duration: Duration) {
+        let ms = duration.as_secs_f64() * 1000.0;
+        self.count += 1;
+        self.total += ms;
+        self.max = self.max.max(ms);
+        if self.recent.len() == 4096 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(ms);
+    }
+    pub fn summary(&self) -> Timing {
+        let mut recent: Vec<_> = self.recent.iter().copied().collect();
+        recent.sort_by(f64::total_cmp);
+        let percentile = |p: usize| {
+            recent
+                .get(recent.len().saturating_sub(1) * p / 100)
+                .copied()
+                .unwrap_or(0.0)
+        };
+        Timing {
+            count: self.count,
+            mean_ms: self.total / self.count.max(1) as f64,
+            p50_ms: percentile(50),
+            p95_ms: percentile(95),
+            max_ms: self.max,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostTiming {
+    pub source: u64,
+    pub capture: Timing,
+    pub encode: Timing,
+    pub producer_drops: u64,
+    pub color_convert: Timing,
+    pub hw_upload: Timing,
+    pub encode_submit: Timing,
+    pub encode_receive: Timing,
+}

@@ -1,7 +1,9 @@
 mod audio;
 mod codec;
 mod connection;
+mod graphics;
 mod host;
+mod metrics;
 mod protocol;
 mod viewer;
 mod x11;
@@ -134,6 +136,7 @@ async fn main() -> Result<()> {
                 Selection::Layout
             };
             let request = StreamRequest {
+                profile: true,
                 selection,
                 fps,
                 bitrate,

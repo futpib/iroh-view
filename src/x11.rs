@@ -578,7 +578,8 @@ pub struct GlWindow {
     pub display: Display,
     pub gl: glow::Context,
     pub window: u64,
-    glx: glx::Glx,
+    glx: Option<glx::Glx>,
+    pub egl: Option<crate::graphics::Egl>,
     context: glx::GLXContext,
     colormap: u64,
     pub width: u32,
@@ -587,6 +588,113 @@ pub struct GlWindow {
 
 impl GlWindow {
     pub fn new(title: &str, class: &str, width: u32, height: u32, x: i32, y: i32) -> Result<Self> {
+        if std::env::var("IROH_VIEW_RENDERER").as_deref() != Ok("glx") {
+            match Self::new_egl(title, class, width, height, x, y) {
+                Ok(window) => return Ok(window),
+                Err(e) => eprintln!("EGL unavailable ({e:#}); using GLX"),
+            }
+        }
+        Self::new_glx(title, class, width, height, x, y)
+    }
+    fn new_egl(title: &str, class: &str, width: u32, height: u32, x: i32, y: i32) -> Result<Self> {
+        let display = Display::open()?;
+        let (mut egl, visual_id) = crate::graphics::Egl::prepare(display.raw)?;
+        unsafe {
+            let mut template: xlib::XVisualInfo = std::mem::zeroed();
+            template.visualid = visual_id;
+            let mut count = 0;
+            let visual = (display.x.XGetVisualInfo)(
+                display.raw,
+                xlib::VisualIDMask,
+                &mut template,
+                &mut count,
+            );
+            ensure!(!visual.is_null(), "EGL X11 visual unavailable");
+            let created =
+                Self::create_native(&display, title, class, (width, height), (x, y), &*visual);
+            (display.x.XFree)(visual.cast());
+            let (window, colormap) = created?;
+            match egl.attach(window) {
+                Ok(gl) => {
+                    (display.x.XMapWindow)(display.raw, window);
+                    (display.x.XFlush)(display.raw);
+                    Ok(Self {
+                        display,
+                        gl,
+                        window,
+                        glx: None,
+                        egl: Some(egl),
+                        context: ptr::null_mut(),
+                        colormap,
+                        width,
+                        height,
+                    })
+                }
+                Err(e) => {
+                    drop(egl);
+                    (display.x.XDestroyWindow)(display.raw, window);
+                    (display.x.XFreeColormap)(display.raw, colormap);
+                    Err(e)
+                }
+            }
+        }
+    }
+    fn create_native(
+        display: &Display,
+        title: &str,
+        class: &str,
+        size: (u32, u32),
+        position: (i32, i32),
+        visual: &xlib::XVisualInfo,
+    ) -> Result<(u64, u64)> {
+        unsafe {
+            let colormap = (display.x.XCreateColormap)(
+                display.raw,
+                display.root(),
+                visual.visual,
+                xlib::AllocNone,
+            );
+            let mut attr: xlib::XSetWindowAttributes = std::mem::zeroed();
+            attr.colormap = colormap;
+            attr.event_mask = xlib::ExposureMask
+                | xlib::StructureNotifyMask
+                | xlib::KeyPressMask
+                | xlib::KeyReleaseMask
+                | xlib::ButtonPressMask
+                | xlib::ButtonReleaseMask
+                | xlib::PointerMotionMask
+                | xlib::FocusChangeMask;
+            let window = (display.x.XCreateWindow)(
+                display.raw,
+                display.root(),
+                position.0,
+                position.1,
+                size.0,
+                size.1,
+                0,
+                visual.depth,
+                xlib::InputOutput as u32,
+                visual.visual,
+                xlib::CWColormap | xlib::CWEventMask,
+                &mut attr,
+            );
+            (display.x.XStoreName)(
+                display.raw,
+                window,
+                CString::new(title.replace('\0', ""))?.as_ptr(),
+            );
+            let class = CString::new(class)?;
+            let mut hint = xlib::XClassHint {
+                res_name: class.as_ptr().cast_mut(),
+                res_class: class.as_ptr().cast_mut(),
+            };
+            (display.x.XSetClassHint)(display.raw, window, &mut hint);
+            let mut delete = display.atom("WM_DELETE_WINDOW");
+            (display.x.XSetWMProtocols)(display.raw, window, &mut delete, 1);
+            Ok((window, colormap))
+        }
+    }
+    fn new_glx(title: &str, class: &str, width: u32, height: u32, x: i32, y: i32) -> Result<Self> {
         let display = Display::open()?;
         let glx = glx::Glx::open()?;
         unsafe {
@@ -665,7 +773,8 @@ impl GlWindow {
                 display,
                 gl,
                 window,
-                glx,
+                glx: Some(glx),
+                egl: None,
                 context,
                 colormap,
                 width,
@@ -674,13 +783,25 @@ impl GlWindow {
         }
     }
     pub fn make_current(&self) {
+        if let Some(egl) = &self.egl {
+            egl.make_current().expect("activate EGL context");
+            return;
+        }
         unsafe {
-            (self.glx.glXMakeCurrent)(self.display.raw, self.window, self.context);
+            (self.glx.as_ref().unwrap().glXMakeCurrent)(
+                self.display.raw,
+                self.window,
+                self.context,
+            );
         }
     }
     pub fn swap(&self) {
+        if let Some(egl) = &self.egl {
+            egl.swap().expect("present EGL window");
+            return;
+        }
         unsafe {
-            (self.glx.glXSwapBuffers)(self.display.raw, self.window);
+            (self.glx.as_ref().unwrap().glXSwapBuffers)(self.display.raw, self.window);
         }
     }
     pub fn events(&mut self) -> Vec<xlib::XEvent> {
@@ -702,9 +823,12 @@ impl GlWindow {
 
 impl Drop for GlWindow {
     fn drop(&mut self) {
+        drop(self.egl.take());
         unsafe {
-            (self.glx.glXMakeCurrent)(self.display.raw, 0, ptr::null_mut());
-            (self.glx.glXDestroyContext)(self.display.raw, self.context);
+            if let Some(glx) = &self.glx {
+                (glx.glXMakeCurrent)(self.display.raw, 0, ptr::null_mut());
+                (glx.glXDestroyContext)(self.display.raw, self.context);
+            }
             (self.display.x.XDestroyWindow)(self.display.raw, self.window);
             (self.display.x.XFreeColormap)(self.display.raw, self.colormap);
         }
@@ -720,7 +844,7 @@ pub fn fixture(
     ensure!((1..=8).contains(&count), "fixture windows must be 1..8");
     let mut windows = (0..count)
         .map(|i| {
-            GlWindow::new(
+            GlWindow::new_glx(
                 &format!("IrohView fixture {i}"),
                 if parent.is_some() {
                     "IrohViewDialogFixture"

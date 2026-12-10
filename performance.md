@@ -1,0 +1,41 @@
+# Performance work
+
+The goal is Sunshine/Moonlight-class performance while retaining Iroh, SSH authentication, local connections, all source types, grouped/separate windows, input, and audio. The goal is still open: the measurements below show progress, not performance parity.
+
+## GPU presentation, 2026-12-10
+
+The initial viewer downloaded every decoded VAAPI surface, converted it to RGBA with libswscale, and uploaded it again. The new path exports the decoded surface as DMA-BUF planes, imports them into EGL/OpenGL, and converts YUV to RGB in the fragment shader. This uses the [EGL DMA-BUF import extension](https://github.com/KhronosGroup/EGL-Registry/blob/main/extensions/EXT/EGL_EXT_image_dma_buf_import.txt) and FFmpeg's hardware-frame mapping API. GL fences keep the decoder's surface references alive until the final GPU read completes. Drivers that cannot use this path retain the RGBA copy fallback and GLX support.
+
+Both runs below used the same native Xorg 1920×1080 display, temporary Openbox, two animated fixture windows, a 60 fps/12 Mbit/s H.264 layout stream, VAAPI encoding/decoding, and the same Intel UHD CML GPU for sender and viewer. Release builds were used. The viewer was a 1280×720 window rendering the full 1080p stream. Each run lasted 15 seconds. This is a same-machine pipeline comparison; it is not network or input-to-photon latency.
+
+| # | Measurement | Original copy path | DMA-BUF presentation |
+|---|---|---:|---:|
+| 1 | Frames decoded | 750 | 780 |
+| 2 | Decoded fps | 50.0 | 52.0 |
+| 3 | Decode plus import/upload, mean | 12.46 ms | 1.27 ms |
+| 4 | Presentation submission, mean | 0.15 ms | 0.22 ms |
+| 5 | Sender capture, mean | 3.65 ms | 3.72 ms |
+| 6 | Sender encode path, mean | 16.06 ms | 15.20 ms |
+| 7 | Frames with CPU presentation copies | 750 | 0 |
+| 8 | Presentation drops | 0 | 0 |
+
+The decode/import improvement is about 90%. Overall fps improves only slightly because the sender remains the bottleneck. A subsequent instrumented run split its 15.20 ms encode path into approximately 8.20 ms CPU color conversion, 1.41 ms hardware upload, 5.57 ms codec submission/completion, and 0.006 ms packet retrieval. GPU color conversion is the next priority.
+
+Timing samples have a bounded 4,096-entry history. Means and maxima cover the full accumulation period; p50/p95 describe recent samples. Host telemetry is sent about once per second, so its final sample ends before the viewer's final counters. Client profiling is explicitly requested; older clients do not receive new telemetry messages.
+
+The native regression suite was strengthened to read the viewer's X11 pixels, detect the moving red fixture marker, and verify its orientation. The DMA-BUF suite requires actual GPU imports, with zero copy fallback. Existing coverage includes window/app/monitor/layout selection, separate viewers, software encoding, transient dialogs, resizing, input, and one-use bootstrap authorization. A forced-GLX run exercises the copy fallback through the same feature suite.
+
+Reproduce a workload by starting `iroh-view host --session bench --no-relay` and `iroh-view fixture` in the active native Xorg session, then running:
+
+```sh
+iroh-view view local --session bench --layout --fps 60 --bitrate 12000 \
+  --duration 15 --stats dmabuf.json
+IROH_VIEW_RENDERER=glx iroh-view view local --session bench --layout \
+  --fps 60 --bitrate 12000 --duration 15 --stats copy.json
+```
+
+The copy path's conversion work is now charged to `upload_timing`, while the original implementation charged it to `decode_timing`; compare their sum. The graphics server, window layout, GPU clocks, driver, workload and presentation size must be held constant for comparisons. Full-layout local mirroring includes the viewer itself, so an isolated source fixture and separate machines are needed for stronger matched benchmarks.
+
+## Remaining verification and work
+
+GPU capture and encoder conversion, bounded latency under load, transport loss recovery and congestion behavior, long-running multi-window stress, actual LAN/WAN tests, and a matched Sunshine/Moonlight comparison remain outstanding. The existing Sunshine service on the host is not changed by these tests. No two-machine or physical-display latency conclusion follows from these figures.

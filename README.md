@@ -2,7 +2,7 @@
 
 Linux X11 window, application, monitor, and desktop streaming over Iroh. All project-owned runtime code is Rust. FFmpeg, Opus, PulseAudio, X11, and OpenGL are native libraries accessed through Rust bindings or Rust FFI; this is not a pure-Rust codec or graphics stack.
 
-**Working prototype, not yet a Sunshine/Moonlight performance replacement.** Hardware encoding/decoding works, but the current capture and presentation paths still copy frames through CPU memory. Wayland is future work.
+**Working prototype, not yet a Sunshine/Moonlight performance replacement.** Hardware encoding/decoding works. VAAPI frames can now be presented through EGL/DMA-BUF without CPU downloads or RGBA uploads; capture and encoder color conversion still copy through CPU memory. Wayland is future work.
 
 ## Build and run
 
@@ -82,8 +82,8 @@ SSH here authenticates the session and bootstrap; it is not a fallback media tun
 | 1 | Capture | XComposite named pixmaps for windows; MIT-SHM reads for windows, monitors, and the root layout. 8-bit TrueColor, little-endian pixels. Odd dimensions are rounded down for H.264. |
 | 2 | Encode | In-process FFmpeg. `auto` tries VAAPI, NVENC, then libx264. No B frames, short GOP, low-delay settings, keyframe requests after loss. |
 | 3 | Transport | Reliable framed control messages and fragmented, unreliable QUIC datagrams. Bounded queues and reassembly, expiry of incomplete frames, rejection of stale packets. |
-| 4 | Decode | In-process H.264, VAAPI when available with software fallback. GPU frames are currently downloaded for presentation. |
-| 5 | Presentation | OpenGL texture upload and rendering; grouped canvas or separate X11 windows. Vsync blocking is disabled where supported. |
+| 4 | Decode | In-process H.264, VAAPI when available with software fallback. GPU frames stay on the GPU when DMA-BUF import is supported. |
+| 5 | Presentation | EGL/OpenGL imports VAAPI NV12 planes and converts YUV in a shader. CPU RGBA upload and GLX remain fallbacks. Grouped canvas and separate X11 windows are supported; vsync blocking is disabled where supported. |
 | 6 | Audio | Optional 48 kHz stereo Opus with 10 ms packets, using PulseAudio or PipeWire's PulseAudio server. Captures the desktop monitor, not per-app audio. |
 
 The default is 60 fps and 12,000 kbit/s **per active window/track**. Change these with `--fps`, `--bitrate`, and `--encoder auto|h264_vaapi|h264_nvenc|libx264`. There is no adaptive bitrate or forward error correction yet. On a congested path, dependent frames are discarded until a keyframe arrives; sending queues are bounded to avoid accumulating old video. Many app windows multiply encoder sessions and bandwidth.
@@ -97,11 +97,13 @@ iroh-view view ssh:alice@host --window 0x400002 \
   --fps 60 --duration 15 --stats run.json
 ```
 
-Statistics include decoded frames, render passes, decoder work time, recovery requests, actual encoder/decoder selection, OpenGL renderer, and the selected Iroh path and its RTT at exit. `frames / seconds` aggregates all active video tracks; it is not fps per window. Render passes can include redraws. Decoder work time and transport RTT are not capture-to-display or input-to-photon latency. Set `IROH_VIEW_TRACE=1` for capture/X11/reassembly diagnostics.
+Statistics include decoded frames, render passes, recovery requests, actual encoder/decoder selection, OpenGL renderer, and the selected Iroh path and its RTT at exit. Capture, color conversion, hardware upload, codec, decode, import/upload, and presentation timings expose their mean and recent p50/p95 values. `gpu_frames`, `copied_frames`, and `presentation_drops` show which presentation path actually ran. `frames / seconds` aggregates all active video tracks; it is not fps per window. Render passes can include redraws. These timings and transport RTT are not capture-to-display or input-to-photon latency. Set `IROH_VIEW_TRACE=1` for capture/X11/reassembly diagnostics.
+
+For controlled comparisons or driver troubleshooting, set `IROH_VIEW_GPU_IMPORT=0` on the viewer to use CPU copies, or `IROH_VIEW_RENDERER=glx` to force the legacy GLX context. Automatic EGL/import failures also select a fallback. Exported frame references are retained until GL completion fences signal, so the decoder cannot overwrite a surface still being presented.
 
 Native same-machine testing on an Intel UHD GPU demonstrated approximately 59 fps per 640×360 window for two simultaneous tracks. Single-window streams also passed through SSH and iroh-ssh bootstrap. This establishes working media and authentication paths, **not LAN/WAN latency or parity with Sunshine/Moonlight**. See [validation.md](validation.md) for the exact tested scope.
 
-The next performance work is DMA-BUF/DRI3 capture, GPU color conversion and encoder imports, direct GPU-frame presentation, pacing and bitrate adaptation, then benchmarks on two machines against Sunshine/Moonlight. Those changes preserve the SSH bootstrap and Iroh protocol structure. Remote cursor shapes, clipboard, HDR, per-app audio, and Wayland capture/input are not implemented. The host currently shares one X11 screen's monitor layout; multiple independent X screens require separate host sessions.
+The next performance work is DMA-BUF/DRI3 capture, GPU color conversion and encoder imports, pacing and bitrate adaptation, then benchmarks on two machines against Sunshine/Moonlight. [Performance measurements](performance.md) track improvements against the initial prototype. Those changes preserve the SSH bootstrap and Iroh protocol structure. Remote cursor shapes, clipboard, HDR, per-app audio, and Wayland capture/input are not implemented. The host currently shares one X11 screen's monitor layout; multiple independent X screens require separate host sessions.
 
 ## Verification
 
@@ -118,4 +120,4 @@ DISPLAY=:0 XAUTHORITY=/path/to/authorized/cookie \
   cargo test --test native -- --ignored --nocapture
 ```
 
-It checks displayed fixture pixels, hardware OpenGL, all selection/presentation modes, software encoding fallback, transient-dialog addition/removal, resizing, keyboard and mouse delivery, unauthorized Iroh identity rejection, and one-use authorization. XWayland is rejected and a software OpenGL renderer fails the test. It does not switch VTs, grant device permissions, or start a window manager for you. Unit tests cover datagram reassembly and a real codec round trip. Temporary session processes and files are cleaned up by the test.
+It checks displayed colors, orientation and visible animation, hardware OpenGL, all selection/presentation modes, software encoding fallback, transient-dialog addition/removal, resizing, keyboard and mouse delivery, unauthorized Iroh identity rejection, and one-use authorization. `IROH_VIEW_EXPECT_GPU_IMPORT=1` additionally requires DMA-BUF presentation; `IROH_VIEW_EXPECT_GPU_IMPORT=0` requires the copy fallback. XWayland is rejected and a software OpenGL renderer fails the test. It does not switch VTs, grant device permissions, or start a window manager for you. Unit tests cover datagram reassembly and a real codec round trip. Temporary session processes and files are cleaned up by the test.

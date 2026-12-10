@@ -63,6 +63,21 @@ fn spawn(command: &mut Command, log: &std::path::Path) -> Process {
     )
 }
 fn assert_video(stats: &Value, tracks: usize) {
+    if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_GPU_IMPORT") {
+        let gpu = stats["gpu_frames"].as_u64().unwrap();
+        let copied = stats["copied_frames"].as_u64().unwrap();
+        if expected == "1" {
+            assert!(
+                gpu > 40 && copied == 0,
+                "DMA-BUF path was not used: {stats}"
+            );
+        } else {
+            assert!(
+                copied > 40 && gpu == 0,
+                "copy fallback was not used: {stats}"
+            );
+        }
+    }
     assert!(
         stats["frames"].as_u64().unwrap() > 40,
         "no sustained video: {stats}"
@@ -77,6 +92,68 @@ fn assert_video(stats: &Value, tracks: usize) {
         !renderer.contains("llvmpipe") && !renderer.contains("softpipe"),
         "native GPU required: {renderer}"
     );
+}
+
+fn red_marker_position() -> (f64, f64) {
+    use x11_dl::xlib;
+    let found = Command::new("xdotool")
+        .args(["search", "--onlyvisible", "--class", "^IrohView$"])
+        .output()
+        .unwrap();
+    let window: u64 = String::from_utf8(found.stdout)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let x = xlib::Xlib::open().unwrap();
+    unsafe {
+        let display = (x.XOpenDisplay)(std::ptr::null());
+        assert!(!display.is_null());
+        let mut attributes: xlib::XWindowAttributes = std::mem::zeroed();
+        assert_ne!(
+            (x.XGetWindowAttributes)(display, window, &mut attributes),
+            0
+        );
+        let image = (x.XGetImage)(
+            display,
+            window,
+            0,
+            0,
+            attributes.width as u32,
+            attributes.height as u32,
+            !0,
+            xlib::ZPixmap,
+        );
+        assert!(!image.is_null());
+        assert_eq!((*image).bits_per_pixel, 32);
+        let data = std::slice::from_raw_parts(
+            (*image).data.cast::<u8>(),
+            (*image).bytes_per_line as usize * attributes.height as usize,
+        );
+        let (mut count, mut sum_x, mut sum_y) = (0u64, 0u64, 0u64);
+        for row in 0..attributes.height as usize {
+            for col in 0..attributes.width as usize {
+                let p = row * (*image).bytes_per_line as usize + col * 4;
+                if data[p + 2] > 150 && data[p + 1] < 90 && data[p] < 90 {
+                    count += 1;
+                    sum_x += col as u64;
+                    sum_y += row as u64;
+                }
+            }
+        }
+        (x.XDestroyImage)(image);
+        (x.XCloseDisplay)(display);
+        assert!(
+            count > 5000,
+            "the rendered fixture is missing its red marker"
+        );
+        (
+            sum_x as f64 / count as f64 * 640.0 / attributes.width as f64,
+            sum_y as f64 / count as f64 * 360.0 / attributes.height as f64,
+        )
+    }
 }
 
 fn assert_bootstrap_authorization(session: &str) {
@@ -247,6 +324,17 @@ fn native_capture_render_input_and_source_lifecycle() {
         let mut viewer = spawn(&mut command, &log);
         if index == 0 {
             sleep(Duration::from_secs(1));
+            let first = red_marker_position();
+            sleep(Duration::from_millis(200));
+            let second = red_marker_position();
+            assert!(
+                (first.0 - second.0).abs() > 20.0,
+                "decoded frames were not visibly advancing"
+            );
+            assert!(
+                (175.0..285.0).contains(&second.1),
+                "video orientation is wrong: {second:?}"
+            );
             click_viewer();
         }
         assert!(

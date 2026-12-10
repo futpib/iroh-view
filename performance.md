@@ -1,6 +1,6 @@
 # Performance work
 
-The goal is Sunshine/Moonlight-class performance while retaining Iroh, SSH authentication, local connections, all source types, grouped/separate windows, input, and audio. The goal is still open: the measurements below show progress, not performance parity.
+The goal is Sunshine/Moonlight-class performance while retaining Iroh, SSH authentication, local connections, all source types, grouped/separate windows, input, and audio. NVIDIA now reaches 58.93 fps versus Sunshine/Moonlight's 60.02 fps on a matched native 4K local workload. Intel reaches 53.07 fps in the native 4K QP comparison below; capped-bitrate performance remains limited by unavailable low-power bitrate control on this host. The overall goal remains open. These results establish video throughput, not end-to-end latency parity.
 
 ## GPU presentation, 2026-12-10
 
@@ -177,7 +177,7 @@ A later comparison attempted to remove viewer self-capture by extending the nati
 
 The comparison did not complete. Moonlight initially waited in SDL/PipeWire audio initialization. Forcing its PulseAudio backend produced `Failed to open audio device: Could not connect PulseAudio stream`. A video-only attempt with SDL dummy audio and Sunshine `stream_audio = disabled` failed with `RTSP ANNOUNCE request failed: 110`; Sunshine logged `Initial Ping Timeout`. These attempts supply no valid performance comparison. Their logs and diagnostic screenshot remain under `target/performance/isolated-*` in this checkout. The framebuffer and original VT were restored, and temporary processes, identities, and audio sinks were removed; the original `auto_null` sink was restored after unloading the temporary sinks.
 
-## Remaining verification and work
+## Remaining work at the earlier 1080p milestone
 
 The stronger local Sunshine comparison, longer audio stress, and pacing/congestion tuning remain open. The existing Sunshine and iroh-ssh services were left running. Work is currently limited to local verification at the user's request; there are no two-machine LAN/WAN or physical input-to-photon measurements.
 
@@ -301,6 +301,30 @@ Iroh delivered 98.2% of the reference's throughput, with 3,536 GPU-presented fra
 Raw logs, source/viewer geometry, full-resolution screenshots, and Iroh counters are in `target/performance/sunshine-native4k-final`, `iroh-native4k-final`, and their `-display` directories in this isolated worktree. The helpers restore the original VT and remove owned X servers, processes, temporary SSH/pairing identities, and audio sinks. The existing user services remain running.
 
 A further experiment converted captured RGB to NV12 in an OpenGL shader before NVENC. It passed the complete NVIDIA native suite, including 4K, but did not improve the paired 30-second window benchmark: 58.69 versus 58.80 fps, 10.32 versus 10.15 ms encode-path mean, and 11.19 versus 10.99 ms capture-to-send mean. The extra plane copies offset the small reduction in encoder submission time. The experiment was removed; the committed capture path remains RGBA. Its patch and evidence are retained only under ignored `target/performance/nv12-capture-experiment.patch` and `cuda-nv12-4k-cbr`.
+
+## Native 4K Intel X11 reference
+
+The Intel comparison uses the existing native Xorg server on VT2 with a temporary 3840×2160 root and one scrolling fixture covering it exactly. Each viewer is a 3840×2160 XComposite-redirected window at x=4000, outside that root. This lets both source and viewer use the same Intel GPU without viewer self-capture. Reading the viewer's named pixmap confirms a complete 4K rendered image and a moving red marker in two captures. The physical panel remains 1920×1080; the viewer is rendered offscreen, so neither run measures physical scanout or photon latency.
+
+Sunshine uses X11 shared-memory capture, Intel VAAPI low-power H.264 at QP 28, and Moonlight's VAAPI/EGL renderer. Its log explicitly confirms the low-power encoder and CQP. Iroh uses DRI3 snapshots, VAAPI GPU conversion, the same low-power H.264 mode and QP, and VAAPI/EGL presentation. Both request 60 fps, use 20% FEC, run for approximately 60 seconds, and render the full-resolution output on Intel. Iroh again authenticates through temporary OpenSSH before sending media over direct Iroh/Cubic. The source fixture sustains 59.6 fps in both runs. This is a video-only reference; equal QP does not establish identical image quality or traffic.
+
+| # | Measurement | Sunshine / Moonlight | Iroh |
+|---|---|---:|---:|
+| 1 | Decoded fps | 27.23 | 53.07 |
+| 2 | Rendered / GPU-presented fps | 27.13 | 52.96 |
+| 3 | Capture mean | Not separately instrumented | 0.35 ms |
+| 4 | Encode path mean | Not separately instrumented | 18.11 ms |
+| 5 | Decode plus import mean | Not directly comparable | 4.80 ms |
+| 6 | CPU video uploads / presentation copies | Capture uses CPU memory | 0 / 0 |
+| 7 | Iroh presentation drops / expired frames / sender timeouts | Not applicable | 7 / 1 / 0 |
+
+Iroh received 16.30 Mbit/s of compressed video, presented 3,179 GPU frames, and requested no keyframe recovery. Its capture-to-send mean was 18.53 ms and p95 22.98 ms. Moonlight reported zero network drops and 0.22% jitter drops; its reported host-processing mean was 85.2 ms. These telemetry boundaries differ and do not measure complete display latency. A preceding Sunshine run produced 31.45 decoded / 31.35 rendered fps and a 69.3 ms host-processing mean; its quit-key command returned an error as the window closed, although streaming counters and cleanup completed. The final run completed without that harness error. The range illustrates local variation; the comparison is not a universal speedup claim.
+
+This reference verifies native 4K detail through Sunshine's X11 capture path. It does not establish its best possible KMS performance: the earlier scaled-panel KMS run did not prove native 4K source detail. The current 1080p panel does not supply a native 4K scanout target. Separate-display attempts are also excluded: inactive-VT rendering produced black client images, and sharing the Intel VT with a headless NVIDIA X server failed during stream startup. An initial extracted-AppImage run could not find its relative shader assets and fell back to NVENC; running from the extraction root corrected this, and the final helper rejects encoder fallback. None of these failed configurations supplies Intel comparison numbers.
+
+The successful evidence is in `target/performance/iroh-intel-pixmap4k`, `sunshine-intel-pixmap4k-final`, and their `-display` directories. The preceding reference is `sunshine-intel-pixmap4k`. Each completed helper restores the framebuffer and original VT and removes owned processes, temporary authentication, and audio sinks. Host boot configuration remains unchanged.
+
+A separate Iroh run on exactly this display/workload requested 38,988 kbit/s CBR with FEC 20. The normal-engine fallback delivered 29.34 decoded fps, with 0.34 ms capture, 33.28 ms encode-path mean, and 19.07 Mbit/s of received video. It had no CPU uploads/presentation copies, no recovery requests, no sender timeouts, one presentation drop, and five expired frames. The lower actual traffic accompanies the lower delivered frame rate; the encoder is configured for 60 fps. This is not comparable to Sunshine's uncapped CQP as an equal-rate-control result. It confirms that capped-bitrate Intel performance remains unfinished. Evidence is in `iroh-intel-pixmap4k-cbr` and its `-display` directory.
 
 ## Proposed Intel HuC verification
 

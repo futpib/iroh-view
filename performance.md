@@ -130,3 +130,30 @@ The paired comparison below disabled GSO on both endpoints to apply loss to indi
 The FEC run still had nine sender deadline timeouts during congestion. Mean packet preparation/enqueue time was 0.38 ms, with a 0.066 ms p95; the mean includes the longer waits. Visible screenshots confirmed animation after repair and bitrate changes. This is not an equal-bitrate or equal-image-quality comparison, and it does not establish real WAN or input-to-photon performance. Normal operation retains GSO for efficiency; `IROH_VIEW_GSO=0` is available for controlled loss tests.
 
 Sixteen unit tests, Clippy, and formatting passed. Recovery tests exercise missing data/parity, reordering, duplicates, tiny and partial shards, insufficient recovery data, new keyframes, and malformed headers. The complete native suite passed with FEC 20, QP 28, and all GPU stages required, then with FEC 20, adaptation, and CPU/GLX fallbacks forced. The fallback's 1 fps input regression delivered its key after 21 ms. Temporary displays, processes, authentication copies, and network objects were cleaned up after testing.
+
+## Optional BBRv3 congestion control
+
+`IROH_VIEW_CONGESTION=bbr3` selects noq's BBRv3 implementation; Cubic remains the default because the library labels BBRv3 experimental. `host_timing[].congestion` identifies the actual controller obtained from the live connection, rather than just repeating the requested setting.
+
+A paired 30-second test held the video target at 12 Mbit/s, disabled application bitrate adaptation, enabled FEC 20, and used the same 640×360 native window, 20 Mbit/s limit, 5 ms per-direction delay, 1% independent packet loss, and disabled GSO. This comparison isolates congestion-controller selection while preserving the requested video target.
+
+| # | Result | Cubic | BBRv3 |
+|---|---|---:|---:|
+| 1 | Decoded fps | 45.4 | 59.6 |
+| 2 | Final video bitrate target | 12,000 kbit/s | 12,000 kbit/s |
+| 3 | Sender deadline timeouts | 178 | 0 |
+| 4 | Viewer keyframe requests | 0 | 0 |
+| 5 | Frames repaired by FEC | 235 | 316 |
+| 6 | Final Iroh RTT | 15.9 ms | 14.7 ms |
+
+Sender deadline recovery is separate from viewer keyframe requests, explaining why the Cubic run could drop frames while the viewer requested no recovery. In the BBRv3 run, mean packet preparation/enqueue time was 0.068 ms, with a 0.055 ms p95.
+
+With BBRv3, FEC 20, adaptation enabled, and capacity reduced to 8 Mbit/s without random loss, a 30-second test produced 58.2 fps, no viewer recovery requests, nine sender deadline timeouts, a final 5,930 kbit/s target, and 17.5 ms final RTT. This supports making BBRv3 available as an option, not claiming it is best for every path. The complete native feature suite passed with BBRv3, FEC 20, QP 28, and all GPU stages required; it also asserted the live controller was BBRv3. Sixteen unit tests, Clippy, and formatting passed.
+
+## SSH, iroh-ssh, audio, and input recheck
+
+The optimized build was exercised against a temporary loopback-only SSH server with fresh authorized keys and a pinned fresh host key. A separate temporary iroh-ssh broker used its own temporary identity directory. Both modes retained direct Iroh media transport, with BBRv3 and FEC 20. Native Xorg and GPU presentation were used throughout.
+
+Ordinary SSH streamed one window in QP-28 mode for seven seconds: 418 decoded frames, 697 audio packets, and a forwarded key observed by the source fixture. A 440 Hz tone entered a private capture sink; an independent recording of the private playback sink contained 524,288 interleaved 16-bit samples, peak 3,099 and RMS 1,701.6. The median interval between positive zero crossings in an active segment corresponded to 440.4 Hz. This confirms tone delivery, not uninterrupted or synchronized audio.
+
+SSH through iroh-ssh streamed two app windows into separate viewers with adaptation enabled: 824 decoded frames over seven seconds, approximately 58.8 fps per window, plus successful forwarded input. Both tests required every decoded video frame to use GPU presentation. Temporary keys, SSH/broker processes, PulseAudio sinks, session files, and the Xauthority copy were removed, and the original VT restored. These are real authentication/media/audio paths on one machine, not cross-machine network measurements.

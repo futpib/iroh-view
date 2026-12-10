@@ -113,6 +113,8 @@ With adaptive bitrate, the encoder's conversion/import/codec counters restart wh
 
 Set `IROH_VIEW_NATIVE_FEC=20` to include recovery packets in the native suite. For network simulation, `IROH_VIEW_GSO=0` on both endpoints disables UDP segmentation offload. This makes loss injected before hardware segmentation act on individual packets instead of larger batches. Normal operation keeps offload enabled. `datagram_enqueue` includes packet preparation and FEC encoding as well as waits for Iroh's send buffer.
 
+`IROH_VIEW_CONGESTION=bbr3` selects Iroh/noq's experimental BBRv3 controller; the default remains `cubic`. Set it on the **host** to control video transmission, and optionally on the viewer for its outgoing traffic. Host timing statistics report the controller actually used. BBRv3 with FEC sustained the full requested bitrate in the tested random-loss case; that result does not establish behavior on every network. `IROH_VIEW_EXPECT_CONGESTION=bbr3` makes the native test require that actual controller.
+
 For controlled comparisons or driver troubleshooting, set `IROH_VIEW_GPU_IMPORT=0` on the viewer to use CPU copies, or `IROH_VIEW_RENDERER=glx` to force the legacy GLX context. Automatic EGL/import failures also select a fallback. Exported frame references are retained until GL completion fences signal, so the decoder cannot overwrite a surface still being presented.
 
 Set `IROH_VIEW_GPU_CONVERT=0` on the host to force CPU color conversion. Otherwise VAAPI uses its video processing engine for BGRA-to-NV12 conversion when supported. `host_timing[].gpu_conversion` reports the active path. GPU conversion submission is asynchronous, so compare total `encode` time rather than just `color_convert` time.

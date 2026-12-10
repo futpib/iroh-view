@@ -415,6 +415,7 @@ fn capture(
                 .iter()
                 .map(|(id, t)| crate::metrics::HostTiming {
                     source: *id,
+                    congestion: String::new(),
                     gpu_conversion: t.encoder.gpu_conversion(),
                     qp: t.encoder.qp,
                     low_power: t.encoder.low_power,
@@ -464,6 +465,22 @@ async fn serve(conn: Connection) -> Result<()> {
         _ => anyhow::bail!("expected list or subscribe"),
     };
     request.validate()?;
+    let congestion = conn
+        .paths()
+        .iter()
+        .find(|p| p.is_selected())
+        .and_then(|p| conn.congestion_state(p.id()))
+        .map(|c| {
+            let controller = c.into_any();
+            if controller.is::<noq_proto::congestion::Bbr3>() {
+                "bbr3"
+            } else if controller.is::<noq_proto::congestion::Cubic>() {
+                "cubic"
+            } else {
+                "unknown"
+            }
+        })
+        .unwrap_or("unknown");
     let adaptive = request.adaptive_bitrate;
     let requested_bitrate = request.bitrate;
     let audio_requested = request.audio;
@@ -593,6 +610,7 @@ async fn serve(conn: Connection) -> Result<()> {
                             }
                             ServerMessage::Performance(metrics) => {
                                 for timing in metrics {
+                                    timing.congestion = congestion.into();
                                     if let Some(sent) = delivery.get(&timing.source) {
                                         timing.capture_to_send = sent.capture_to_send.summary();
                                         timing.datagram_enqueue = sent.enqueue.summary();

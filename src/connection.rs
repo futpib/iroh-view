@@ -10,6 +10,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -107,11 +108,22 @@ pub fn socket_path(name: &str) -> Result<PathBuf> {
 }
 
 pub async fn endpoint(no_relay: bool) -> Result<Endpoint> {
-    let config = QuicTransportConfig::builder()
+    let mut config = QuicTransportConfig::builder()
         .enable_segmentation_offload(std::env::var("IROH_VIEW_GSO").as_deref() != Ok("0"))
         .datagram_receive_buffer_size(Some(4 * 1024 * 1024))
-        .datagram_send_buffer_size(256 * 1024)
-        .build();
+        .datagram_send_buffer_size(256 * 1024);
+    match std::env::var("IROH_VIEW_CONGESTION")
+        .as_deref()
+        .unwrap_or("cubic")
+    {
+        "cubic" => (),
+        "bbr3" => {
+            config = config.congestion_controller_factory(Arc::new(
+                noq_proto::congestion::Bbr3Config::default(),
+            ))
+        }
+        _ => bail!("IROH_VIEW_CONGESTION must be cubic or bbr3"),
+    }
     Ok(Endpoint::builder(presets::Minimal)
         .alpns(vec![ALPN.to_vec()])
         .relay_mode(if no_relay {
@@ -119,7 +131,7 @@ pub async fn endpoint(no_relay: bool) -> Result<Endpoint> {
         } else {
             RelayMode::Default
         })
-        .transport_config(config)
+        .transport_config(config.build())
         .bind()
         .await?)
 }

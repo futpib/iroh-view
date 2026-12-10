@@ -1528,6 +1528,7 @@ dependencies = [
  "libc",
  "libpulse-binding",
  "libpulse-simple-binding",
+ "noq-proto",
  "opus",
  "reed-solomon-simd",
  "serde",

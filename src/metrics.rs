@@ -52,6 +52,8 @@ impl Samples {
 pub struct HostTiming {
     pub source: u64,
     #[serde(default)]
+    pub congestion: String,
+    #[serde(default)]
     pub qp: Option<u8>,
     #[serde(default)]
     pub low_power: bool,

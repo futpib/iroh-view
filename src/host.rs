@@ -292,6 +292,7 @@ fn capture(
                             capture: capture.name().into(),
                             qp: encoder.qp,
                             adaptive_bitrate: request.adaptive_bitrate,
+                            fec: request.fec,
                         }))?;
                         entry.insert(Track {
                             source: source.clone(),
@@ -339,6 +340,7 @@ fn capture(
                             capture: track.capture.name().into(),
                             qp: None,
                             adaptive_bitrate: true,
+                            fec: request.fec,
                         }))?;
                     }
                 }
@@ -382,6 +384,7 @@ fn capture(
                     capture: track.capture.name().into(),
                     qp: track.encoder.qp,
                     adaptive_bitrate: request.adaptive_bitrate,
+                    fec: request.fec,
                 }))?;
             }
             let packets = track.encoder.encode(frame, track.key)?;
@@ -464,6 +467,7 @@ async fn serve(conn: Connection) -> Result<()> {
     let adaptive = request.adaptive_bitrate;
     let requested_bitrate = request.bitrate;
     let audio_requested = request.audio;
+    let fec = request.fec;
     let stop = Arc::new(AtomicBool::new(false));
     let _stop = Stop(stop.clone());
     let (tx, mut rx) = mpsc::channel(8);
@@ -561,7 +565,8 @@ async fn serve(conn: Connection) -> Result<()> {
                 if let Some(path) = conn.paths().iter().find(|p| p.is_selected()) {
                     let control = controller.get_or_insert_with(|| crate::rate::Controller::new(requested_bitrate, path.rtt()));
                     if path_id != Some(path.id()) { control.reset_path(path.rtt()); path_id = Some(path.id()); }
-                    if let Some(bitrate) = control.sample(path.rtt(), transmitted, timeout_count > previous_timeouts, active_tracks, audio_requested) {
+                    let video_budget = (u64::from(transmitted) * 100 / (100 + u64::from(fec))) as u32;
+                    if let Some(bitrate) = control.sample(path.rtt(), video_budget, timeout_count > previous_timeouts, active_tracks, audio_requested) {
                         commands.try_send(CaptureCommand::Bitrate(bitrate)).context("capture command queue unavailable")?;
                         eprintln!("adjusting video bitrate to {bitrate} kbit/s per track; RTT {:.1} ms, sent {transmitted} kbit/s, backpressure {}", path.rtt().as_secs_f64() * 1000.0, timeout_count > previous_timeouts);
                     }
@@ -611,8 +616,9 @@ async fn serve(conn: Connection) -> Result<()> {
                             continue;
                         };
                         let mtu = conn.max_datagram_size().context("peer does not support datagrams")?;
-                        let packets = fragments(&frame, mtu)?;
+                        let packets = if frame.source == 0 || fec == 0 { fragments(&frame, mtu)? } else { fragments_with_fec(&frame, mtu, fec)? };
                         let mut complete = true;
+                        let mut backpressure = false;
                         for packet in packets {
                             // Count time already spent capturing, encoding, and waiting in the queue.
                             if Instant::now() >= deadline {
@@ -621,7 +627,7 @@ async fn serve(conn: Connection) -> Result<()> {
                             }
                             match tokio::time::timeout_at(deadline.into(), conn.send_datagram_wait(packet)).await {
                                 Ok(result) => result?,
-                                Err(_) => { complete = false; break; }
+                                Err(_) => { complete = false; backpressure = true; break; }
                             }
                         }
                         state.enqueue.record(now.elapsed());
@@ -629,7 +635,7 @@ async fn serve(conn: Connection) -> Result<()> {
                             state.delivered(frame.key);
                         } else {
                             state.timeouts += 1;
-                            timeout_count += 1;
+                            if backpressure { timeout_count += 1; }
                             state.waiting = frame.source != 0;
                             if state.request_recovery(frame.source, Instant::now()) {
                                 let _ = commands.try_send(CaptureCommand::Keyframe(frame.source));

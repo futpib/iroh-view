@@ -62,6 +62,9 @@ enum Command {
         /// Reduce bitrate during congestion and recover up to the requested target.
         #[arg(long, conflicts_with = "qp")]
         adaptive_bitrate: bool,
+        /// Add video recovery shards as a percentage of data shards (0..50).
+        #[arg(long, default_value_t = 0)]
+        fec: u8,
         /// Use a fixed H264 quantizer (0..51; lower means higher quality) without a bitrate cap.
         #[arg(long, conflicts_with = "bitrate")]
         qp: Option<u8>,
@@ -122,6 +125,7 @@ async fn main() -> Result<()> {
             fps,
             bitrate,
             adaptive_bitrate,
+            fec,
             qp,
             encoder,
             audio,
@@ -151,6 +155,7 @@ async fn main() -> Result<()> {
                 fps,
                 bitrate,
                 adaptive_bitrate,
+                fec,
                 qp,
                 encoder,
                 audio,

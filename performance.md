@@ -109,4 +109,24 @@ On the 20 Mbit/s path, adaptation retained the full 12 Mbit/s target: 59.5 fps o
 
 ## Remaining verification and work
 
-Packet-loss recovery and pacing, longer multi-window/audio stress, actual LAN/WAN tests, and a matched Sunshine/Moonlight comparison remain outstanding. The existing Sunshine service on the host is not changed by these tests. No two-machine or physical-display latency conclusion follows from these figures.
+Pacing/congestion-control tuning, longer multi-window/audio stress, actual LAN/WAN tests, and a matched Sunshine/Moonlight comparison remain outstanding. The existing Sunshine service on the host is not changed by these tests. No two-machine or physical-display latency conclusion follows from these figures.
+
+## Optional video loss recovery
+
+`--fec 20` adds recovery shards with the all-Rust [reed-solomon-simd](https://docs.rs/reed-solomon-simd/3.1.0/reed_solomon_simd/) implementation. Complete data frames take the direct reassembly path; decoding recovery shards is necessary only when originals are missing. Recovery is bounded by the frame's shard budget and the existing reassembly memory/expiry limits. FEC is negotiated, defaults off, and preserves the original packet format when disabled. Audio stays on its original path. Adaptive bitrate reserves room for the configured FEC overhead.
+
+The first netem loss runs used GSO and therefore dropped larger offloaded batches. FEC only modestly improved those bursty runs: 54.5 to 55.5 fps, with 46 versus 33 recovery requests. Losing an entire frame, including its parity, cannot be repaired by per-frame FEC.
+
+The paired comparison below disabled GSO on both endpoints to apply loss to individual packets. It used the same native 640×360 window, 60 fps, initial 12 Mbit/s target, adaptive bitrate, 20 Mbit/s rate limit, 5 ms per-direction delay, and 1% random loss in each direction. Each run lasted 30 seconds. Netem recorded 284 dropped sender packets out of 27,707 without FEC, and 268 out of 25,599 with FEC, consistent with the configured loss. These remain one-machine simulated-network measurements.
+
+| # | Result | No FEC | FEC 20 |
+|---|---|---:|---:|
+| 1 | Decoded fps | 33.6 | 58.3 |
+| 2 | Viewer keyframe recovery requests | 163 | 1 |
+| 3 | Frames repaired by FEC before decode | 0 | 195 |
+| 4 | Final bitrate target | 6,381 kbit/s | 7,091 kbit/s |
+| 5 | Final Iroh RTT | 10.4 ms | 13.5 ms |
+
+The FEC run still had nine sender deadline timeouts during congestion. Mean packet preparation/enqueue time was 0.38 ms, with a 0.066 ms p95; the mean includes the longer waits. Visible screenshots confirmed animation after repair and bitrate changes. This is not an equal-bitrate or equal-image-quality comparison, and it does not establish real WAN or input-to-photon performance. Normal operation retains GSO for efficiency; `IROH_VIEW_GSO=0` is available for controlled loss tests.
+
+Sixteen unit tests, Clippy, and formatting passed. Recovery tests exercise missing data/parity, reordering, duplicates, tiny and partial shards, insufficient recovery data, new keyframes, and malformed headers. The complete native suite passed with FEC 20, QP 28, and all GPU stages required, then with FEC 20, adaptation, and CPU/GLX fallbacks forced. The fallback's 1 fps input regression delivered its key after 21 ms. Temporary displays, processes, authentication copies, and network objects were cleaned up after testing.

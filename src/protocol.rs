@@ -45,6 +45,8 @@ pub struct StreamRequest {
     #[serde(default)]
     pub adaptive_bitrate: bool,
     #[serde(default)]
+    pub fec: u8,
+    #[serde(default)]
     pub qp: Option<u8>,
     pub encoder: String,
     pub audio: bool,
@@ -66,6 +68,7 @@ impl StreamRequest {
             !self.adaptive_bitrate || self.qp.is_none(),
             "adaptive bitrate requires bitrate mode"
         );
+        ensure!(self.fec <= 50, "FEC must be 0..50 percent");
         ensure!(
             ["auto", "h264_nvenc", "h264_vaapi", "libx264"].contains(&self.encoder.as_str()),
             "unsupported encoder"
@@ -127,6 +130,8 @@ pub enum ServerMessage {
         qp: Option<u8>,
         #[serde(default)]
         adaptive_bitrate: bool,
+        #[serde(default)]
+        fec: u8,
     },
     Error(String),
 }
@@ -157,21 +162,49 @@ pub struct MediaFrame {
 }
 
 pub fn fragments(frame: &MediaFrame, mtu: usize) -> Result<Vec<Bytes>> {
+    fragments_with_fec(frame, mtu, 0)
+}
+
+pub fn fragments_with_fec(frame: &MediaFrame, mtu: usize, fec: u8) -> Result<Vec<Bytes>> {
     ensure!(mtu > HEADER && mtu <= 65535, "invalid datagram MTU");
+    ensure!(fec <= 50, "invalid FEC percentage");
     ensure!(
         !frame.data.is_empty() && frame.data.len() <= MAX_FRAME,
         "invalid frame size"
     );
-    let chunk = mtu - HEADER;
+    let chunk = if fec == 0 {
+        mtu - HEADER
+    } else {
+        ensure!(mtu - HEADER >= 256, "MTU too small for FEC");
+        ((mtu - HEADER) & !1).min(frame.data.len().next_multiple_of(2))
+    };
     let count = frame.data.len().div_ceil(chunk);
     ensure!(count <= u16::MAX as usize, "too many fragments");
-    Ok(frame
-        .data
+    let recovery_count = (count * fec as usize).div_ceil(100);
+    ensure!(
+        count + recovery_count <= u16::MAX as usize,
+        "too many FEC fragments"
+    );
+    let mut padded = Vec::new();
+    let data = if fec == 0 {
+        frame.data.as_slice()
+    } else {
+        padded.extend_from_slice(&frame.data);
+        padded.resize(count * chunk, 0);
+        &padded
+    };
+    let recovery = if recovery_count == 0 {
+        Vec::new()
+    } else {
+        reed_solomon_simd::encode(count, recovery_count, data.chunks(chunk))?
+    };
+    Ok(data
         .chunks(chunk)
+        .chain(recovery.iter().map(Vec::as_slice))
         .enumerate()
         .map(|(i, payload)| {
             let mut b = BytesMut::with_capacity(HEADER + payload.len());
-            b.put_slice(b"IV01");
+            b.put_slice(if fec == 0 { b"IV01" } else { b"IV02" });
             b.put_u64(frame.source);
             b.put_u64(frame.sequence);
             b.put_u32(frame.data.len() as u32);
@@ -179,7 +212,7 @@ pub fn fragments(frame: &MediaFrame, mtu: usize) -> Result<Vec<Bytes>> {
             b.put_u16(count as u16);
             b.put_u16(chunk as u16);
             b.put_u8(u8::from(frame.key));
-            b.put_u8(0);
+            b.put_u8(fec);
             b.put_slice(payload);
             b.freeze()
         })
@@ -194,12 +227,22 @@ struct Pending {
     received: usize,
     chunk: usize,
     started: Instant,
+    size: usize,
+    fec: u8,
+    recovery: Vec<Option<Bytes>>,
+}
+
+impl Pending {
+    fn budget(&self) -> usize {
+        self.data.len() + self.recovery.len() * self.chunk
+    }
 }
 
 #[derive(Default)]
 pub struct Reassembler {
     pending: HashMap<u64, Pending>,
     completed: HashMap<u64, u64>,
+    pub recovered_frames: u64,
 }
 
 impl Reassembler {
@@ -209,7 +252,7 @@ impl Reassembler {
     }
     pub fn push(&mut self, data: &[u8]) -> Result<Option<MediaFrame>> {
         ensure!(
-            data.len() >= HEADER && &data[..4] == b"IV01",
+            data.len() >= HEADER && (&data[..4] == b"IV01" || &data[..4] == b"IV02"),
             "invalid media header"
         );
         let source = u64::from_be_bytes(data[4..12].try_into()?);
@@ -219,16 +262,32 @@ impl Reassembler {
         let count = u16::from_be_bytes(data[26..28].try_into()?) as usize;
         let chunk = u16::from_be_bytes(data[28..30].try_into()?) as usize;
         let key = data[30] != 0;
+        let fec = if &data[..4] == b"IV02" { data[31] } else { 0 };
+        ensure!(
+            fec <= 50 && (&data[..4] != b"IV02" || fec > 0),
+            "invalid FEC percentage"
+        );
         ensure!(
             size > 0 && size <= MAX_FRAME && chunk > 0,
             "invalid frame bounds"
         );
+        let recovery_count = (count * fec as usize).div_ceil(100);
         ensure!(
-            count == size.div_ceil(chunk) && index < count,
+            fec == 0 || (chunk.is_multiple_of(2) && (chunk >= 256 || size <= chunk)),
+            "invalid FEC shard size"
+        );
+        ensure!(
+            count == size.div_ceil(chunk)
+                && index < count + recovery_count
+                && count + recovery_count <= u16::MAX as usize,
             "invalid fragment count"
         );
         let offset = index * chunk;
-        let length = chunk.min(size - offset);
+        let length = if fec == 0 {
+            chunk.min(size - offset)
+        } else {
+            chunk
+        };
         ensure!(data.len() == HEADER + length, "invalid fragment length");
         if self
             .completed
@@ -252,9 +311,10 @@ impl Reassembler {
                 self.pending.len() < MAX_SOURCES + 1,
                 "too many media tracks"
             );
-            let allocated: usize = self.pending.values().map(|p| p.data.len()).sum();
+            let allocated: usize = self.pending.values().map(Pending::budget).sum();
+            let capacity = if fec == 0 { size } else { count * chunk };
             ensure!(
-                allocated + size <= 32 * 1024 * 1024,
+                allocated + capacity + recovery_count * chunk <= 32 * 1024 * 1024,
                 "reassembly budget exceeded"
             );
             self.pending.insert(
@@ -262,28 +322,55 @@ impl Reassembler {
                 Pending {
                     sequence,
                     key,
-                    data: vec![0; size],
-                    seen: vec![false; count],
+                    data: vec![0; capacity],
+                    seen: vec![false; count + recovery_count],
                     received: 0,
                     chunk,
                     started: Instant::now(),
+                    size,
+                    fec,
+                    recovery: vec![None; recovery_count],
                 },
             );
         }
         let p = self.pending.get_mut(&source).unwrap();
         ensure!(
-            p.data.len() == size && p.seen.len() == count && p.chunk == chunk && p.key == key,
+            p.size == size
+                && p.seen.len() == count + recovery_count
+                && p.chunk == chunk
+                && p.key == key
+                && p.fec == fec,
             "inconsistent frame header"
         );
         if !p.seen[index] {
-            p.data[offset..offset + length].copy_from_slice(&data[HEADER..]);
+            if index < count {
+                p.data[offset..offset + length].copy_from_slice(&data[HEADER..]);
+            } else {
+                p.recovery[index - count] = Some(Bytes::copy_from_slice(&data[HEADER..]));
+            }
             p.seen[index] = true;
             p.received += 1;
         }
         if p.received != count {
             return Ok(None);
         }
-        let p = self.pending.remove(&source).unwrap();
+        let mut p = self.pending.remove(&source).unwrap();
+        if p.seen[..count].iter().any(|seen| !seen) {
+            let restored = reed_solomon_simd::decode(
+                count,
+                recovery_count,
+                p.data.chunks(chunk).enumerate().filter(|(i, _)| p.seen[*i]),
+                p.recovery
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, shard)| shard.as_ref().map(|data| (i, data))),
+            )?;
+            for (index, shard) in restored {
+                p.data[index * chunk..(index + 1) * chunk].copy_from_slice(&shard);
+            }
+            self.recovered_frames += 1;
+        }
+        p.data.truncate(size);
         ensure!(
             self.completed.contains_key(&source) || self.completed.len() < MAX_SOURCES + 1,
             "too many media tracks"
@@ -307,6 +394,7 @@ mod tests {
         assert!(!request.profile);
         assert_eq!(request.qp, None);
         assert!(!request.adaptive_bitrate);
+        assert_eq!(request.fec, 0);
         request.validate().unwrap();
     }
     #[test]
@@ -365,5 +453,85 @@ mod tests {
         let mut p = fragments(&frame, 1200).unwrap()[0].to_vec();
         p[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(Reassembler::default().push(&p).is_err());
+    }
+
+    #[test]
+    fn fec_recovers_missing_data_and_parity_with_reordering_and_duplicates() {
+        for size in [1, 99, 1201, 100_123] {
+            let frame = MediaFrame {
+                source: 7,
+                sequence: 10,
+                key: true,
+                data: (0..size).map(|i| (i * 73 + (i >> 8)) as u8).collect(),
+            };
+            let packets = fragments_with_fec(&frame, 1201, 20).unwrap();
+            assert!(packets.iter().all(|p| p.len() <= 1201));
+            let count = u16::from_be_bytes(packets[0][26..28].try_into().unwrap()) as usize;
+            let parity = packets.len() - count;
+            let mut reassembler = Reassembler::default();
+            let kept: Vec<_> = packets
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 0 && !(parity > 2 && (*i == 2 || *i == count)))
+                .map(|(_, p)| p)
+                .rev()
+                .collect();
+            let mut result = None;
+            for packet in kept.iter().chain(kept.iter()) {
+                if let Some(frame) = reassembler.push(packet).unwrap() {
+                    assert!(result.replace(frame).is_none());
+                }
+            }
+            let result = result.unwrap();
+            assert_eq!(result.data, frame.data);
+            assert!(result.key);
+            assert_eq!(reassembler.recovered_frames, 1);
+        }
+    }
+
+    #[test]
+    fn fec_does_not_decode_with_insufficient_shards_or_block_a_new_keyframe() {
+        let mut frame = MediaFrame {
+            source: 7,
+            sequence: 10,
+            key: false,
+            data: vec![3; 10_000],
+        };
+        let packets = fragments_with_fec(&frame, 1200, 20).unwrap();
+        let count = u16::from_be_bytes(packets[0][26..28].try_into().unwrap()) as usize;
+        let mut reassembler = Reassembler::default();
+        for packet in packets.iter().skip(1).take(count - 1) {
+            assert!(reassembler.push(packet).unwrap().is_none());
+        }
+        frame.sequence += 1;
+        frame.key = true;
+        let result = fragments_with_fec(&frame, 1200, 20)
+            .unwrap()
+            .iter()
+            .find_map(|p| reassembler.push(p).unwrap())
+            .unwrap();
+        assert_eq!(result.data, frame.data);
+        assert_eq!(reassembler.recovered_frames, 0);
+        assert!(reassembler.push(&packets[0]).unwrap().is_none());
+    }
+
+    #[test]
+    fn fec_rejects_inconsistent_headers_and_unbounded_recovery() {
+        let frame = MediaFrame {
+            source: 1,
+            sequence: 1,
+            key: true,
+            data: vec![1; 10_000],
+        };
+        let packets = fragments_with_fec(&frame, 1200, 20).unwrap();
+        let mut reassembler = Reassembler::default();
+        reassembler.push(&packets[0]).unwrap();
+        let mut bad = packets[1].to_vec();
+        bad[31] = 21;
+        assert!(reassembler.push(&bad).is_err());
+        bad[31] = 255;
+        assert!(Reassembler::default().push(&bad).is_err());
+        bad[31] = 0;
+        assert!(Reassembler::default().push(&bad).is_err());
     }
 }

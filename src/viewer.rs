@@ -5,6 +5,10 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
@@ -34,6 +38,8 @@ struct Stats {
     gpu_frames: u64,
     copied_frames: u64,
     presentation_drops: u64,
+    fec_recovered_frames: u64,
+    fec_percent: u8,
 }
 struct Texture {
     id: glow::Texture,
@@ -435,6 +441,8 @@ pub async fn run(
     let (command_tx, mut command_rx) = mpsc::channel(256);
     let (source_tx, mut source_rx) = tokio::sync::watch::channel(Vec::<u64>::new());
     let conn = peer.conn.clone();
+    let recovered = Arc::new(AtomicU64::new(0));
+    let network_recovered = recovered.clone();
     // Each reliable stream has one persistent reader: cancellation mid-message loses framing.
     let control = tokio::spawn(async move {
         loop {
@@ -467,7 +475,7 @@ pub async fn run(
                     if packet.len() < HEADER { continue; }
                     let id = u64::from_be_bytes(packet[4..12].try_into().unwrap());
                     if !ids.contains(&id) { continue; }
-                    match reassembler.push(&packet) { Ok(Some(frame)) => { let _ = media_tx.try_send(frame); }, Err(e) if std::env::var_os("IROH_VIEW_TRACE").is_some() => { eprintln!("reassembly: {e:#}"); }, _ => () }
+                    match reassembler.push(&packet) { Ok(Some(frame)) => { network_recovered.store(reassembler.recovered_frames, Ordering::Relaxed); let _ = media_tx.try_send(frame); }, Err(e) if std::env::var_os("IROH_VIEW_TRACE").is_some() => { eprintln!("reassembly: {e:#}"); }, _ => () }
                 }
             }
         }
@@ -503,6 +511,7 @@ pub async fn run(
     network.abort();
     writer.abort();
     let mut stats = result?;
+    stats.fec_recovered_frames = recovered.load(Ordering::Relaxed);
     if let Some((kind, rtt)) = path {
         stats.selected_path = kind;
         stats.path_rtt_ms = Some(rtt);
@@ -525,6 +534,7 @@ fn ui(
 ) -> Result<Stats> {
     let mut stats = Stats {
         decoder: "FFmpeg H264 software; RGBA upload".into(),
+        fec_percent: request.fec,
         ..Stats::default()
     };
     let mut canvases: HashMap<u64, Canvas> = HashMap::new();
@@ -563,6 +573,7 @@ fn ui(
                     capture,
                     qp,
                     adaptive_bitrate,
+                    fec,
                 } => {
                     ensure!(
                         qp == request.qp,
@@ -571,6 +582,10 @@ fn ui(
                     ensure!(
                         !request.adaptive_bitrate || adaptive_bitrate,
                         "host does not support adaptive bitrate; update the host"
+                    );
+                    ensure!(
+                        fec == request.fec,
+                        "host did not select the requested FEC; update the host"
                     );
                     stats.encoders.insert(source, name);
                     stats.capture = capture;

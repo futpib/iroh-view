@@ -85,6 +85,9 @@ fn profile(command: &mut Command) -> &mut Command {
     if std::env::var_os("IROH_VIEW_NATIVE_ADAPTIVE").is_some() {
         command.arg("--adaptive-bitrate");
     }
+    if let Ok(fec) = std::env::var("IROH_VIEW_NATIVE_FEC") {
+        command.args(["--fec", &fec]);
+    }
     command
 }
 fn assert_video(stats: &Value, tracks: usize) {

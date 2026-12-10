@@ -2,6 +2,7 @@ mod audio;
 mod capture_gpu;
 mod codec;
 mod connection;
+mod cuda_gl;
 mod graphics;
 mod host;
 mod metrics;

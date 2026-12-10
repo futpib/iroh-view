@@ -96,6 +96,9 @@ fn profile(command: &mut Command) -> &mut Command {
     command
 }
 fn assert_video(stats: &Value, tracks: usize) {
+    if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_DECODER") {
+        assert_eq!(stats["decoder"], expected);
+    }
     if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_CONGESTION") {
         for timing in stats["host_timing"].as_array().unwrap() {
             assert_eq!(timing["congestion"], expected);

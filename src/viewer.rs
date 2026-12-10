@@ -1,5 +1,5 @@
 use crate::{audio, codec::Decoder, connection::Peer, protocol::*, x11::GlWindow};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use glow::HasContext;
 use serde::Serialize;
 use std::{
@@ -51,6 +51,7 @@ struct Texture {
     chroma: glow::Texture,
     // Keep the VA surface alive until the last GL read completes; otherwise the decoder can reuse it.
     dma: Option<ffmpeg_next::frame::Video>,
+    cuda: Option<crate::cuda_gl::Textures>,
     fence: Option<glow::Fence>,
     import_failed: bool,
     matrix: [f32; 9],
@@ -148,6 +149,7 @@ impl Canvas {
                     height: 0,
                     chroma,
                     dma: None,
+                    cuda: None,
                     fence: None,
                     import_failed: false,
                     matrix: [
@@ -168,12 +170,35 @@ impl Canvas {
                     error => bail!("GPU presentation fence failed: {error:#x}"),
                 }
             }
-            if frame.format() == ffmpeg_next::format::Pixel::VAAPI
-                && !texture.import_failed
+            if matches!(
+                frame.format(),
+                ffmpeg_next::format::Pixel::VAAPI | ffmpeg_next::format::Pixel::CUDA
+            ) && !texture.import_failed
                 && std::env::var("IROH_VIEW_GPU_IMPORT").as_deref() != Ok("0")
-                && let Some(egl) = &self.window.egl
             {
-                let imported = (|| -> Result<ffmpeg_next::frame::Video> {
+                let imported = (|| -> Result<Option<ffmpeg_next::frame::Video>> {
+                    if frame.format() == ffmpeg_next::format::Pixel::CUDA {
+                        if !texture
+                            .cuda
+                            .as_ref()
+                            .is_some_and(|cuda| cuda.matches(frame))
+                        {
+                            texture.cuda = None;
+                            texture.cuda = Some(crate::cuda_gl::Textures::new(
+                                gl,
+                                [texture.id, texture.chroma],
+                                frame,
+                            )?);
+                        }
+                        texture.cuda.as_mut().unwrap().upload(frame)?;
+                        return Ok(None);
+                    }
+                    texture.cuda = None;
+                    let egl = self
+                        .window
+                        .egl
+                        .as_ref()
+                        .context("EGL DMA-BUF presentation unavailable")?;
                     let dma = crate::graphics::export_frame(frame)?;
                     let descriptor =
                         &*(*dma.as_ptr()).data[0].cast::<ffmpeg_next::ffi::AVDRMFrameDescriptor>();
@@ -192,7 +217,7 @@ impl Canvas {
                         frame.height().div_ceil(2),
                         texture.chroma,
                     )?;
-                    Ok(dma)
+                    Ok(Some(dma))
                 })();
                 match imported {
                     Ok(dma) => {
@@ -212,19 +237,21 @@ impl Canvas {
                             128.0 / 255.0,
                             128.0 / 255.0,
                         ];
-                        texture.dma = Some(dma);
+                        texture.dma = dma;
                         texture.width = frame.width();
                         texture.height = frame.height();
                         return Ok(Upload::Gpu);
                     }
                     Err(e) => {
-                        eprintln!("DMA-BUF presentation unavailable ({e:#}); using frame copies");
+                        eprintln!("GPU presentation unavailable ({e:#}); using frame copies");
                         texture.import_failed = true;
                         texture.width = 0;
                     }
                 }
             }
-            if texture.dma.take().is_some() {
+            let had_dma = texture.dma.take().is_some();
+            let had_cuda = texture.cuda.take().is_some();
+            if had_dma || had_cuda {
                 texture.width = 0;
             }
             let frame = decoder.rgba(frame)?;
@@ -321,9 +348,9 @@ impl Canvas {
                     gl.uniform_1_i32(gl.get_uniform_location(self.program, "image").as_ref(), 0);
                     gl.uniform_1_i32(
                         gl.get_uniform_location(self.program, "yuv").as_ref(),
-                        i32::from(texture.dma.is_some()),
+                        i32::from(texture.dma.is_some() || texture.cuda.is_some()),
                     );
-                    if texture.dma.is_some() {
+                    if texture.dma.is_some() || texture.cuda.is_some() {
                         gl.active_texture(glow::TEXTURE1);
                         gl.bind_texture(glow::TEXTURE_2D, Some(texture.chroma));
                         gl.uniform_1_i32(
@@ -349,7 +376,7 @@ impl Canvas {
                         source.height as f32 * scale / self.window.height as f32,
                     );
                     gl.draw_arrays(glow::TRIANGLES, 0, 6);
-                    if texture.dma.is_some() {
+                    if texture.dma.is_some() || texture.cuda.is_some() {
                         if let Some(fence) = texture.fence.take() {
                             gl.delete_sync(fence);
                         }
@@ -396,6 +423,7 @@ impl Canvas {
         self.textures.retain(|id, texture| {
             let keep = sources.iter().any(|s| s.id == *id);
             if !keep {
+                texture.cuda = None;
                 unsafe {
                     self.window.gl.delete_texture(texture.id);
                     self.window.gl.delete_texture(texture.chroma);
@@ -415,7 +443,8 @@ impl Drop for Canvas {
         self.window.make_current();
         unsafe {
             self.window.gl.finish();
-            for t in self.textures.values() {
+            for t in self.textures.values_mut() {
+                t.cuda = None;
                 self.window.gl.delete_texture(t.id);
                 self.window.gl.delete_texture(t.chroma);
                 if let Some(fence) = t.fence {
@@ -622,8 +651,13 @@ fn ui(
                                 if separate { source.width } else { 1280 },
                                 if separate { source.height } else { 720 },
                             )?;
-                            stats.renderer =
-                                unsafe { canvas.window.gl.get_parameter_string(glow::RENDERER) };
+                            stats.renderer = unsafe {
+                                format!(
+                                    "{} ({})",
+                                    canvas.window.gl.get_parameter_string(glow::RENDERER),
+                                    canvas.window.gl.get_parameter_string(glow::VENDOR),
+                                )
+                            };
                             entry.insert(canvas);
                         }
                     }
@@ -659,7 +693,7 @@ fn ui(
             let track = match tracks.entry(frame.source) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => e.insert(Track {
-                    decoder: Decoder::new()?,
+                    decoder: Decoder::new(&stats.renderer)?,
                     sequence: 0,
                     waiting: true,
                     last_request: Instant::now() - Duration::from_secs(1),

@@ -424,13 +424,21 @@ impl Encoder {
 }
 
 unsafe extern "C" fn decode_format(
-    _: *mut ff::ffi::AVCodecContext,
+    context: *mut ff::ffi::AVCodecContext,
     formats: *const ff::ffi::AVPixelFormat,
 ) -> ff::ffi::AVPixelFormat {
     unsafe {
+        let device = (*(*context).hw_device_ctx)
+            .data
+            .cast::<ff::ffi::AVHWDeviceContext>();
+        let hardware = if (*device).type_ == ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA {
+            ff::ffi::AVPixelFormat::AV_PIX_FMT_CUDA
+        } else {
+            ff::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI
+        };
         let mut p = formats;
         while *p != ff::ffi::AVPixelFormat::AV_PIX_FMT_NONE {
-            if *p == ff::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI {
+            if *p == hardware {
                 return *p;
             }
             p = p.add(1);
@@ -458,23 +466,33 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    pub fn new() -> Result<Self> {
+    pub fn new(renderer: &str) -> Result<Self> {
         let codec = ff::decoder::find(codec::Id::H264).context("H264 decoder missing")?;
         let mut context = codec::context::Context::new_with_codec(codec);
         unsafe {
             (*context.as_mut_ptr()).thread_count = 1;
             (*context.as_mut_ptr()).flags |= ff::ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
-            let mut device = ptr::null_mut();
-            if ff::ffi::av_hwdevice_ctx_create(
-                &mut device,
-                ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
-                ptr::null(),
-                ptr::null_mut(),
-                0,
-            ) >= 0
-            {
-                (*context.as_mut_ptr()).hw_device_ctx = device;
-                (*context.as_mut_ptr()).get_format = Some(decode_format);
+            let vaapi = ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI;
+            let cuda = ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA;
+            let candidates = if renderer.to_lowercase().contains("nvidia") {
+                [cuda, vaapi]
+            } else {
+                [vaapi, cuda]
+            };
+            for candidate in candidates {
+                let mut device = ptr::null_mut();
+                if ff::ffi::av_hwdevice_ctx_create(
+                    &mut device,
+                    candidate,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                ) >= 0
+                {
+                    (*context.as_mut_ptr()).hw_device_ctx = device;
+                    (*context.as_mut_ptr()).get_format = Some(decode_format);
+                    break;
+                }
             }
         }
         Ok(Self {
@@ -491,11 +509,12 @@ impl Decoder {
             let mut frame = frame::Video::empty();
             match self.decoder.receive_frame(&mut frame) {
                 Ok(()) => {
-                    if frame.format() == Pixel::VAAPI {
-                        self.name = "H264 VAAPI".into();
-                    } else {
-                        self.name = "H264 software".into();
+                    self.name = match frame.format() {
+                        Pixel::VAAPI => "H264 VAAPI",
+                        Pixel::CUDA => "H264 CUDA",
+                        _ => "H264 software",
                     }
+                    .into();
                     ensure!(
                         u64::from(frame.width()) * u64::from(frame.height()) <= 33_177_600,
                         "decoded frame too large"
@@ -510,7 +529,7 @@ impl Decoder {
     }
     pub fn rgba(&mut self, input: &frame::Video) -> Result<frame::Video> {
         let mut downloaded = frame::Video::empty();
-        let input = if input.format() == Pixel::VAAPI {
+        let input = if matches!(input.format(), Pixel::VAAPI | Pixel::CUDA) {
             unsafe {
                 av_result(ff::ffi::av_hwframe_transfer_data(
                     downloaded.as_mut_ptr(),
@@ -549,7 +568,7 @@ mod tests {
         codec_modes_reconfigure_and_force_keyframes("libx264");
     }
     #[test]
-    #[ignore = "requires an NVIDIA GPU with NVENC"]
+    #[ignore = "requires NVIDIA NVENC and CUDA H264 decoding"]
     fn nvenc_emits_each_frame_without_delay() {
         codec_modes_reconfigure_and_force_keyframes("h264_nvenc");
     }
@@ -557,7 +576,8 @@ mod tests {
         ff::init().unwrap();
         for qp in [None, Some(28)] {
             let mut encoder = Encoder::new(128, 64, 60, 1000, choice, qp).unwrap();
-            let mut decoder = Decoder::new().unwrap();
+            let mut decoder =
+                Decoder::new(if choice == "h264_nvenc" { "NVIDIA" } else { "" }).unwrap();
             for i in 0..5 {
                 if i == 2 && qp.is_none() {
                     encoder = Encoder::new(128, 64, 60, 500, choice, None).unwrap();
@@ -572,6 +592,9 @@ mod tests {
                     assert!(packets[0].0);
                 }
                 let decoded = decoder.decode(&packets[0].1).unwrap().unwrap();
+                if choice == "h264_nvenc" {
+                    assert_eq!(decoded.format(), Pixel::CUDA);
+                }
                 let decoded = decoder.rgba(&decoded).unwrap();
                 assert_eq!((decoded.width(), decoded.height()), (128, 64));
                 assert!((decoded.data(0)[0] as i32 - 200).abs() < 10);

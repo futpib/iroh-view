@@ -220,4 +220,32 @@ NVIDIA testing used the local Quadro T1000 Max-Q, driver 615.71.09. NVENC previo
 
 The corresponding 30-second 3840×2160 scrolling-window run at QP 28 delivered only 0.87 fps: MIT-SHM capture averaged 26.12 ms and the encode path 26.04 ms. Most frames exceeded the unchanged 50 ms capture-to-send deadline. Actual decoded and viewer dimensions were 4K, with zero CPU presentation copies; capture and NVENC upload still traversed CPU memory. This does not meet the performance goal. An earlier native 4096×2304 full-layout test also expired all frames while compilation was active; its failure artifacts are `/tmp/.tmp8Pryz5` and `target/performance/4k-pipeline-nvenc-native`.
 
-A standalone probe on the same NVIDIA card verified exact BGRA and NV12 pixels through CPU→CUDA→Vulkan→CUDA→CPU, plus Vulkan DMA-BUF export, using the installed FFmpeg libraries. This establishes a usable GPU transfer building block, not integrated streaming or performance. CUDA capture/decode/presentation integration and a matched Sunshine/Moonlight reference for each GPU remain open. The Iroh media protocol and authentication paths are unchanged.
+A standalone probe on the same NVIDIA card verified exact BGRA and NV12 pixels through CPU→CUDA→Vulkan→CUDA→CPU, plus Vulkan DMA-BUF export, using the installed FFmpeg libraries. That probe established pixel transfers and API return values, not valid exported plane descriptors or integrated streaming. Subsequent native integration found unusable DMA-BUF plane descriptors and capture synchronization/lifetime failures; that Vulkan capture/presentation experiment is not shipped. CUDA decoding and presentation are covered below; GPU capture and a matched Sunshine/Moonlight reference for each GPU remain open. The Iroh media protocol and authentication paths are unchanged.
+
+
+## NVIDIA decoding and OpenGL presentation
+
+The viewer now prefers CUDA decoding when its actual OpenGL vendor is NVIDIA. It copies the two NV12 planes directly from CUDA memory into registered OpenGL textures, following the [CUDA graphics interoperability API](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GL.html). The synchronous device copies finish reading each decoder surface before it can be reused; GL fences protect the textures during drawing. VAAPI/EGL remains the preferred path for other renderers. CUDA device creation and graphics-interoperability failures retain hardware-device, software-decoder, and CPU-presentation fallbacks. Rust owns the bindings and resource lifetimes; the installed CUDA driver is loaded dynamically.
+
+The following paired runs used an isolated, hardware-accelerated native NVIDIA Xorg display on the Quadro T1000 Max-Q, driver 615.71.09. Each streamed the same full-window scrolling fixture through XComposite/MIT-SHM, NVENC QP 28, and direct loopback Iroh for 30 seconds at a requested 60 fps. Source, decoded frames, and viewer were all 3840×2160. The fixture sustained 59.7 fps in both runs. This native Xorg display has no physical scanout; these are pipeline measurements, not photon latency or LAN/WAN results.
+
+The baseline was rebuilt from the `fed4603` source archive. An earlier attempted baseline reused stale Cargo artifacts and is excluded. In the valid baseline, the viewer decoded on Intel VAAPI and copied the pixels to the NVIDIA renderer. The new viewer uses CUDA decoding on NVIDIA and avoids those CPU presentation copies. Capture and encoder code are unchanged.
+
+| # | Measurement | Baseline | CUDA/OpenGL presentation |
+|---|---|---:|---:|
+| 1 | Decoded fps | 19.9 | 41.1 |
+| 2 | Capture mean | 12.07 ms | 10.01 ms |
+| 3 | Encode path mean | 17.44 ms | 13.97 ms |
+| 4 | Decode mean | 0.29 ms | 5.73 ms |
+| 5 | Presentation import/upload mean | 47.80 ms | 0.12 ms |
+| 6 | CPU presentation copies | 597 | 0 |
+| 7 | GPU presentations | 0 | 1233 |
+| 8 | Viewer recovery requests | 17 | 0 |
+
+Both runs had zero sender timeouts and zero GPU-busy presentation drops. The baseline expired two frames and the new version one. Per-stage timings include synchronization differently, so the decode and import stages should be considered together: approximately 48.1 ms versus 5.9 ms. The approximately 24 ms capture-plus-encode path still prevents 60 fps. This is not a Sunshine/Moonlight parity result. NVIDIA GPU capture and the Intel 4K encode bottleneck remain open.
+
+Raw results and screenshots are in `target/performance/fed4603-4k-nvidia` and `cuda-presentation-4k-nvidia` in the isolated `iroh-view-nvidia-experiment` worktree. Native tests require the actual CUDA decoder and GPU presentation; the hardware codec regression also checks CUDA-decoded pixels after forced keyframes and bitrate reconfiguration.
+
+The ordinary native suite passed on NVIDIA with EGL/QP 28 GPU presentation, GLX/adaptive CBR/FEC 20 GPU presentation, and forced CPU presentation/QP 28/FEC 20. It also passed on Intel with VAAPI, DRI3 capture, GPU conversion, EGL presentation, QP 28, and FEC 20. These runs cover every selection mode, separate windows, software encoding, transients, resize, input, and bootstrap authorization. The ignored NVENC/CUDA codec test, sixteen unit tests, Clippy, formatting, and whitespace checks passed.
+
+The enlarged 4096×2304 desktop suite remains failing. With adaptive CBR and FEC 20, the full-monitor case delivered 27 frames in three seconds and capture plus encoding averaged nearly 47 ms. With QP 28 and FEC 20, the monitor case delivered 49 frames, but the following full-layout case delivered none: expired keyframes and dependent-frame drops prevented delivery. No frame deadlines or throughput assertions were relaxed. These host-side limitations are distinct from the successful 3840×2160 window benchmark. Logs are in `cuda-native-4k-cbr-fec` and `cuda-native-4k-qp-fec`; failure artifacts are `/tmp/.tmpA5Hr2v` and `/tmp/.tmp3tYjwJ`. Each run restored the original VT and removed its temporary native display and credentials.

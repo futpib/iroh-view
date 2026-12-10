@@ -171,19 +171,24 @@ fn assert_video(stats: &Value, tracks: usize) {
     );
 }
 
+fn viewer_window() -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let found = Command::new("xdotool")
+            .args(["search", "--onlyvisible", "--class", "^IrohView$"])
+            .output()
+            .unwrap();
+        if let Some(window) = String::from_utf8(found.stdout).unwrap().lines().next() {
+            return window.to_owned();
+        }
+        assert!(Instant::now() < deadline, "viewer window did not appear");
+        sleep(Duration::from_millis(20));
+    }
+}
+
 fn red_marker_position() -> (f64, f64) {
     use x11_dl::xlib;
-    let found = Command::new("xdotool")
-        .args(["search", "--onlyvisible", "--class", "^IrohView$"])
-        .output()
-        .unwrap();
-    let window: u64 = String::from_utf8(found.stdout)
-        .unwrap()
-        .lines()
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let window: u64 = viewer_window().parse().unwrap();
     let x = xlib::Xlib::open().unwrap();
     unsafe {
         let display = (x.XOpenDisplay)(std::ptr::null());
@@ -292,17 +297,7 @@ fn assert_bootstrap_authorization(session: &str) {
 
 fn click_viewer() {
     use x11_dl::xlib;
-    let found = Command::new("xdotool")
-        .args(["search", "--onlyvisible", "--class", "^IrohView$"])
-        .output()
-        .unwrap();
-    let window: u64 = String::from_utf8(found.stdout)
-        .unwrap()
-        .lines()
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let window: u64 = viewer_window().parse().unwrap();
     let x = xlib::Xlib::open().unwrap();
     unsafe {
         let display = (x.XOpenDisplay)(std::ptr::null());
@@ -454,16 +449,7 @@ fn native_capture_render_input_and_source_lifecycle() {
         &dir.path().join("dynamic.log"),
     );
     sleep(Duration::from_secs(1));
-    let search = Command::new("xdotool")
-        .args(["search", "--onlyvisible", "--class", "^IrohView$"])
-        .output()
-        .unwrap();
-    let id = String::from_utf8(search.stdout)
-        .unwrap()
-        .lines()
-        .next()
-        .unwrap()
-        .to_owned();
+    let id = viewer_window();
     assert!(
         Command::new("xdotool")
             .args(["key", "--delay", "100", "--window", &id, "a"])
@@ -538,17 +524,8 @@ fn native_capture_render_input_and_source_lifecycle() {
         ]),
         &dir.path().join("slow-video.log"),
     );
-    sleep(Duration::from_millis(500));
-    let search = Command::new("xdotool")
-        .args(["search", "--onlyvisible", "--class", "^IrohView$"])
-        .output()
-        .unwrap();
-    let id = String::from_utf8(search.stdout)
-        .unwrap()
-        .lines()
-        .next()
-        .unwrap()
-        .to_owned();
+    let id = viewer_window();
+    sleep(Duration::from_millis(400));
     let sent = Instant::now();
     let mut key = Process(
         Command::new("xdotool")

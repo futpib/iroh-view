@@ -107,10 +107,6 @@ This is a quality-for-bandwidth tradeoff, not equal-quality throughput. The star
 
 On the 20 Mbit/s path, adaptation retained the full 12 Mbit/s target: 59.5 fps over 20 seconds, zero recovery requests, and 15.2 ms final RTT. All thirteen unit tests passed, including real libx264 bitrate reconfiguration into the same decoder and rate-controller recovery/bounds cases. Clippy and formatting passed. The complete native feature suite passed with adaptation enabled and GPU stages required, then with CPU capture/conversion and GLX presentation forced. The latter's 1 fps key delivery took 26 ms. These native runs cover window/app/monitor/layout modes, separate windows, dialogs, resizing, input, software encoding, and authorization rejection.
 
-## Remaining verification and work
-
-Pacing/congestion-control tuning, longer multi-window/audio stress, actual LAN/WAN tests, and a matched Sunshine/Moonlight comparison remain outstanding. The existing Sunshine service on the host is not changed by these tests. No two-machine or physical-display latency conclusion follows from these figures.
-
 ## Optional video loss recovery
 
 `--fec 20` adds recovery shards with the all-Rust [reed-solomon-simd](https://docs.rs/reed-solomon-simd/3.1.0/reed_solomon_simd/) implementation. Complete data frames take the direct reassembly path; decoding recovery shards is necessary only when originals are missing. Recovery is bounded by the frame's shard budget and the existing reassembly memory/expiry limits. FEC is negotiated, defaults off, and preserves the original packet format when disabled. Audio stays on its original path. Adaptive bitrate reserves room for the configured FEC overhead.
@@ -157,3 +153,30 @@ The optimized build was exercised against a temporary loopback-only SSH server w
 Ordinary SSH streamed one window in QP-28 mode for seven seconds: 418 decoded frames, 697 audio packets, and a forwarded key observed by the source fixture. A 440 Hz tone entered a private capture sink; an independent recording of the private playback sink contained 524,288 interleaved 16-bit samples, peak 3,099 and RMS 1,701.6. The median interval between positive zero crossings in an active segment corresponded to 440.4 Hz. This confirms tone delivery, not uninterrupted or synchronized audio.
 
 SSH through iroh-ssh streamed two app windows into separate viewers with adaptation enabled: 824 decoded frames over seven seconds, approximately 58.8 fps per window, plus successful forwarded input. Both tests required every decoded video frame to use GPU presentation. Temporary keys, SSH/broker processes, PulseAudio sinks, session files, and the Xauthority copy were removed, and the original VT restored. These are real authentication/media/audio paths on one machine, not cross-machine network measurements.
+
+## Independent viewer redraws and event scheduling
+
+An eight-window stress run exposed redundant presentation: receiving a frame for one separate viewer redrew every viewer, even when their pixels had not changed. Each canvas now tracks its own changes. Media processing also yields to window/input events after 32 complete media frames or 4 ms of batch work, whichever comes first. Individual codec/GPU calls can overrun that budget.
+
+The first 45-second native run used eight 640×360 windows, QP 28, FEC 20, BBRv3, and all GPU stages. It decoded 21,261 frames (59.1 fps per window), issued 70,000 render passes, and dropped 91 presentations because a previous GPU read was unfinished. With independent redraws, another 45-second run issued 20,060 passes for 20,054 decoded frames and had zero presentation drops. Throughput was lower at 55.7 fps per window, so this pair alone does not establish a throughput improvement.
+
+Four subsequent 30-second runs alternated the previous and new viewer with the same workload. Unrelated CPU-heavy work was running on the machine and was left untouched. Viewer CPU time is user plus system time for that process, excluding the host, Xorg, and fixture.
+
+| # | Viewer | Decoded fps per window | Render passes | GPU presentation drops | Viewer CPU time |
+|---|---|---:|---:|---:|---:|
+| 1 | Previous, first run | 48.8 | 41,272 | 95 | 18.56 s |
+| 2 | Independent redraws, first run | 48.8 | 11,724 | 0 | 15.62 s |
+| 3 | Previous, second run | 43.9 | 39,024 | 139 | 19.27 s |
+| 4 | Independent redraws, second run | 38.4 | 9,213 | 0 | 10.77 s |
+
+The consistent result is fewer redundant draws and no GPU-busy presentation drops; throughput varied and was not consistently higher. The complete native GPU feature suite passed after replacing a fixed 500 ms viewer-startup assumption with a bounded wait for its visible window. The complete native suite also passed with CPU capture/conversion and GLX presentation forced. Both runs used BBRv3 and FEC 20; the GPU run used QP 28 and the fallback run enabled adaptation. The 1 fps input regression delivered its key in 15.7 ms with GPU rendering and 41.2 ms with the fallback. This measures local event delivery, not input-to-photon latency. All sixteen unit tests, Clippy, formatting, and the diff whitespace check passed.
+
+## Unfinished local reference comparison
+
+A later comparison attempted to remove viewer self-capture by extending the native Xorg framebuffer to 3840×1080, retaining the physical eDP-1 monitor at 1920×1080, and placing the viewer to its right. The test used the existing native display `:0` on VT2, a temporary Xauthority copy, temporary DRM access, and an isolated Sunshine configuration and identity. Both a virtual-monitor configuration and a framebuffer-only configuration were tried.
+
+The comparison did not complete. Moonlight initially waited in SDL/PipeWire audio initialization. Forcing its PulseAudio backend produced `Failed to open audio device: Could not connect PulseAudio stream`. A video-only attempt with SDL dummy audio and Sunshine `stream_audio = disabled` failed with `RTSP ANNOUNCE request failed: 110`; Sunshine logged `Initial Ping Timeout`. These attempts supply no valid performance comparison. Their logs and diagnostic screenshot remain under `target/performance/isolated-*` in this checkout. The framebuffer and original VT were restored, and temporary processes, identities, and audio sinks were removed; the original `auto_null` sink was restored after unloading the temporary sinks.
+
+## Remaining verification and work
+
+The stronger local Sunshine comparison, longer audio stress, and pacing/congestion tuning remain open. The existing Sunshine and iroh-ssh services were left running. Work is currently limited to local verification at the user's request; there are no two-machine LAN/WAN or physical input-to-photon measurements.

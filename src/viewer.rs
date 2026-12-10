@@ -64,6 +64,7 @@ struct Canvas {
     vao: glow::VertexArray,
     textures: HashMap<u64, Texture>,
     sources: Vec<Source>,
+    dirty: bool,
 }
 
 impl Canvas {
@@ -113,6 +114,7 @@ impl Canvas {
                 vao,
                 textures: HashMap::new(),
                 sources: Vec::new(),
+                dirty: true,
             })
         }
     }
@@ -357,6 +359,7 @@ impl Canvas {
             }
         }
         self.window.swap();
+        self.dirty = false;
     }
     fn sample(&self) -> Vec<u8> {
         self.window.make_current();
@@ -401,6 +404,7 @@ impl Canvas {
             keep
         });
         self.sources = sources;
+        self.dirty = true;
     }
 }
 impl Drop for Canvas {
@@ -559,7 +563,6 @@ fn ui(
         None
     };
     'ui: loop {
-        let mut dirty = false;
         if duration.is_some_and(|s| start.elapsed().as_secs() >= s) {
             break;
         }
@@ -591,7 +594,6 @@ fn ui(
                     stats.capture = capture;
                 }
                 ServerMessage::Sources(selected) => {
-                    dirty = true;
                     ensure!(selected.len() <= MAX_SOURCES, "too many sources");
                     for s in &selected {
                         ensure!(
@@ -635,7 +637,14 @@ fn ui(
                 }
             }
         }
-        for frame in media.try_iter().take(32) {
+        let batch_start = Instant::now();
+        for _ in 0..32 {
+            if batch_start.elapsed() >= Duration::from_millis(4) {
+                break;
+            }
+            let Ok(frame) = media.try_recv() else {
+                break;
+            };
             if frame.source == 0 {
                 stats.audio_packets += 1;
                 let _ = audio_tx.try_send(frame);
@@ -690,7 +699,7 @@ fn ui(
                         Upload::Busy => stats.presentation_drops += 1,
                     }
                     upload_time.record(upload_start.elapsed());
-                    dirty |= !matches!(uploaded, Upload::Busy);
+                    canvas.dirty |= !matches!(uploaded, Upload::Busy);
                     stats.frames += 1;
                     last_frame = Instant::now();
                 }
@@ -703,7 +712,7 @@ fn ui(
                     break 'ui;
                 }
                 if kind == xlib::Expose || kind == xlib::ConfigureNotify {
-                    dirty = true;
+                    canvas.dirty = true;
                 }
                 if !request.input {
                     continue;
@@ -752,7 +761,7 @@ fn ui(
                     );
                 }
             }
-            if dirty {
+            if canvas.dirty {
                 let present_start = Instant::now();
                 canvas.draw();
                 present_time.record(present_start.elapsed());

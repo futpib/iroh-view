@@ -54,11 +54,13 @@ iroh-view view ssh:alice@host --layout --audio --input
 iroh-view view local --app Firefox
 ```
 
-`--app` matches `WM_CLASS` case-insensitively and includes windows linked by `WM_TRANSIENT_FOR`. It follows mapped windows, source geometry, and stacking changes every 250 ms. Minimized/unmapped windows are excluded. Apps that omit both class and transient relationships cannot be grouped reliably. Separate viewers display the remote windows; dragging or resizing a viewer does not reposition or resize the remote app. Closing any viewer window ends that connection.
+`--app` matches `WM_CLASS` case-insensitively and includes windows linked by `WM_TRANSIENT_FOR`. It polls mapped windows, source geometry, and stacking changes about every 250 ms; at low video rates, polling waits for the capture loop. Minimized/unmapped windows are excluded. Apps that omit both class and transient relationships cannot be grouped reliably. Separate viewers display the remote windows; dragging or resizing a viewer does not reposition or resize the remote app. Closing any viewer window ends that connection.
 
 Input is opt-in. XTest injects into the remote desktop, so keyboard focus and the pointer are shared with anyone using that session. A window receiving input is raised to keep pointer events from hitting an occluding window. Local mirroring with input can move focus away from the viewer. Full-layout local mirroring can include the viewer itself.
 
 Input has a separate worker and is dispatched directly from the reliable control reader. Slow capture, encoding, and media sends do not hold keyboard and pointer events behind video work. Its queue is bounded, and disconnecting releases held inputs.
+
+Separate viewers redraw independently when their pixels, geometry, or exposure change. The viewer yields to window/input events after at most 32 complete media frames or once a batch has spent 4 ms processing. A single decode or GPU operation can exceed that budget; this is not a hard input-latency bound.
 
 ## Transport and authentication
 
@@ -123,7 +125,7 @@ Set `IROH_VIEW_GPU_CAPTURE=0` on the host to force MIT-SHM capture. GPU capture 
 
 Native same-machine testing on an Intel UHD GPU demonstrated approximately 59 fps per 640×360 window for two simultaneous tracks. Single-window streams also passed through SSH and iroh-ssh bootstrap. This establishes working media and authentication paths, **not LAN/WAN latency or parity with Sunshine/Moonlight**. See [validation.md](validation.md) for the exact tested scope.
 
-The next performance work is packet-loss recovery, pacing, and benchmarks on two machines against Sunshine/Moonlight. [Performance measurements](performance.md) track improvements against the initial prototype. Those changes preserve the SSH bootstrap and Iroh protocol structure. Remote cursor shapes, clipboard, HDR, per-app audio, and Wayland capture/input are not implemented. The host currently shares one X11 screen's monitor layout; multiple independent X screens require separate host sessions.
+Further performance work includes burst-loss handling, pacing under load, and benchmarks on two machines against Sunshine/Moonlight. [Performance measurements](performance.md) track improvements against the initial prototype, including local SSH/iroh-ssh, audio, and simulated-network checks. Those changes preserve the SSH bootstrap and Iroh protocol structure. Remote cursor shapes, clipboard, HDR, per-app audio, and Wayland capture/input are not implemented. The host currently shares one X11 screen's monitor layout; multiple independent X screens require separate host sessions.
 
 ## Verification
 

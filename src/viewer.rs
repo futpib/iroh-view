@@ -23,6 +23,9 @@ struct Stats {
     recovery_requests: u64,
     decode_ms_total: f64,
     sources_seen: Vec<u64>,
+    decoded_sizes: HashMap<u64, [u32; 2]>,
+    presentation_sizes: HashMap<u64, [u32; 2]>,
+    video_bytes: u64,
     active_sources: usize,
     encoders: HashMap<u64, String>,
     capture: String,
@@ -678,6 +681,7 @@ fn ui(
                 continue;
             }
             let decode_start = Instant::now();
+            stats.video_bytes += frame.data.len() as u64;
             let decoded = match track.decoder.decode(&frame.data) {
                 Ok(f) => f,
                 Err(_) => {
@@ -689,6 +693,9 @@ fn ui(
             stats.decode_ms_total += decode_start.elapsed().as_secs_f64() * 1000.0;
             decode_time.record(decode_start.elapsed());
             if let Some(decoded) = decoded {
+                stats
+                    .decoded_sizes
+                    .insert(frame.source, [decoded.width(), decoded.height()]);
                 let id = if separate { frame.source } else { 0 };
                 if let Some(canvas) = canvases.get_mut(&id) {
                     let upload_start = Instant::now();
@@ -777,6 +784,10 @@ fn ui(
     if let Some(canvas) = canvases.values().next() {
         stats.last_display_pixel = canvas.sample();
     }
+    stats.presentation_sizes = canvases
+        .iter()
+        .map(|(id, canvas)| (*id, [canvas.window.width, canvas.window.height]))
+        .collect();
     let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
     drop(audio_tx);
     if let Some(audio) = audio {

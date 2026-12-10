@@ -187,6 +187,10 @@ fn viewer_window() -> String {
 }
 
 fn red_marker_position() -> (f64, f64) {
+    red_marker_position_at_size(640.0, 360.0)
+}
+
+fn red_marker_position_at_size(width: f64, height: f64) -> (f64, f64) {
     use x11_dl::xlib;
     let window: u64 = viewer_window().parse().unwrap();
     let x = xlib::Xlib::open().unwrap();
@@ -232,8 +236,8 @@ fn red_marker_position() -> (f64, f64) {
             "the rendered fixture is missing its red marker"
         );
         (
-            sum_x as f64 / count as f64 * 640.0 / attributes.width as f64,
-            sum_y as f64 / count as f64 * 360.0 / attributes.height as f64,
+            sum_x as f64 / count as f64 * width / attributes.width as f64,
+            sum_y as f64 / count as f64 * height / attributes.height as f64,
         )
     }
 }
@@ -550,4 +554,82 @@ fn native_capture_render_input_and_source_lifecycle() {
         "{}",
         fs::read_to_string(dir.path().join("slow-video.log")).unwrap()
     );
+    if std::env::var_os("IROH_VIEW_NATIVE_4K").is_some() {
+        let report = dir.path().join("4k-fixture.json");
+        let _fixture = spawn(
+            binary()
+                .args(["fixture", "--stress", "--windows", "1", "--report"])
+                .arg(&report),
+            &dir.path().join("4k-fixture.log"),
+        );
+        let source = wait_file(&report)["windows"][0]
+            .as_u64()
+            .unwrap()
+            .to_string();
+        assert!(
+            Command::new("xdotool")
+                .args(["windowsize", "--sync", &source, "3840", "2160"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let stats_path = dir.path().join("4k-stats.json");
+        let log = dir.path().join("4k-viewer.log");
+        let mut command = binary();
+        command
+            .args([
+                "view",
+                "--session",
+                &session,
+                "--window",
+                &source,
+                "--duration",
+                "8",
+                "--stats",
+            ])
+            .arg(&stats_path);
+        let mut viewer = spawn(profile(&mut command), &log);
+        let window = viewer_window();
+        for args in [
+            vec!["windowsize", "--sync", &window, "3840", "2160"],
+            vec!["windowmove", "--sync", &window, "0", "0"],
+        ] {
+            assert!(
+                Command::new("xdotool")
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        sleep(Duration::from_millis(700));
+        let first = red_marker_position_at_size(3840.0, 2160.0);
+        sleep(Duration::from_millis(200));
+        let second = red_marker_position_at_size(3840.0, 2160.0);
+        assert!(
+            (first.0 - second.0).abs() > 20.0,
+            "4K pixels did not advance: {first:?} -> {second:?}"
+        );
+        assert!(
+            (1970.0..2090.0).contains(&second.1),
+            "4K orientation is wrong: {second:?}"
+        );
+        assert!(
+            viewer.0.wait().unwrap().success(),
+            "{}",
+            fs::read_to_string(log).unwrap()
+        );
+        let stats = wait_file(&stats_path);
+        assert_video(&stats, 1);
+        assert_eq!(
+            stats["decoded_sizes"][&source],
+            serde_json::json!([3840, 2160])
+        );
+        assert_eq!(
+            stats["presentation_sizes"]["0"],
+            serde_json::json!([3840, 2160])
+        );
+        assert!(stats["video_bytes"].as_u64().unwrap() > 0);
+        eprintln!("native 4K scrolling pattern: {stats}");
+    }
 }

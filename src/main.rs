@@ -96,6 +96,9 @@ enum Command {
         report: Option<PathBuf>,
         #[arg(long, default_value_t = 120)]
         duration: u64,
+        /// Animate a detailed scrolling pattern across the whole window.
+        #[arg(long)]
+        stress: bool,
     },
 }
 
@@ -170,6 +173,7 @@ async fn main() -> Result<()> {
             windows,
             report,
             duration,
-        } => x11::fixture(windows, report, duration, parent),
+            stress,
+        } => x11::fixture(windows, report, duration, parent, stress),
     }
 }

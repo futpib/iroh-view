@@ -891,6 +891,7 @@ pub fn fixture(
     report: Option<PathBuf>,
     duration: u64,
     parent: Option<u64>,
+    stress: bool,
 ) -> Result<()> {
     ensure!((1..=8).contains(&count), "fixture windows must be 1..8");
     let mut windows = (0..count)
@@ -909,6 +910,31 @@ pub fn fixture(
             )
         })
         .collect::<Result<Vec<_>>>()?;
+    let patterns = windows
+        .iter()
+        .map(|window| -> Result<_> {
+            if !stress { return Ok(None); }
+            window.make_current();
+            let gl = &window.gl;
+            unsafe {
+                let program = gl.create_program().map_err(anyhow::Error::msg)?;
+                for (kind, source) in [
+                    (glow::VERTEX_SHADER, "#version 130\nvoid main(){vec2 p[3]=vec2[3](vec2(-1,-1),vec2(3,-1),vec2(-1,3));gl_Position=vec4(p[gl_VertexID],0,1);}"),
+                    (glow::FRAGMENT_SHADER, "#version 130\nout vec4 color; uniform float phase; void main(){vec2 p=gl_FragCoord.xy+vec2(phase,phase*0.37);vec2 cell=floor(p/64.0);float check=mod(cell.x+cell.y,2.0);vec3 base=vec3(0.08+0.10*check,0.15+0.07*mod(cell.x,5.0),0.22+0.05*mod(cell.y,7.0));float line=step(3.0,mod(p.y,16.0))*step(mod(p.y,16.0),6.0)*step(8.0,mod(p.x,64.0))*step(mod(p.x,64.0),52.0);color=vec4(mix(base,vec3(0.82),line),1);}"),
+                ] {
+                    let shader = gl.create_shader(kind).map_err(anyhow::Error::msg)?;
+                    gl.shader_source(shader, source);
+                    gl.compile_shader(shader);
+                    ensure!(gl.get_shader_compile_status(shader), "fixture shader: {}", gl.get_shader_info_log(shader));
+                    gl.attach_shader(program, shader);
+                    gl.delete_shader(shader);
+                }
+                gl.link_program(program);
+                ensure!(gl.get_program_link_status(program), "fixture program: {}", gl.get_program_info_log(program));
+                Ok(Some((program, gl.create_vertex_array().map_err(anyhow::Error::msg)?)))
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
     if let Some(parent) = parent {
         for w in &windows {
             unsafe {
@@ -922,12 +948,23 @@ pub fn fixture(
     let start = Instant::now();
     let (mut frames, mut keys, mut buttons) = (0u64, 0u64, 0u64);
     while start.elapsed().as_secs() < duration {
+        let frame_start = Instant::now();
         for (i, w) in windows.iter_mut().enumerate() {
             w.make_current();
             unsafe {
                 w.gl.disable(glow::SCISSOR_TEST);
                 w.gl.clear_color(0.05, 0.1 + i as f32 * 0.2, 0.35, 1.0);
                 w.gl.clear(glow::COLOR_BUFFER_BIT);
+                if let Some((program, vao)) = patterns[i] {
+                    w.gl.viewport(0, 0, w.width as i32, w.height as i32);
+                    w.gl.use_program(Some(program));
+                    w.gl.bind_vertex_array(Some(vao));
+                    w.gl.uniform_1_f32(
+                        w.gl.get_uniform_location(program, "phase").as_ref(),
+                        frames as f32 * 4.0,
+                    );
+                    w.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                }
                 w.gl.enable(glow::SCISSOR_TEST);
                 w.gl.scissor((frames as i32 * 5) % 540, 80, 100, 100);
                 w.gl.clear_color(0.9, 0.2, 0.1, 1.0);
@@ -953,7 +990,9 @@ pub fn fixture(
                 )?,
             )?;
         }
-        std::thread::sleep(Duration::from_millis(16));
+        std::thread::sleep(
+            Duration::from_secs_f64(1.0 / 60.0).saturating_sub(frame_start.elapsed()),
+        );
     }
     Ok(())
 }

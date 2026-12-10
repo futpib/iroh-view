@@ -180,3 +180,25 @@ The comparison did not complete. Moonlight initially waited in SDL/PipeWire audi
 ## Remaining verification and work
 
 The stronger local Sunshine comparison, longer audio stress, and pacing/congestion tuning remain open. The existing Sunshine and iroh-ssh services were left running. Work is currently limited to local verification at the user's request; there are no two-machine LAN/WAN or physical input-to-photon measurements.
+
+## 4K baseline and measurement coverage
+
+The new objective is 4K performance. Native Xorg tests now distinguish source dimensions, decoded dimensions, viewer dimensions, and physical scanout. The host's physical panel is 1920×1080; a temporary larger Xorg framebuffer accommodates a 3840×2160 source window and viewer. The app is captured through its XComposite pixmap, so the viewer is not recursively captured. Both decoded frames and the final viewer surface were confirmed as 3840×2160. This is real hardware capture, encoding, decoding, and rendering on one machine, but not physical 4K scanout or input-to-photon latency.
+
+The initial fixture changed only a small red rectangle. A new `fixture --stress` mode scrolls a detailed grid across the entire window, and fixture pacing accounts for drawing time. The following 30-second runs used Intel VAAPI, DRI3 capture, VAAPI GPU conversion, DMA-BUF presentation, direct Iroh, the default Cubic controller, no FEC, and a full 3840×2160 viewer. QP 28 selected the low-power encoder; the 50,000 kbit/s bitrate request used the normal encoder.
+
+| # | Workload and mode | Decoded fps | Capture mean | Encode path mean | Decode + import mean | Received video payload | GPU-busy presentation drops |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | Small marker, QP 28 | 53.2 | 0.34 ms | 18.17 ms | 4.25 ms | 0.16 Mbit/s | 8 |
+| 2 | Full-window scrolling, QP 28 | 55.3 | 0.42 ms | 17.32 ms | 4.07 ms | 16.94 Mbit/s | 9 |
+| 3 | Full-window scrolling, 50 Mbit/s target | 27.6 | 0.45 ms | 35.00 ms | 4.08 ms | 23.04 Mbit/s | 16 |
+
+All three runs had zero viewer keyframe recovery requests and zero sender timeouts. There were no CPU video uploads or presentation copies. Payload rates are compressed bytes submitted to the decoder, excluding transport overhead. The lower achieved bitrate in the third row accompanies its lower actual frame rate; the encoder was configured for 60 fps. These rows do not compare equal image quality. Raw counters, source/window geometry, and logs are under `target/performance/4k-*`; scrolling-run screenshots also confirm the moving marker and image orientation.
+
+A diagnostic synchronization after VAAPI conversion attributed roughly 5.1 ms to completed GPU conversion and 13.3 ms to encoding on the marker workload. Explicit encoder compression levels 0 and 7 did not yield a convincing improvement. An experimental OpenGL converter, including surface reuse and asynchronous submission, also did not improve throughput on this machine and was removed. These experiments establish bottlenecks; they are not shipped optimizations.
+
+A temporary Sunshine/Moonlight session successfully encoded and decoded a 3840×2160 H.264 stream at QP 28. Its final report showed 59.35 decoded fps, 15.8 ms mean host processing, 0.37 ms decoder time, 0.27 ms frame queue delay, and 3.68 ms rendering. A dummy SDL audio device avoided the previous client audio startup stall; this was a video reference. The desktop was scaled onto the physical 1080p panel, so KMS capture of native 4K source detail was not established. Its capture path, source content, and telemetry boundaries therefore do not provide a matched native-4K comparison. A short build also overlapped part of this reference run. No parity claim follows from it.
+
+The new optional native regression (`IROH_VIEW_NATIVE_4K=1`) exercises the scrolling fixture, reads the viewer's actual X11 pixels, and checks motion, orientation, 3840×2160 decoding, and 3840×2160 presentation. The ordinary suite continues to cover all selection modes, grouped/separate windows, resizing, transients, input, software encoding, and authorization. A stronger Sunshine reference and improvements to the measured 4K bottlenecks remain open.
+
+The complete GPU suite, including the new 4K case, passed. That case decoded 440 frames in 8.02 seconds, with 436 GPU presentations, four GPU-busy presentation drops, and zero CPU presentation copies. The ordinary suite also passed with CPU capture/conversion and GLX presentation forced, adaptation enabled, and FEC 20. Its 1 fps key delivery took 41.2 ms. Sixteen unit tests, Clippy, formatting, and the whitespace check passed. The temporary framebuffer, VT, authentication copies, processes, and audio sinks were restored or removed after testing.

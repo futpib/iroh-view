@@ -36,6 +36,18 @@ unsafe extern "C" fn ignore_x_error(_: *mut xlib::Display, event: *mut xlib::XEr
     0
 }
 
+type DpmsQueryFn = unsafe extern "C" fn(*mut xlib::Display, *mut i32, *mut i32) -> i32;
+type DpmsCapableFn = unsafe extern "C" fn(*mut xlib::Display) -> i32;
+type DpmsInfoFn = unsafe extern "C" fn(*mut xlib::Display, *mut u16, *mut u8) -> i32;
+type DpmsForceLevelFn = unsafe extern "C" fn(*mut xlib::Display, u16) -> i32;
+
+struct DpmsFns {
+    query: DpmsQueryFn,
+    capable: DpmsCapableFn,
+    info: DpmsInfoFn,
+    force_level: DpmsForceLevelFn,
+}
+
 pub(crate) fn parse_xft_dpi(resources: &str) -> Option<f32> {
     for line in resources.lines() {
         let trimmed = line.trim();
@@ -463,7 +475,7 @@ impl Display {
         StreamStatus::Active
     }
 
-    fn has_any_window_for_app(&self, app: &str) -> bool {
+    fn app_window_ids(&self, app: &str) -> Vec<u64> {
         let mut candidates = self.longs(self.root(), "_NET_CLIENT_LIST");
         unsafe {
             let (mut root, mut parent, mut children, mut n) = (0, 0, ptr::null_mut(), 0);
@@ -485,6 +497,7 @@ impl Display {
                 (self.x.XFree)(children.cast());
             }
         }
+        let mut matched = Vec::new();
         for window in candidates {
             let class = self.text(window, "WM_CLASS");
             let win_app = class.split('\0').next_back().unwrap_or("");
@@ -492,23 +505,19 @@ impl Display {
                 && win_app != "IrohView"
                 && win_app.eq_ignore_ascii_case(app)
             {
-                return true;
+                matched.push(window);
             }
         }
-        false
+        matched
     }
 
-    fn dpms_is_asleep(&self) -> bool {
-        type DpmsQueryFn = unsafe extern "C" fn(*mut xlib::Display, *mut i32, *mut i32) -> i32;
-        type DpmsCapableFn = unsafe extern "C" fn(*mut xlib::Display) -> i32;
-        type DpmsInfoFn = unsafe extern "C" fn(*mut xlib::Display, *mut u16, *mut u8) -> i32;
-        struct DpmsFns {
-            query: DpmsQueryFn,
-            capable: DpmsCapableFn,
-            info: DpmsInfoFn,
-        }
+    fn has_any_window_for_app(&self, app: &str) -> bool {
+        !self.app_window_ids(app).is_empty()
+    }
+
+    fn dpms_fns() -> Option<&'static DpmsFns> {
         static DPMS: std::sync::OnceLock<Option<DpmsFns>> = std::sync::OnceLock::new();
-        let Some(fns) = DPMS.get_or_init(|| unsafe {
+        DPMS.get_or_init(|| unsafe {
             let lib = libc::dlopen(c"libXext.so.6".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
             if lib.is_null() {
                 return None;
@@ -516,15 +525,22 @@ impl Display {
             let q = libc::dlsym(lib, c"DPMSQueryExtension".as_ptr());
             let c = libc::dlsym(lib, c"DPMSCapable".as_ptr());
             let i = libc::dlsym(lib, c"DPMSInfo".as_ptr());
-            if q.is_null() || c.is_null() || i.is_null() {
+            let f = libc::dlsym(lib, c"DPMSForceLevel".as_ptr());
+            if q.is_null() || c.is_null() || i.is_null() || f.is_null() {
                 return None;
             }
             Some(DpmsFns {
                 query: std::mem::transmute::<*mut libc::c_void, DpmsQueryFn>(q),
                 capable: std::mem::transmute::<*mut libc::c_void, DpmsCapableFn>(c),
                 info: std::mem::transmute::<*mut libc::c_void, DpmsInfoFn>(i),
+                force_level: std::mem::transmute::<*mut libc::c_void, DpmsForceLevelFn>(f),
             })
-        }) else {
+        })
+        .as_ref()
+    }
+
+    fn dpms_is_asleep(&self) -> bool {
+        let Some(fns) = Self::dpms_fns() else {
             return false;
         };
         unsafe {
@@ -536,6 +552,135 @@ impl Display {
             // DPMSModeOn == 0; Standby == 1, Suspend == 2, Off == 3.
             (fns.info)(self.raw, &mut level, &mut state) != 0 && state != 0 && level != 0
         }
+    }
+
+    /// Wake the host X11 display out of DPMS sleep and reset the X11 screensaver timer.
+    pub fn wake_display(&self) -> Result<()> {
+        unsafe {
+            if let Some(fns) = Self::dpms_fns() {
+                let (mut ev, mut err) = (0, 0);
+                if (fns.query)(self.raw, &mut ev, &mut err) != 0 && (fns.capable)(self.raw) != 0 {
+                    // DPMSModeOn == 0
+                    (fns.force_level)(self.raw, 0);
+                }
+            }
+            (self.x.XResetScreenSaver)(self.raw);
+            (self.x.XSync)(self.raw, 0);
+        }
+        Ok(())
+    }
+
+    fn send_ewmh_client_message(&self, target: u64, msg_type: &str, data: [i64; 5]) {
+        unsafe {
+            let mut ev: xlib::XEvent = std::mem::zeroed();
+            ev.client_message.type_ = xlib::ClientMessage;
+            ev.client_message.display = self.raw;
+            ev.client_message.window = target;
+            ev.client_message.message_type = self.atom(msg_type);
+            ev.client_message.format = 32;
+            for (i, &val) in data.iter().enumerate() {
+                ev.client_message.data.set_long(i, val);
+            }
+            (self.x.XSendEvent)(
+                self.raw,
+                self.root(),
+                0,
+                xlib::SubstructureRedirectMask | xlib::SubstructureNotifyMask,
+                &mut ev,
+            );
+        }
+    }
+
+    /// Unminimize / restore (and optionally maximize) a specific X11 window via EWMH + XMapRaised.
+    /// If no EWMH window manager is running (e.g. bare X11/Xvfb), `maximize` falls back to fitting
+    /// the window to its monitor / root screen dimensions.
+    pub fn restore_window(&self, id: u64, maximize: bool) -> Result<()> {
+        unsafe {
+            let mut attr: xlib::XWindowAttributes = std::mem::zeroed();
+            if (self.x.XGetWindowAttributes)(self.raw, id, &mut attr) == 0 {
+                return Ok(());
+            }
+        }
+        // Switch workspace if the window lives on a different virtual desktop (not sticky 0xFFFFFFFF).
+        if let Some(&win_desk) = self.longs(id, "_NET_WM_DESKTOP").first()
+            && win_desk != 0xFFFF_FFFF
+            && let Some(&cur_desk) = self.longs(self.root(), "_NET_CURRENT_DESKTOP").first()
+            && win_desk != cur_desk
+        {
+            self.send_ewmh_client_message(
+                self.root(),
+                "_NET_CURRENT_DESKTOP",
+                [win_desk as i64, xlib::CurrentTime as i64, 0, 0, 0],
+            );
+        }
+        let hidden = self.atom("_NET_WM_STATE_HIDDEN");
+        self.send_ewmh_client_message(id, "_NET_WM_STATE", [0, hidden as i64, 0, 2, 0]);
+        unsafe {
+            (self.x.XMapRaised)(self.raw, id);
+        }
+        self.send_ewmh_client_message(
+            id,
+            "_NET_ACTIVE_WINDOW",
+            [2, xlib::CurrentTime as i64, 0, 0, 0],
+        );
+        if maximize {
+            let max_h = self.atom("_NET_WM_STATE_MAXIMIZED_HORZ");
+            let max_v = self.atom("_NET_WM_STATE_MAXIMIZED_VERT");
+            self.send_ewmh_client_message(
+                id,
+                "_NET_WM_STATE",
+                [1, max_h as i64, max_v as i64, 2, 0],
+            );
+            // Bare X11 / Xvfb fallback when no EWMH window manager processes _NET_WM_STATE.
+            if self.longs(self.root(), "_NET_SUPPORTING_WM_CHECK").is_empty() {
+                let (mx, my, mw, mh) = self
+                    .geometry(id)
+                    .ok()
+                    .and_then(|(wx, wy, ww, wh)| {
+                        let cx = i64::from(wx) + i64::from(ww) / 2;
+                        let cy = i64::from(wy) + i64::from(wh) / 2;
+                        self.sources().ok().and_then(|sources| {
+                            sources
+                                .into_iter()
+                                .filter(|m| m.kind == "monitor")
+                                .find(|m| {
+                                    cx >= i64::from(m.x)
+                                        && cy >= i64::from(m.y)
+                                        && cx < i64::from(m.x) + i64::from(m.width)
+                                        && cy < i64::from(m.y) + i64::from(m.height)
+                                })
+                                .map(|m| (m.x, m.y, m.width, m.height))
+                        })
+                    })
+                    .unwrap_or_else(|| unsafe {
+                        (
+                            0,
+                            0,
+                            (self.x.XDisplayWidth)(self.raw, self.screen).max(1) as u32,
+                            (self.x.XDisplayHeight)(self.raw, self.screen).max(1) as u32,
+                        )
+                    });
+                unsafe {
+                    (self.x.XMoveResizeWindow)(self.raw, id, mx, my, mw, mh);
+                }
+            }
+        }
+        unsafe {
+            (self.x.XSync)(self.raw, 0);
+        }
+        Ok(())
+    }
+
+    /// Unminimize / restore (and optionally maximize) windows belonging to `app`.
+    pub fn restore_app(&self, app: &str, maximize: bool) -> Result<usize> {
+        let ids = self.app_window_ids(app);
+        let mut restored = 0usize;
+        for id in ids {
+            if self.restore_window(id, maximize).is_ok() {
+                restored += 1;
+            }
+        }
+        Ok(restored)
     }
 
     fn detect_screen_locker(&self, sources: &[Source]) -> Option<String> {
@@ -1692,6 +1837,8 @@ pub struct GlWindow {
     pub egl: Option<crate::graphics::Egl>,
     context: glx::GLXContext,
     colormap: u64,
+    hand_cursor: Option<u64>,
+    hand_active: bool,
     pub width: u32,
     pub height: u32,
 }
@@ -1736,6 +1883,8 @@ impl GlWindow {
                         egl: Some(egl),
                         context: ptr::null_mut(),
                         colormap,
+                        hand_cursor: None,
+                        hand_active: false,
                         width,
                         height,
                     })
@@ -1773,6 +1922,7 @@ impl GlWindow {
                 | xlib::ButtonPressMask
                 | xlib::ButtonReleaseMask
                 | xlib::PointerMotionMask
+                | xlib::LeaveWindowMask
                 | xlib::FocusChangeMask;
             let window = (display.x.XCreateWindow)(
                 display.raw,
@@ -1836,6 +1986,7 @@ impl GlWindow {
                 | xlib::ButtonPressMask
                 | xlib::ButtonReleaseMask
                 | xlib::PointerMotionMask
+                | xlib::LeaveWindowMask
                 | xlib::FocusChangeMask;
             let window = (display.x.XCreateWindow)(
                 display.raw,
@@ -1887,6 +2038,8 @@ impl GlWindow {
                 egl: None,
                 context,
                 colormap,
+                hand_cursor: None,
+                hand_active: false,
                 width,
                 height,
             })
@@ -1912,6 +2065,25 @@ impl GlWindow {
         }
         unsafe {
             (self.glx.as_ref().unwrap().glXSwapBuffers)(self.display.raw, self.window);
+        }
+    }
+    pub fn set_pointer_hand(&mut self, hand: bool) {
+        if self.hand_active == hand {
+            return;
+        }
+        self.hand_active = hand;
+        unsafe {
+            if hand {
+                let cursor = *self
+                    .hand_cursor
+                    .get_or_insert_with(|| (self.display.x.XCreateFontCursor)(self.display.raw, 60));
+                if cursor != 0 {
+                    (self.display.x.XDefineCursor)(self.display.raw, self.window, cursor);
+                }
+            } else {
+                (self.display.x.XUndefineCursor)(self.display.raw, self.window);
+            }
+            (self.display.x.XFlush)(self.display.raw);
         }
     }
     pub fn connection_fd(&self) -> i32 {
@@ -1941,6 +2113,11 @@ impl Drop for GlWindow {
             if let Some(glx) = &self.glx {
                 (glx.glXMakeCurrent)(self.display.raw, 0, ptr::null_mut());
                 (glx.glXDestroyContext)(self.display.raw, self.context);
+            }
+            if let Some(cursor) = self.hand_cursor.take()
+                && cursor != 0
+            {
+                (self.display.x.XFreeCursor)(self.display.raw, cursor);
             }
             (self.display.x.XDestroyWindow)(self.display.raw, self.window);
             (self.display.x.XFreeColormap)(self.display.raw, self.colormap);
@@ -2568,5 +2745,62 @@ mod tests {
         let err = pick_window_on_display(Some(&xvfb.display)).unwrap_err();
         canceller.join().unwrap();
         assert!(err.to_string().contains("cancelled"), "{err:#}");
+    }
+
+    #[test]
+    fn restore_window_unminimizes_maximizes_and_wakes_display_on_xvfb() {
+        init().unwrap();
+        let Some(xvfb) = spawn_xvfb() else {
+            eprintln!("Xvfb not available; skipping live restore/wake test");
+            return;
+        };
+        let display = Display::open_named(Some(&xvfb.display)).unwrap();
+        let win = create_test_window(&display, 80, 60, 320, 200, "ActionTargetApp");
+
+        // Unmap (minimize) the window and confirm host status reports WindowMinimized.
+        unsafe {
+            (display.x.XUnmapWindow)(display.raw, win);
+            (display.x.XSync)(display.raw, 0);
+        }
+        let sel = Selection::Window(win);
+        let selected = display.select(&sel).unwrap();
+        assert!(selected.is_empty());
+        assert!(matches!(
+            display.inspect_selection_status(&sel, &selected),
+            StreamStatus::WindowMinimized { id, .. } if id == win
+        ));
+
+        // Restore without maximize -> window maps again and keeps original size.
+        display.restore_window(win, false).unwrap();
+        let selected = display.select(&sel).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].width, 320);
+        assert_eq!(selected[0].height, 200);
+        assert_eq!(
+            display.inspect_selection_status(&sel, &selected),
+            StreamStatus::Active
+        );
+
+        // Unmap again and restore via App selection WITH maximize -> maps and fills Xvfb screen.
+        unsafe {
+            (display.x.XUnmapWindow)(display.raw, win);
+            (display.x.XSync)(display.raw, 0);
+        }
+        let app_sel = Selection::App("ActionTargetApp".into());
+        assert!(matches!(
+            display.inspect_selection_status(&app_sel, &[]),
+            StreamStatus::AppMinimized { .. }
+        ));
+        let restored = display.restore_app("ActionTargetApp", true).unwrap();
+        assert_eq!(restored, 1);
+        let selected = display.select(&app_sel).unwrap();
+        assert_eq!(selected.len(), 1);
+        let screen_w = unsafe { (display.x.XDisplayWidth)(display.raw, display.screen) as u32 };
+        let screen_h = unsafe { (display.x.XDisplayHeight)(display.raw, display.screen) as u32 };
+        assert_eq!(selected[0].width, screen_w);
+        assert_eq!(selected[0].height, screen_h);
+
+        // Wake display succeeds cleanly (resets screensaver and forces DPMS on when supported).
+        display.wake_display().unwrap();
     }
 }

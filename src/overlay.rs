@@ -4,7 +4,7 @@
 //! bitmap font directly into RGBA (for OpenGL viewer overlays) or BGRA (for X11 MIT-SHM, DRI3
 //! GPU badge pixmaps, and DRM KMS placeholders).
 
-use crate::protocol::StreamStatus;
+use crate::protocol::{HostAction, StreamStatus};
 
 /// Accent theme for a status card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +35,37 @@ pub enum Icon {
     Signal,
 }
 
+/// Action triggered when clicking a button on a viewer status card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardAction {
+    Host(HostAction),
+    CloseViewer,
+}
+
+/// Interactive button rendered inside a viewer status card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardButton {
+    pub label: String,
+    pub action: CardAction,
+    pub primary: bool,
+}
+
+/// Hit-test rectangle (in viewer window pixels) returned when rendering a status card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ButtonHit {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub action: CardAction,
+}
+
+impl ButtonHit {
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.x + self.width && py >= self.y && py < self.y + self.height
+    }
+}
+
 /// Logical description of a rendered placeholder or status card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusCard {
@@ -43,6 +74,7 @@ pub struct StatusCard {
     pub title: String,
     pub subtitle: String,
     pub hint: String,
+    pub buttons: Vec<CardButton>,
 }
 
 impl StatusCard {
@@ -53,6 +85,7 @@ impl StatusCard {
             title: "HALL OF MIRRORS GUARD".into(),
             subtitle: "KMS scanout paused while viewer overlaps this display".into(),
             hint: "Move viewer to another monitor or pass --no-mirror-guard".into(),
+            buttons: Vec::new(),
         }
     }
 
@@ -66,6 +99,7 @@ impl StatusCard {
                 _ => "Waiting for first video frame from host".into(),
             },
             hint: "Streaming will begin automatically".into(),
+            buttons: Vec::new(),
         }
     }
 
@@ -76,6 +110,11 @@ impl StatusCard {
             title: "VIDEO STALLED".into(),
             subtitle: format!("No frames received for {seconds}s"),
             hint: "Waiting for next keyframe or host recovery".into(),
+            buttons: vec![CardButton {
+                label: "RETRY NOW".into(),
+                action: CardAction::Host(HostAction::RefreshSources),
+                primary: true,
+            }],
         }
     }
 
@@ -92,6 +131,24 @@ impl StatusCard {
                     format!("{title} (0x{id:x})")
                 },
                 hint: "Restore the window or switch to its workspace to resume".into(),
+                buttons: vec![
+                    CardButton {
+                        label: "RESTORE".into(),
+                        action: CardAction::Host(HostAction::RestoreWindow {
+                            id: *id,
+                            maximize: false,
+                        }),
+                        primary: true,
+                    },
+                    CardButton {
+                        label: "MAXIMIZE".into(),
+                        action: CardAction::Host(HostAction::RestoreWindow {
+                            id: *id,
+                            maximize: true,
+                        }),
+                        primary: false,
+                    },
+                ],
             }),
             StreamStatus::WindowClosed { id } => Some(Self {
                 icon: Icon::WindowClosed,
@@ -99,6 +156,11 @@ impl StatusCard {
                 title: "WINDOW CLOSED".into(),
                 subtitle: format!("Window 0x{id:x} no longer exists on the host"),
                 hint: "Close this viewer or pick another window".into(),
+                buttons: vec![CardButton {
+                    label: "CLOSE VIEWER".into(),
+                    action: CardAction::CloseViewer,
+                    primary: false,
+                }],
             }),
             StreamStatus::AppMinimized { app } => Some(Self {
                 icon: Icon::WindowMinimized,
@@ -106,6 +168,24 @@ impl StatusCard {
                 title: "APPLICATION MINIMIZED".into(),
                 subtitle: format!("All {app} windows are minimized or hidden"),
                 hint: "Restore a window or switch to its workspace to resume".into(),
+                buttons: vec![
+                    CardButton {
+                        label: "RESTORE APP".into(),
+                        action: CardAction::Host(HostAction::RestoreApp {
+                            app: app.clone(),
+                            maximize: false,
+                        }),
+                        primary: true,
+                    },
+                    CardButton {
+                        label: "MAXIMIZE".into(),
+                        action: CardAction::Host(HostAction::RestoreApp {
+                            app: app.clone(),
+                            maximize: true,
+                        }),
+                        primary: false,
+                    },
+                ],
             }),
             StreamStatus::WaitingForApp { app } => Some(Self {
                 icon: Icon::Signal,
@@ -113,6 +193,11 @@ impl StatusCard {
                 title: "WAITING FOR APPLICATION".into(),
                 subtitle: format!("No visible {app} windows on the host"),
                 hint: "Open a window for this application to start streaming".into(),
+                buttons: vec![CardButton {
+                    label: "REFRESH".into(),
+                    action: CardAction::Host(HostAction::RefreshSources),
+                    primary: false,
+                }],
             }),
             StreamStatus::ScreenUnavailable { name } => Some(Self {
                 icon: Icon::DisplayOff,
@@ -120,6 +205,11 @@ impl StatusCard {
                 title: "DISPLAY UNAVAILABLE".into(),
                 subtitle: format!("Monitor {name} is disconnected or disabled"),
                 hint: "Reconnect or enable the display to resume".into(),
+                buttons: vec![CardButton {
+                    label: "REFRESH".into(),
+                    action: CardAction::Host(HostAction::RefreshSources),
+                    primary: false,
+                }],
             }),
             StreamStatus::ScreenLocked { locker } => Some(Self {
                 icon: Icon::Lock,
@@ -131,6 +221,11 @@ impl StatusCard {
                     format!("Screen locker active ({locker})")
                 },
                 hint: "Unlock the host desktop to view live video".into(),
+                buttons: vec![CardButton {
+                    label: "WAKE SCREEN".into(),
+                    action: CardAction::Host(HostAction::WakeDisplay),
+                    primary: false,
+                }],
             }),
             StreamStatus::DisplayAsleep => Some(Self {
                 icon: Icon::DisplayOff,
@@ -138,6 +233,11 @@ impl StatusCard {
                 title: "HOST DISPLAY ASLEEP".into(),
                 subtitle: "Host monitor is in DPMS power-saving mode".into(),
                 hint: "Wake the host display to resume live video".into(),
+                buttons: vec![CardButton {
+                    label: "WAKE DISPLAY".into(),
+                    action: CardAction::Host(HostAction::WakeDisplay),
+                    primary: true,
+                }],
             }),
             StreamStatus::CaptureRetrying { detail } => Some(Self {
                 icon: Icon::Signal,
@@ -149,6 +249,11 @@ impl StatusCard {
                     detail.clone()
                 },
                 hint: "Retrying capture automatically...".into(),
+                buttons: vec![CardButton {
+                    label: "RETRY NOW".into(),
+                    action: CardAction::Host(HostAction::RefreshSources),
+                    primary: true,
+                }],
             }),
             StreamStatus::MirrorGuardPaused => Some(Self::mirror_guard_kms()),
         }
@@ -235,6 +340,7 @@ pub const fn hatch_color(x: usize, y: usize, scale: u32) -> [u8; 4] {
 /// Render a full-canvas status card into an RGBA8 buffer (`width * height * 4` bytes), scaled for
 /// `dpi_scale` (1.0 = 96 DPI, 2.0 = 192 DPI, etc.). If `transparent_backdrop` is true (e.g.,
 /// stalled badge over a frozen video frame), surrounding pixels remain transparent (`alpha = 0`).
+#[cfg(test)]
 pub fn render_card_rgba(
     width: u32,
     height: u32,
@@ -242,13 +348,34 @@ pub fn render_card_rgba(
     transparent_backdrop: bool,
     dpi_scale: f32,
 ) -> Vec<u8> {
+    render_card_rgba_interactive(width, height, card, transparent_backdrop, dpi_scale, None, None).0
+}
+
+/// Render a full-canvas status card into an RGBA8 buffer and return hit-test rectangles for any
+/// clickable action buttons inside the card.
+pub fn render_card_rgba_interactive(
+    width: u32,
+    height: u32,
+    card: &StatusCard,
+    transparent_backdrop: bool,
+    dpi_scale: f32,
+    hovered_button: Option<usize>,
+    pressed_button: Option<usize>,
+) -> (Vec<u8>, Vec<ButtonHit>) {
     let scale = effective_card_scale(width, height, dpi_scale);
     let mut canvas = PixelBuf::new(width as usize, height as usize, false);
     if !transparent_backdrop {
         canvas.fill_hatch(quantize_scale(scale));
     }
-    draw_centered_card(&mut canvas, card, transparent_backdrop, scale);
-    canvas.data
+    let hits = draw_centered_card(
+        &mut canvas,
+        card,
+        transparent_backdrop,
+        scale,
+        hovered_button,
+        pressed_button,
+    );
+    (canvas.data, hits)
 }
 
 /// Render a full-frame status card into an existing BGRA buffer (e.g., KMS placeholder), scaled
@@ -264,7 +391,7 @@ pub fn render_full_frame_bgra(
     let scale = effective_card_scale(width, height, dpi_scale);
     let mut canvas = PixelBuf::new(width as usize, height as usize, true);
     canvas.fill_hatch(quantize_scale(scale));
-    draw_centered_card(&mut canvas, card, false, scale);
+    let _ = draw_centered_card(&mut canvas, card, false, scale, None, None);
     let row_bytes = width as usize * 4;
     for y in 0..height as usize {
         let src = &canvas.data[y * row_bytes..(y + 1) * row_bytes];
@@ -394,21 +521,33 @@ pub fn blit_bgra(
     }
 }
 
+fn blend_rgb(a: [u8; 4], b: [u8; 4], num: u32, den: u32) -> [u8; 4] {
+    let inv = den.saturating_sub(num);
+    [
+        ((u32::from(a[0]) * inv + u32::from(b[0]) * num) / den) as u8,
+        ((u32::from(a[1]) * inv + u32::from(b[1]) * num) / den) as u8,
+        ((u32::from(a[2]) * inv + u32::from(b[2]) * num) / den) as u8,
+        0xff,
+    ]
+}
+
 fn draw_centered_card(
     canvas: &mut PixelBuf,
     card: &StatusCard,
     compact_floating: bool,
     dpi_scale: f32,
-) {
+    hovered_button: Option<usize>,
+    pressed_button: Option<usize>,
+) -> Vec<ButtonHit> {
     let cw = canvas.width as i32;
     let ch = canvas.height as i32;
     if cw < 64 || ch < 48 {
-        return;
+        return Vec::new();
     }
 
     // Fit scale smoothly so HiDPI cards stay bold and legible on 4K/HiDPI screens while never
     // overflowing if the user shrinks the viewer window down to a small size.
-    let fit_limit = ((cw as f32 / 460.0).min(ch as f32 / 240.0)).max(0.5);
+    let fit_limit = ((cw as f32 / 460.0).min(ch as f32 / 260.0)).max(0.5);
     let s = dpi_scale.min(fit_limit).clamp(1.0, 4.0);
     let px = |base: f32| -> i32 { (base * s).round().max(1.0) as i32 };
 
@@ -430,9 +569,9 @@ fn draw_centered_card(
     let sub_lines = wrap_text(&card.subtitle, max_sub_chars);
     let hint_lines = wrap_text(&card.hint, max_sub_chars);
 
-    let icon_size = if ch >= px(220.0) && !compact_floating {
+    let icon_size = if ch >= px(240.0) && !compact_floating {
         px(48.0)
-    } else if ch >= px(140.0) {
+    } else if ch >= px(150.0) {
         px(32.0)
     } else {
         0
@@ -442,6 +581,24 @@ fn draw_centered_card(
     let border_t = px(2.0);
     let accent_h = px(4.0);
 
+    let btn_pad_x = px(18.0);
+    let btn_gap = px(12.0);
+    let btn_h = 8 * scale_sub + px(16.0);
+    let show_buttons = !card.buttons.is_empty() && ch >= px(140.0) && cw >= px(200.0);
+    let btn_widths: Vec<i32> = if show_buttons {
+        card.buttons
+            .iter()
+            .map(|b| (text_width(&b.label, scale_sub) + btn_pad_x * 2).max(px(96.0)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let btn_row_w = if btn_widths.is_empty() {
+        0
+    } else {
+        btn_widths.iter().sum::<i32>() + btn_gap * (btn_widths.len() as i32 - 1)
+    };
+
     let mut content_h = px(22.0); // top padding + accent bar
     if icon_size > 0 {
         content_h += icon_size + px(16.0);
@@ -450,9 +607,12 @@ fn draw_centered_card(
     if !sub_lines.is_empty() {
         content_h += sub_lines.len() as i32 * line_h_sub + px(8.0);
     }
-    let show_hint = !hint_lines.is_empty() && ch >= px(150.0);
+    let show_hint = !hint_lines.is_empty() && ch >= px(160.0);
     if show_hint {
         content_h += hint_lines.len() as i32 * line_h_sub + px(6.0);
+    }
+    if show_buttons {
+        content_h += px(10.0) + btn_h + px(6.0);
     }
     content_h += px(16.0); // bottom padding
 
@@ -462,6 +622,7 @@ fn draw_centered_card(
         .map(|l| text_width(l, scale_title))
         .chain(sub_lines.iter().map(|l| text_width(l, scale_sub)))
         .chain(hint_lines.iter().map(|l| text_width(l, scale_sub)))
+        .chain(std::iter::once(btn_row_w))
         .max()
         .unwrap_or(px(180.0));
     let min_card_w = px(260.0).min(max_card_w);
@@ -498,8 +659,14 @@ fn draw_centered_card(
         accent,
     );
 
+    let bottom_limit = if show_buttons {
+        card_y + card_h - px(16.0) - btn_h - px(8.0)
+    } else {
+        card_y + card_h - px(8.0)
+    };
+
     let mut y = card_y + px(20.0);
-    if icon_size > 0 && y + icon_size < card_y + card_h - px(10.0) {
+    if icon_size > 0 && y + icon_size < bottom_limit {
         draw_icon(
             canvas,
             card.icon,
@@ -511,7 +678,7 @@ fn draw_centered_card(
         y += icon_size + px(16.0);
     }
     for line in &title_lines {
-        if y + 8 * scale_title > card_y + card_h - px(8.0) {
+        if y + 8 * scale_title > bottom_limit {
             break;
         }
         let tx = card_x + (card_w - text_width(line, scale_title)) / 2;
@@ -520,7 +687,7 @@ fn draw_centered_card(
     }
     y += px(6.0);
     for line in &sub_lines {
-        if y + 8 * scale_sub > card_y + card_h - px(8.0) {
+        if y + 8 * scale_sub > bottom_limit {
             break;
         }
         let tx = card_x + (card_w - text_width(line, scale_sub)) / 2;
@@ -530,7 +697,7 @@ fn draw_centered_card(
     if show_hint {
         y += px(6.0);
         for line in &hint_lines {
-            if y + 8 * scale_sub > card_y + card_h - px(8.0) {
+            if y + 8 * scale_sub > bottom_limit {
                 break;
             }
             let tx = card_x + (card_w - text_width(line, scale_sub)) / 2;
@@ -538,6 +705,67 @@ fn draw_centered_card(
             y += line_h_sub;
         }
     }
+
+    let mut hits = Vec::new();
+    if show_buttons && !btn_widths.is_empty() {
+        let btn_y = (y + px(12.0)).min(card_y + card_h - px(16.0) - btn_h);
+        let avail_w = (card_w - pad_x * 2).max(64);
+        let total_w = btn_row_w.min(avail_w);
+        let mut bx = card_x + (card_w - total_w) / 2;
+        let btn_border = px(1.5);
+        for (idx, (btn, &raw_w)) in card.buttons.iter().zip(btn_widths.iter()).enumerate() {
+            let bw = if btn_row_w > avail_w && btn_row_w > 0 {
+                (raw_w * avail_w / btn_row_w).max(px(64.0))
+            } else {
+                raw_w
+            };
+            let is_pressed = pressed_button == Some(idx);
+            let is_hovered = hovered_button == Some(idx);
+            let (fill, border, fg) = if btn.primary {
+                let base_fill = blend_rgb(CARD_BG, accent, 35, 100);
+                if is_pressed {
+                    (
+                        blend_rgb(CARD_BG, accent, 25, 100),
+                        accent,
+                        TEXT_PRIMARY,
+                    )
+                } else if is_hovered {
+                    (
+                        blend_rgb(CARD_BG, accent, 55, 100),
+                        blend_rgb(accent, TEXT_PRIMARY, 35, 100),
+                        TEXT_PRIMARY,
+                    )
+                } else {
+                    (base_fill, accent, TEXT_PRIMARY)
+                }
+            } else if is_pressed {
+                ([0x22, 0x25, 0x32, 0xff], CARD_BORDER, TEXT_SECONDARY)
+            } else if is_hovered {
+                (
+                    [0x36, 0x3b, 0x4e, 0xff],
+                    blend_rgb(CARD_BORDER, TEXT_PRIMARY, 30, 100),
+                    TEXT_PRIMARY,
+                )
+            } else {
+                ([0x29, 0x2d, 0x3c, 0xff], CARD_BORDER, TEXT_PRIMARY)
+            };
+            canvas.fill_rect(bx, btn_y, bw, btn_h, fill);
+            canvas.stroke_rect(bx, btn_y, bw, btn_h, btn_border, border);
+            let label_w = text_width(&btn.label, scale_sub);
+            let lx = bx + (bw - label_w) / 2;
+            let ly = btn_y + (btn_h - 8 * scale_sub) / 2 + i32::from(is_pressed);
+            draw_text(canvas, lx, ly, &btn.label, scale_sub, fg);
+            hits.push(ButtonHit {
+                x: bx,
+                y: btn_y,
+                width: bw,
+                height: btn_h,
+                action: btn.action.clone(),
+            });
+            bx += bw + btn_gap;
+        }
+    }
+    hits
 }
 
 fn draw_icon(canvas: &mut PixelBuf, icon: Icon, x: i32, y: i32, size: i32, color: [u8; 4]) {
@@ -995,5 +1223,53 @@ mod tests {
         assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
         // Center card must contain opaque text pixels.
         assert!(rgba.chunks_exact(4).any(|p| p == TEXT_PRIMARY));
+    }
+
+    #[test]
+    fn interactive_status_cards_return_non_overlapping_button_hits_and_hover_feedback() {
+        let min_card = StatusCard::from_status(&StreamStatus::WindowMinimized {
+            id: 0x42,
+            title: "Editor".into(),
+        })
+        .unwrap();
+        let (normal, hits) =
+            render_card_rgba_interactive(1280, 720, &min_card, false, 1.0, None, None);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            hits[0].action,
+            CardAction::Host(HostAction::RestoreWindow {
+                id: 0x42,
+                maximize: false
+            })
+        );
+        assert_eq!(
+            hits[1].action,
+            CardAction::Host(HostAction::RestoreWindow {
+                id: 0x42,
+                maximize: true
+            })
+        );
+        assert!(hits[0].x + hits[0].width < hits[1].x, "buttons must not overlap");
+        assert!(hits[0].contains(hits[0].x + 2, hits[0].y + 2));
+        assert!(!hits[0].contains(hits[1].x + 2, hits[1].y + 2));
+
+        let (hovered, _) =
+            render_card_rgba_interactive(1280, 720, &min_card, false, 1.0, Some(0), None);
+        let (pressed, _) =
+            render_card_rgba_interactive(1280, 720, &min_card, false, 1.0, Some(0), Some(0));
+        assert_ne!(normal, hovered, "hover must visually update button pixels");
+        assert_ne!(hovered, pressed, "press must visually update button pixels");
+
+        let sleep_card = StatusCard::from_status(&StreamStatus::DisplayAsleep).unwrap();
+        let (_, sleep_hits) =
+            render_card_rgba_interactive(1920, 1080, &sleep_card, false, 2.0, None, None);
+        assert_eq!(sleep_hits.len(), 1);
+        assert_eq!(sleep_hits[0].action, CardAction::Host(HostAction::WakeDisplay));
+
+        let closed_card = StatusCard::from_status(&StreamStatus::WindowClosed { id: 0x99 }).unwrap();
+        let (_, closed_hits) =
+            render_card_rgba_interactive(800, 600, &closed_card, false, 1.0, None, None);
+        assert_eq!(closed_hits.len(), 1);
+        assert_eq!(closed_hits[0].action, CardAction::CloseViewer);
     }
 }

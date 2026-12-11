@@ -256,7 +256,19 @@ struct Canvas {
     cursor_pos: Option<(i32, i32)>,
     cursor_visible: bool,
     overlay_tex: glow::Texture,
-    overlay_cache: Option<(u32, u32, u32, bool, crate::overlay::StatusCard)>,
+    overlay_cache: Option<(
+        u32,
+        u32,
+        u32,
+        bool,
+        Option<usize>,
+        Option<usize>,
+        crate::overlay::StatusCard,
+    )>,
+    overlay_buttons: Vec<crate::overlay::ButtonHit>,
+    overlay_hovered: Option<usize>,
+    overlay_pressed: Option<usize>,
+    overlay_opaque: bool,
     dpi_scale: f32,
     dirty: bool,
     sw_nv12: SwNv12Converter,
@@ -385,6 +397,10 @@ void main() {
                 cursor_visible: false,
                 overlay_tex,
                 overlay_cache: None,
+                overlay_buttons: Vec::new(),
+                overlay_hovered: None,
+                overlay_pressed: None,
+                overlay_opaque: false,
                 dpi_scale,
                 dirty: true,
                 sw_nv12: SwNv12Converter::default(),
@@ -970,14 +986,31 @@ void main() {
                 let ow = self.window.width.max(1);
                 let oh = self.window.height.max(1);
                 let dpi_key = (self.dpi_scale * 100.0).round() as u32;
-                let cache_hit = self.overlay_cache.as_ref().is_some_and(|(w, h, d, tr, c)| {
-                    *w == ow && *h == oh && *d == dpi_key && *tr == transparent && *c == card
-                });
+                let hovered = self.overlay_hovered;
+                let pressed = self.overlay_pressed;
+                let cache_hit = self.overlay_cache.as_ref().is_some_and(
+                    |(w, h, d, tr, hov, prs, c)| {
+                        *w == ow
+                            && *h == oh
+                            && *d == dpi_key
+                            && *tr == transparent
+                            && *hov == hovered
+                            && *prs == pressed
+                            && *c == card
+                    },
+                );
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.overlay_tex));
                 if !cache_hit {
-                    let rgba =
-                        crate::overlay::render_card_rgba(ow, oh, &card, transparent, self.dpi_scale);
+                    let (rgba, buttons) = crate::overlay::render_card_rgba_interactive(
+                        ow,
+                        oh,
+                        &card,
+                        transparent,
+                        self.dpi_scale,
+                        hovered,
+                        pressed,
+                    );
                     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
                     gl.tex_image_2d(
                         glow::TEXTURE_2D,
@@ -991,8 +1024,11 @@ void main() {
                         glow::PixelUnpackData::Slice(Some(&rgba)),
                     );
                     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-                    self.overlay_cache = Some((ow, oh, dpi_key, transparent, card));
+                    self.overlay_buttons = buttons;
+                    self.overlay_cache =
+                        Some((ow, oh, dpi_key, transparent, hovered, pressed, card));
                 }
+                self.overlay_opaque = !transparent;
                 if transparent {
                     gl.enable(glow::BLEND);
                     gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
@@ -1004,10 +1040,84 @@ void main() {
                 if transparent {
                     gl.disable(glow::BLEND);
                 }
+            } else {
+                self.overlay_opaque = false;
+                if !self.overlay_buttons.is_empty()
+                    || self.overlay_hovered.is_some()
+                    || self.overlay_pressed.is_some()
+                {
+                    self.overlay_buttons.clear();
+                    self.overlay_hovered = None;
+                    self.overlay_pressed = None;
+                    self.window.set_pointer_hand(false);
+                }
             }
         }
         self.window.swap();
         self.dirty = false;
+    }
+
+    fn button_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.overlay_buttons.iter().position(|b| b.contains(x, y))
+    }
+
+    fn handle_overlay_pointer(
+        &mut self,
+        event: &xlib::XEvent,
+    ) -> (bool, Option<crate::overlay::CardAction>) {
+        if self.overlay_buttons.is_empty() && !self.overlay_opaque {
+            return (false, None);
+        }
+        let kind = event.get_type();
+        unsafe {
+            match kind {
+                xlib::MotionNotify => {
+                    let hovered = self.button_at(event.motion.x, event.motion.y);
+                    if hovered != self.overlay_hovered {
+                        self.overlay_hovered = hovered;
+                        self.window.set_pointer_hand(hovered.is_some());
+                        self.dirty = true;
+                    }
+                    (self.overlay_opaque || hovered.is_some(), None)
+                }
+                xlib::LeaveNotify => {
+                    if self.overlay_hovered.is_some() || self.overlay_pressed.is_some() {
+                        self.overlay_hovered = None;
+                        self.overlay_pressed = None;
+                        self.window.set_pointer_hand(false);
+                        self.dirty = true;
+                    }
+                    (self.overlay_opaque, None)
+                }
+                xlib::ButtonPress => {
+                    if event.button.button == 1
+                        && let Some(idx) = self.button_at(event.button.x, event.button.y)
+                    {
+                        self.overlay_pressed = Some(idx);
+                        self.dirty = true;
+                        return (true, None);
+                    }
+                    (self.overlay_opaque, None)
+                }
+                xlib::ButtonRelease => {
+                    if event.button.button == 1 {
+                        let pressed = self.overlay_pressed.take();
+                        let hit = self.button_at(event.button.x, event.button.y);
+                        if pressed.is_some() {
+                            self.dirty = true;
+                        }
+                        if let Some(idx) = pressed
+                            && hit == Some(idx)
+                        {
+                            let action = self.overlay_buttons.get(idx).map(|b| b.action.clone());
+                            return (true, action);
+                        }
+                    }
+                    (self.overlay_opaque, None)
+                }
+                _ => (false, None),
+            }
+        }
     }
 
     fn set_cursor_shape(&mut self, width: u16, height: u16, xhot: u16, yhot: u16, rgba: &[u8]) {
@@ -1761,6 +1871,19 @@ fn ui(
                         canvas.refresh_dpi_scale();
                     }
                     canvas.dirty = true;
+                }
+                let (consumed, action) = canvas.handle_overlay_pointer(&event);
+                if let Some(action) = action {
+                    match action {
+                        crate::overlay::CardAction::CloseViewer => break 'ui,
+                        crate::overlay::CardAction::Host(host_action) => {
+                            let _ = commands.try_send(ClientMessage::Action(host_action));
+                            last_frame = Instant::now();
+                        }
+                    }
+                }
+                if consumed {
+                    continue;
                 }
                 if !request.input {
                     continue;

@@ -136,12 +136,25 @@ pub struct BootstrapReply {
     pub session: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum HostAction {
+    /// Wake host display(s) from DPMS power-saving / screensaver blanking.
+    WakeDisplay,
+    /// Unminimize / restore (and optionally maximize) the subscribed window on the host.
+    RestoreWindow { id: u64, maximize: bool },
+    /// Unminimize / restore (and optionally maximize) hidden windows belonging to the subscribed app.
+    RestoreApp { app: String, maximize: bool },
+    /// Immediately re-probe host windows/monitors and force a fresh keyframe on active tracks.
+    RefreshSources,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ClientMessage {
     List,
     Subscribe(StreamRequest),
     Keyframe(u64),
     Input(Input),
+    Action(HostAction),
     Stop,
 }
 

@@ -552,11 +552,41 @@ enum InputCommand {
 
 enum CaptureCommand {
     Keyframe(u64),
+    Action(HostAction),
     Reconfigure {
         bitrate: u32,
         quality: EncodeQuality,
         intra_refresh: bool,
     },
+}
+
+enum WatchCommand {
+    Refresh,
+    Action(HostAction),
+}
+
+fn apply_host_action(display: &x11::Display, selection: &Selection, action: &HostAction) {
+    let result = match action {
+        HostAction::WakeDisplay => display.wake_display(),
+        HostAction::RestoreWindow { id, maximize } => {
+            if matches!(selection, Selection::Window(sel_id) if sel_id == id) {
+                display.restore_window(*id, *maximize)
+            } else {
+                Ok(())
+            }
+        }
+        HostAction::RestoreApp { app, maximize } => {
+            if matches!(selection, Selection::App(sel_app) if sel_app.eq_ignore_ascii_case(app)) {
+                display.restore_app(app, *maximize).map(|_| ())
+            } else {
+                Ok(())
+            }
+        }
+        HostAction::RefreshSources => Ok(()),
+    };
+    if let Err(e) = result {
+        eprintln!("host action {action:?} failed: {e:#}");
+    }
 }
 
 #[derive(Default)]
@@ -634,7 +664,7 @@ fn capture(
     // XGetWindowProperty round-trips never stall the 60 fps video capture loop.
     let (source_tx, source_rx) =
         std::sync::mpsc::sync_channel::<Result<(Vec<Source>, StreamStatus)>>(4);
-    let (refresh_tx, refresh_rx) = std::sync::mpsc::sync_channel::<()>(2);
+    let (refresh_tx, refresh_rx) = std::sync::mpsc::sync_channel::<WatchCommand>(8);
     let watch_selection = request.selection.clone();
     let watch_stop = stop.clone();
     let watch_initial = initial_selected.clone();
@@ -648,7 +678,15 @@ fn capture(
             let mut last = watch_initial;
             let mut last_status = watch_initial_status;
             while !watch_stop.load(Ordering::Relaxed) {
-                let _ = refresh_rx.recv_timeout(Duration::from_millis(250));
+                match refresh_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(WatchCommand::Action(action)) => {
+                        apply_host_action(&display, &watch_selection, &action);
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                    Ok(WatchCommand::Refresh)
+                    | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
                 if watch_stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -796,6 +834,14 @@ fn capture(
                         t.key.store(true, Ordering::Release);
                     }
                 }
+                CaptureCommand::Action(action) => {
+                    if matches!(action, HostAction::RefreshSources) {
+                        for t in tracks.values() {
+                            t.key.store(true, Ordering::Release);
+                        }
+                    }
+                    let _ = refresh_tx.try_send(WatchCommand::Action(action));
+                }
                 CaptureCommand::Reconfigure {
                     bitrate: next_bitrate,
                     quality: next_quality,
@@ -889,7 +935,7 @@ fn capture(
                     if std::env::var_os("IROH_VIEW_TRACE").is_some() {
                         eprintln!("capture {id}: {e:#}");
                     }
-                    let _ = refresh_tx.try_send(());
+                    let _ = refresh_tx.try_send(WatchCommand::Refresh);
                     continue;
                 }
             };
@@ -1273,10 +1319,17 @@ async fn serve(conn: Connection) -> Result<()> {
             }
             message = control_rx.recv() => {
                 let Some(message) = message else { break };
-                if matches!(message, ClientMessage::Stop) { break; }
-                if let ClientMessage::Keyframe(source) = message {
-                    recovery_requests_window = recovery_requests_window.saturating_add(1);
-                    commands.try_send(CaptureCommand::Keyframe(source)).context("capture command queue unavailable")?;
+                match message {
+                    ClientMessage::Stop => break,
+                    ClientMessage::Keyframe(source) => {
+                        recovery_requests_window = recovery_requests_window.saturating_add(1);
+                        commands.try_send(CaptureCommand::Keyframe(source)).context("capture command queue unavailable")?;
+                    }
+                    ClientMessage::Action(action) => {
+                        eprintln!("Viewer {client}: host action requested: {action:?}");
+                        commands.try_send(CaptureCommand::Action(action)).context("capture command queue unavailable")?;
+                    }
+                    _ => (),
                 }
             }
             output = rx.recv() => {

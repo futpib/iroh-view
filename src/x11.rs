@@ -6,10 +6,7 @@ use std::{
     ffi::{CStr, CString},
     path::PathBuf,
     ptr,
-    sync::{
-        Mutex, Once,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Mutex, Once},
     time::{Duration, Instant},
 };
 use x11_dl::{glx, xinput, xinput2, xlib, xrandr, xshm, xtest};
@@ -1087,94 +1084,12 @@ impl Drop for Capture {
     }
 }
 
-const MPX_NAME_PREFIX: &str = "iroh-view-";
-static MPX_COUNTER: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_MPX_MASTERS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+const MPX_MASTER_BASE: &str = "iroh-view";
+static MPX_INIT_LOCK: Mutex<()> = Mutex::new(());
 
-fn parse_mpx_pid(device_name: &str) -> Option<i32> {
-    let rest = device_name.strip_prefix(MPX_NAME_PREFIX)?;
-    let digits = rest.split(['-', ' ']).next()?;
-    let pid: i32 = digits.parse().ok()?;
-    (pid > 0).then_some(pid)
-}
-
-fn is_stale_mpx_master(device_name: &str, device_id: i32) -> bool {
-    let Some(pid) = parse_mpx_pid(device_name) else {
-        return false;
-    };
-    if pid == std::process::id() as i32 {
-        let active = ACTIVE_MPX_MASTERS.lock().unwrap_or_else(|e| e.into_inner());
-        return !active.contains(&device_id);
-    }
-    unsafe {
-        libc::kill(pid, 0) == -1
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    }
-}
-
-unsafe fn remove_mpx_master(display: &Display, xi2: &xinput2::XInput2, master_id: i32) {
-    unsafe {
-        let mut change = xinput2::XIAnyHierarchyChangeInfo::default();
-        let rem = &mut *change.remove();
-        rem._type = xinput2::XIRemoveMaster;
-        rem.deviceid = master_id;
-        rem.return_mode = xinput2::XIFloating;
-        rem.return_pointer = 0;
-        rem.return_keyboard = 0;
-        let _ = (xi2.XIChangeHierarchy)(display.raw, &mut change, 1);
-    }
-}
-
-/// Remove any MPX master devices still registered by this process (e.g. on SIGINT/SIGTERM).
-pub fn cleanup_active_mpx_masters() {
-    let ids: Vec<i32> = {
-        let mut active = ACTIVE_MPX_MASTERS.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *active)
-    };
-    if ids.is_empty() {
-        return;
-    }
-    if let (Ok(display), Ok(xi2)) = (Display::open(), xinput2::XInput2::open()) {
-        unsafe {
-            for id in ids {
-                remove_mpx_master(&display, &xi2, id);
-            }
-            (display.x.XSync)(display.raw, 0);
-        }
-    }
-}
-
-/// Remove stale `iroh-view-*` MPX master devices left behind by dead processes.
-pub fn cleanup_stale_mpx_masters() {
-    if let (Ok(display), Ok(xi2)) = (Display::open(), xinput2::XInput2::open()) {
-        cleanup_stale_mpx_masters_on(&display, &xi2);
-    }
-}
-
-fn cleanup_stale_mpx_masters_on(display: &Display, xi2: &xinput2::XInput2) {
-    unsafe {
-        let mut count = 0;
-        let devs = (xi2.XIQueryDevice)(display.raw, xinput2::XIAllDevices, &mut count);
-        if devs.is_null() {
-            return;
-        }
-        let mut stale = Vec::new();
-        for dev in std::slice::from_raw_parts(devs, count.max(0) as usize) {
-            if dev._use == xinput2::XIMasterPointer && !dev.name.is_null() {
-                let name = CStr::from_ptr(dev.name).to_string_lossy();
-                if is_stale_mpx_master(&name, dev.deviceid) {
-                    stale.push(dev.deviceid);
-                }
-            }
-        }
-        (xi2.XIFreeDeviceInfo)(devs);
-        if !stale.is_empty() {
-            for id in stale {
-                remove_mpx_master(display, xi2, id);
-            }
-            (display.x.XSync)(display.raw, 0);
-        }
-    }
+fn is_reusable_mpx_master_name(name: &str) -> bool {
+    name == "iroh-view pointer"
+        || (name.starts_with("iroh-view-") && name.ends_with(" pointer"))
 }
 
 struct MpxDevice {
@@ -1187,7 +1102,73 @@ struct MpxDevice {
 }
 
 impl MpxDevice {
-    fn create(display: &Display) -> Result<Self> {
+    fn find_existing(display: &Display, xi2: &xinput2::XInput2) -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            let mut count = 0;
+            let devs = (xi2.XIQueryDevice)(display.raw, xinput2::XIAllDevices, &mut count);
+            if devs.is_null() {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts(devs, count.max(0) as usize);
+
+            // Prefer the canonical `"iroh-view pointer"` master, falling back to any
+            // legacy `"iroh-view-* pointer"` master that still has attached XTEST slaves.
+            let mut candidates: Vec<(bool, i32, i32)> = Vec::new();
+            for dev in slice {
+                if dev._use == xinput2::XIMasterPointer
+                    && dev.enabled != 0
+                    && !dev.name.is_null()
+                {
+                    let name = CStr::from_ptr(dev.name).to_string_lossy();
+                    if is_reusable_mpx_master_name(&name) {
+                        let preferred = name == "iroh-view pointer";
+                        candidates.push((preferred, dev.deviceid, dev.attachment));
+                    }
+                }
+            }
+            candidates.sort_by_key(|(preferred, _, _)| !*preferred);
+
+            let mut found = None;
+            for (_, mp, mk) in candidates {
+                let mut sp = None;
+                let mut sk = None;
+                for dev in slice {
+                    let name = if dev.name.is_null() {
+                        std::borrow::Cow::Borrowed("")
+                    } else {
+                        CStr::from_ptr(dev.name).to_string_lossy()
+                    };
+                    if dev._use == xinput2::XISlavePointer
+                        && dev.attachment == mp
+                        && (name.contains("XTEST") || sp.is_none())
+                    {
+                        sp = Some(dev.deviceid);
+                    } else if dev._use == xinput2::XISlaveKeyboard
+                        && dev.attachment == mk
+                        && (name.contains("XTEST") || sk.is_none())
+                    {
+                        sk = Some(dev.deviceid);
+                    }
+                }
+                if let (Some(sp), Some(sk)) = (sp, sk) {
+                    found = Some((mp, mk, sp, sk));
+                    break;
+                }
+            }
+            (xi2.XIFreeDeviceInfo)(devs);
+            found
+        }
+    }
+
+    /// Acquire or lazily create a single session-persistent MPX master pair (`iroh-view`).
+    ///
+    /// We intentionally reuse one persistent master pair and NEVER call
+    /// `XIChangeHierarchy(XIRemoveMaster)`. Removing an MPX master deletes both the master
+    /// pointer and its child XTEST slave in the same `XI_HierarchyChanged` event, which
+    /// triggers a double-free in Qt 6's `QXcbConnection::xi2SetupDevices()` (QTBUG-146876)
+    /// and segfaults every running Qt 6 XCB application on the desktop (e.g. Konsole, kmux).
+    fn acquire(display: &Display) -> Result<Self> {
+        let _guard = MPX_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let xi2 = xinput2::XInput2::open()?;
         let xi1 = xinput::XInput::open()?;
         unsafe {
@@ -1197,83 +1178,31 @@ impl MpxDevice {
                 status == xlib::Success as i32 && major >= 2,
                 "XInput2 >= 2.0 unavailable"
             );
-            cleanup_stale_mpx_masters_on(display, &xi2);
 
-            let base = format!(
-                "{MPX_NAME_PREFIX}{}-{}",
-                std::process::id(),
-                MPX_COUNTER.fetch_add(1, Ordering::Relaxed)
-            );
-            let name_c = CString::new(base.as_str())?;
-            let mut change = xinput2::XIAnyHierarchyChangeInfo::default();
-            let add = &mut *change.add();
-            add._type = xinput2::XIAddMaster;
-            add.name = name_c.as_ptr().cast_mut();
-            add.send_core = 1;
-            add.enable = 1;
-            let status = (xi2.XIChangeHierarchy)(display.raw, &mut change, 1);
-            (display.x.XSync)(display.raw, 0);
-            ensure!(
-                status == 0,
-                "XIChangeHierarchy(XIAddMaster) failed with status {status}"
-            );
-
-            let expected_ptr = format!("{base} pointer");
-            let expected_kbd = format!("{base} keyboard");
-            let mut count = 0;
-            let devs = (xi2.XIQueryDevice)(display.raw, xinput2::XIAllDevices, &mut count);
-            ensure!(!devs.is_null(), "XIQueryDevice returned null");
-            let slice = std::slice::from_raw_parts(devs, count.max(0) as usize);
-
-            let mut master_pointer_id = None;
-            let mut master_keyboard_id = None;
-            for dev in slice {
-                if dev.name.is_null() {
-                    continue;
-                }
-                let name = CStr::from_ptr(dev.name).to_string_lossy();
-                if dev._use == xinput2::XIMasterPointer && name == expected_ptr {
-                    master_pointer_id = Some(dev.deviceid);
-                } else if dev._use == xinput2::XIMasterKeyboard && name == expected_kbd {
-                    master_keyboard_id = Some(dev.deviceid);
-                }
-            }
-
-            let mut slave_pointer_id = None;
-            let mut slave_keyboard_id = None;
-            if let (Some(mp), Some(mk)) = (master_pointer_id, master_keyboard_id) {
-                for dev in slice {
-                    let name = if dev.name.is_null() {
-                        std::borrow::Cow::Borrowed("")
-                    } else {
-                        CStr::from_ptr(dev.name).to_string_lossy()
-                    };
-                    if dev._use == xinput2::XISlavePointer && dev.attachment == mp {
-                        if name.contains("XTEST") || slave_pointer_id.is_none() {
-                            slave_pointer_id = Some(dev.deviceid);
-                        }
-                    } else if dev._use == xinput2::XISlaveKeyboard && dev.attachment == mk
-                        && (name.contains("XTEST") || slave_keyboard_id.is_none())
-                    {
-                        slave_keyboard_id = Some(dev.deviceid);
-                    }
-                }
-            }
-            (xi2.XIFreeDeviceInfo)(devs);
-
-            let (Some(mp), Some(mk), Some(sp), Some(sk)) = (
-                master_pointer_id,
-                master_keyboard_id,
-                slave_pointer_id,
-                slave_keyboard_id,
-            ) else {
-                if let Some(mp) = master_pointer_id {
-                    remove_mpx_master(display, &xi2, mp);
-                    (display.x.XSync)(display.raw, 0);
-                }
-                bail!("failed to discover XTEST slave devices for new MPX master {base}");
+            let ids = if let Some(existing) = Self::find_existing(display, &xi2) {
+                existing
+            } else {
+                let name_c = CString::new(MPX_MASTER_BASE)?;
+                let mut change = xinput2::XIAnyHierarchyChangeInfo::default();
+                let add = &mut *change.add();
+                add._type = xinput2::XIAddMaster;
+                add.name = name_c.as_ptr().cast_mut();
+                add.send_core = 1;
+                add.enable = 1;
+                let status = (xi2.XIChangeHierarchy)(display.raw, &mut change, 1);
+                (display.x.XSync)(display.raw, 0);
+                ensure!(
+                    status == 0,
+                    "XIChangeHierarchy(XIAddMaster) failed with status {status}"
+                );
+                Self::find_existing(display, &xi2).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "failed to discover XTEST slave devices for new MPX master {MPX_MASTER_BASE}"
+                    )
+                })?
             };
 
+            let (mp, mk, sp, sk) = ids;
             let slave_pointer = (xi1.XOpenDevice)(display.raw, sp as libc::c_ulong);
             let slave_keyboard = (xi1.XOpenDevice)(display.raw, sk as libc::c_ulong);
             if slave_pointer.is_null() || slave_keyboard.is_null() {
@@ -1283,15 +1212,8 @@ impl MpxDevice {
                 if !slave_keyboard.is_null() {
                     (xi1.XCloseDevice)(display.raw, slave_keyboard);
                 }
-                remove_mpx_master(display, &xi2, mp);
-                (display.x.XSync)(display.raw, 0);
                 bail!("XOpenDevice failed for MPX XTEST slaves ({sp}, {sk})");
             }
-
-            ACTIVE_MPX_MASTERS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(mp);
 
             Ok(Self {
                 xi2,
@@ -1304,9 +1226,31 @@ impl MpxDevice {
         }
     }
 
-    fn destroy(&mut self, display: &Display) {
+    /// Release client-side XDevice handles, clear MPX keyboard focus, and park the idle
+    /// pointer at the bottom-right corner without calling `XIRemoveMaster` (QTBUG-146876).
+    fn release(&mut self, display: &Display, test: &xtest::Xf86vmode) {
         unsafe {
+            if self.master_keyboard_id > 0 {
+                let _ = (self.xi2.XISetFocus)(
+                    display.raw,
+                    self.master_keyboard_id,
+                    0,
+                    xlib::CurrentTime,
+                );
+            }
             if !self.slave_pointer.is_null() {
+                let w = (display.x.XDisplayWidth)(display.raw, display.screen).max(1) - 1;
+                let h = (display.x.XDisplayHeight)(display.raw, display.screen).max(1) - 1;
+                let mut axes = [w, h];
+                (test.XTestFakeDeviceMotionEvent)(
+                    display.raw,
+                    self.slave_pointer,
+                    0,
+                    0,
+                    axes.as_mut_ptr(),
+                    2,
+                    0,
+                );
                 (self.xi1.XCloseDevice)(display.raw, self.slave_pointer);
                 self.slave_pointer = ptr::null_mut();
             }
@@ -1314,16 +1258,7 @@ impl MpxDevice {
                 (self.xi1.XCloseDevice)(display.raw, self.slave_keyboard);
                 self.slave_keyboard = ptr::null_mut();
             }
-            if self.master_pointer_id > 0 {
-                let id = self.master_pointer_id;
-                self.master_pointer_id = 0;
-                remove_mpx_master(display, &self.xi2, id);
-                (display.x.XSync)(display.raw, 0);
-                ACTIVE_MPX_MASTERS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|&active| active != id);
-            }
+            (display.x.XSync)(display.raw, 0);
         }
     }
 }
@@ -1362,10 +1297,10 @@ impl InputSink {
         let display = Display::open_named(display_name)?;
         let test = xtest::Xf86vmode::open()?;
         let mpx = if isolated {
-            match MpxDevice::create(&display) {
+            match MpxDevice::acquire(&display) {
                 Ok(dev) => {
                     eprintln!(
-                        "Local isolated MPX input active (master pointer {}, master keyboard {})",
+                        "Local isolated MPX input active (reusable master pointer {}, master keyboard {})",
                         dev.master_pointer_id, dev.master_keyboard_id
                     );
                     Some(dev)
@@ -1620,7 +1555,7 @@ impl Drop for InputSink {
     fn drop(&mut self) {
         self.apply(&Input::ReleaseAll, &[]);
         if let Some(mut mpx) = self.mpx.take() {
-            mpx.destroy(&self.display);
+            mpx.release(&self.display, &self.test);
         }
     }
 }
@@ -2258,11 +2193,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_mpx_pid_handles_current_and_legacy_names() {
-        assert_eq!(parse_mpx_pid("iroh-view-12345-1 pointer"), Some(12345));
-        assert_eq!(parse_mpx_pid("iroh-view-999 pointer"), Some(999));
-        assert_eq!(parse_mpx_pid("Virtual core pointer"), None);
-        assert_eq!(parse_mpx_pid("iroh-view-bad pointer"), None);
+    fn reusable_mpx_master_name_matches_canonical_and_legacy_masters() {
+        assert!(is_reusable_mpx_master_name("iroh-view pointer"));
+        assert!(is_reusable_mpx_master_name("iroh-view-12345-1 pointer"));
+        assert!(is_reusable_mpx_master_name("iroh-view-999 pointer"));
+        assert!(!is_reusable_mpx_master_name("Virtual core pointer"));
+        assert!(!is_reusable_mpx_master_name("iroh-view keyboard"));
     }
 
     #[test]
@@ -2273,26 +2209,6 @@ mod tests {
             return;
         };
         let observer = Display::open_named(Some(&xvfb.display)).unwrap();
-
-        // Plant a stale iroh-view-* master from a dead PID to verify startup cleanup.
-        let xi2 = xinput2::XInput2::open().unwrap();
-        unsafe {
-            let stale_name = CString::new("iroh-view-99999999").unwrap();
-            let mut change = xinput2::XIAnyHierarchyChangeInfo::default();
-            let add = &mut *change.add();
-            add._type = xinput2::XIAddMaster;
-            add.name = stale_name.as_ptr().cast_mut();
-            add.send_core = 1;
-            add.enable = 1;
-            assert_eq!((xi2.XIChangeHierarchy)(observer.raw, &mut change, 1), 0);
-            (observer.x.XSync)(observer.raw, 0);
-        }
-        assert!(
-            list_mpx_master_names(&observer)
-                .iter()
-                .any(|n| n.starts_with("iroh-view-99999999")),
-            "stale master should exist before InputSink startup"
-        );
 
         let target_win = create_test_window(&observer, 50, 50, 300, 200, "TargetApp");
         let viewer_win = create_test_window(&observer, 450, 50, 300, 200, "IrohView");
@@ -2328,15 +2244,14 @@ mod tests {
         };
 
         let mut sink = InputSink::new_on_display(Some(&xvfb.display), true).unwrap();
+        let first_ids = sink
+            .mpx_master_ids()
+            .expect("MPX master pair should be created on Xvfb");
         assert!(
-            sink.mpx_master_ids().is_some(),
-            "MPX master pair should be created on Xvfb"
-        );
-        assert!(
-            !list_mpx_master_names(&observer)
+            list_mpx_master_names(&observer)
                 .iter()
-                .any(|n| n.starts_with("iroh-view-99999999")),
-            "stale iroh-view-* master should be cleaned up on startup"
+                .any(|n| n == "iroh-view pointer"),
+            "canonical reusable iroh-view master should be created"
         );
 
         // Send motion, click, and key press to target window via isolated MPX.
@@ -2510,14 +2425,104 @@ mod tests {
         assert_eq!(observer.resolve_client_window(target_win).unwrap(), target_win);
         assert!(observer.resolve_client_window(viewer_win).is_err());
 
-        // Drop sink and verify MPX master is completely removed.
+        // Drop sink: persistent master stays registered (avoiding QTBUG-146876 XIRemoveMaster crash),
+        // keyboard focus is cleared, and a subsequent sink reuses the exact same master IDs.
         drop(sink);
-        assert!(
-            !list_mpx_master_names(&observer)
-                .iter()
-                .any(|n| n.starts_with(MPX_NAME_PREFIX)),
-            "InputSink::drop must remove iroh-view-* MPX master device"
+        let names = list_mpx_master_names(&observer);
+        assert_eq!(
+            names.iter().filter(|n| n.as_str() == "iroh-view pointer").count(),
+            1,
+            "persistent iroh-view master should remain for reuse"
         );
+        let sink2 = InputSink::new_on_display(Some(&xvfb.display), true).unwrap();
+        assert_eq!(
+            sink2.mpx_master_ids(),
+            Some(first_ids),
+            "subsequent InputSink must reuse existing MPX master without hierarchy changes"
+        );
+        drop(sink2);
+    }
+
+    #[test]
+    fn mpx_lifecycle_does_not_crash_qt6_clients_on_xvfb() {
+        init().unwrap();
+        if !std::path::Path::new("/usr/bin/konsole").exists() {
+            return;
+        }
+        let Some(xvfb) = spawn_xvfb() else {
+            return;
+        };
+        let mut konsole = Command::new("/usr/bin/konsole")
+            .arg("--nofork")
+            .env("DISPLAY", &xvfb.display)
+            .env("QT_QPA_PLATFORM", "xcb")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn konsole");
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(
+            konsole.try_wait().unwrap().is_none(),
+            "konsole failed to start on Xvfb"
+        );
+        let mut guard = ChildGuard(konsole);
+
+        let observer = Display::open_named(Some(&xvfb.display)).unwrap();
+        let target_win = create_test_window(&observer, 50, 50, 300, 200, "TargetApp");
+        let source = Source {
+            id: target_win,
+            title: "Target".into(),
+            app: "TargetApp".into(),
+            kind: "window".into(),
+            x: 50,
+            y: 50,
+            width: 300,
+            height: 200,
+            parent: None,
+        };
+
+        // Run two full open -> input -> close cycles; Qt 6 must survive both without SIGSEGV.
+        for cycle in 0..2 {
+            let mut sink = InputSink::new_on_display(Some(&xvfb.display), true).unwrap();
+            assert!(sink.mpx_master_ids().is_some());
+            sink.apply(
+                &Input::Motion {
+                    source: target_win,
+                    x: 80,
+                    y: 60,
+                },
+                std::slice::from_ref(&source),
+            );
+            sink.apply(
+                &Input::Button {
+                    source: target_win,
+                    button: 1,
+                    down: true,
+                },
+                std::slice::from_ref(&source),
+            );
+            sink.apply(
+                &Input::Button {
+                    source: target_win,
+                    button: 1,
+                    down: false,
+                },
+                std::slice::from_ref(&source),
+            );
+            drop(sink);
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                guard.0.try_wait().unwrap().is_none(),
+                "Qt 6 client (konsole) crashed on MPX cycle {cycle}"
+            );
+        }
     }
 
     #[test]

@@ -90,7 +90,6 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
     };
     let display_name = display.name();
     drop(display);
-    x11::cleanup_stale_mpx_masters();
     let endpoint = connection::endpoint(no_relay).await?;
     if !no_relay {
         let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.online()).await;
@@ -145,7 +144,6 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
         }
     }
     endpoint.close().await;
-    x11::cleanup_active_mpx_masters();
     Ok(())
 }
 

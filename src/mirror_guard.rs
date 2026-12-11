@@ -213,25 +213,22 @@ impl MaskRegions {
 
     /// Compute centered badge placements strictly inside exposed unoccluded fill rectangles so
     /// badges never spill over opaque windows stacked above the viewer.
-    pub fn badge_placements(&self) -> Vec<BadgePlacement> {
+    pub fn badge_placements(&self, ui_scale: u32) -> Vec<BadgePlacement> {
+        let s = ui_scale.clamp(1, 4);
+        let (full_w, full_h) = crate::overlay::badge_full_size(s);
+        let (compact_w, compact_h) = crate::overlay::badge_compact_size(s);
+        let pad_full = 16 * s;
+        let pad_compact = 12 * s;
         let mut out = Vec::new();
         for rect in &self.fills {
-            let (kind, bw, bh) = if rect.width >= crate::overlay::BADGE_FULL_W + 16
-                && rect.height >= crate::overlay::BADGE_FULL_H + 16
+            let (kind, bw, bh) = if rect.width >= full_w + pad_full
+                && rect.height >= full_h + pad_full
             {
-                (
-                    BadgeKind::Full,
-                    crate::overlay::BADGE_FULL_W,
-                    crate::overlay::BADGE_FULL_H,
-                )
-            } else if rect.width >= crate::overlay::BADGE_COMPACT_W + 12
-                && rect.height >= crate::overlay::BADGE_COMPACT_H + 12
+                (BadgeKind::Full, full_w, full_h)
+            } else if rect.width >= compact_w + pad_compact
+                && rect.height >= compact_h + pad_compact
             {
-                (
-                    BadgeKind::Compact,
-                    crate::overlay::BADGE_COMPACT_W,
-                    crate::overlay::BADGE_COMPACT_H,
-                )
+                (BadgeKind::Compact, compact_w, compact_h)
             } else {
                 continue;
             };
@@ -272,15 +269,26 @@ fn subtract_from_list(rects: &mut Vec<Rect>, cut: Rect) {
 ///
 /// Windows stacked above a viewer with `occludes_below == true` punch holes out of the viewer mask
 /// so normal windows placed on top of the viewer remain fully visible in the captured stream.
+#[cfg(test)]
 pub fn compute_visible_masks(
     capture: Rect,
     stack_bottom_to_top: &[(Rect, bool, bool)],
 ) -> MaskRegions {
+    compute_visible_masks_with_scale(capture, stack_bottom_to_top, 1)
+}
+
+pub fn compute_visible_masks_with_scale(
+    capture: Rect,
+    stack_bottom_to_top: &[(Rect, bool, bool)],
+    ui_scale: u32,
+) -> MaskRegions {
     // Clip to the even encode dimensions used by Capture/Encoder.
-    let clamped_capture = match Rect::new(capture.x, capture.y, capture.width & !1, capture.height & !1) {
-        Some(r) => r,
-        None => return MaskRegions::default(),
-    };
+    let clamped_capture =
+        match Rect::new(capture.x, capture.y, capture.width & !1, capture.height & !1) {
+            Some(r) => r,
+            None => return MaskRegions::default(),
+        };
+    let border_px = MASK_BORDER_PX * ui_scale.clamp(1, 4);
     let mut fills: Vec<Rect> = Vec::new();
     let mut borders: Vec<Rect> = Vec::new();
 
@@ -295,7 +303,7 @@ pub fn compute_visible_masks(
             // Compute border strips on the viewer's full root rect, then clip to `clamped_capture`
             // so borders only appear on true outer window edges, not on monitor-clip edges.
             for strip in window_rect
-                .border_strips(MASK_BORDER_PX)
+                .border_strips(border_px)
                 .into_iter()
                 .flatten()
             {
@@ -332,29 +340,44 @@ pub fn is_iroh_view_wm_class(bytes: &[u8]) -> bool {
         .is_some_and(|class| class == "IrohView")
 }
 
-/// Paint `masks` into a 32-bit BGRA CPU frame buffer (`stride` bytes per row): diagonal slate
-/// hatching across exposed viewer areas, outer border strips, and centered `MIRROR GUARD` badges.
+/// Paint `masks` into a 32-bit BGRA CPU frame buffer (`stride` bytes per row): DPI-scaled
+/// diagonal slate hatching across exposed viewer areas, outer border strips, and centered
+/// `MIRROR GUARD` badges.
 pub fn apply_bgra_masks(
     buf: &mut [u8],
     stride: usize,
     width: u32,
     height: u32,
     masks: &MaskRegions,
+    ui_scale: u32,
 ) {
     if masks.is_empty() {
         return;
     }
-    fill_bgra_hatch_rects(buf, stride, width, height, &masks.fills);
+    let s = ui_scale.clamp(1, 4);
+    fill_bgra_hatch_rects(buf, stride, width, height, &masks.fills, s);
     fill_bgra_rects(buf, stride, width, height, &masks.borders, MASK_BORDER_BGRA);
 
-    static FULL_BADGE: OnceLock<Vec<u8>> = OnceLock::new();
-    static COMPACT_BADGE: OnceLock<Vec<u8>> = OnceLock::new();
-    for placement in masks.badge_placements() {
+    static FULL_BADGES: [OnceLock<Vec<u8>>; 4] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    static COMPACT_BADGES: [OnceLock<Vec<u8>>; 4] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    let idx = (s - 1) as usize;
+    for placement in masks.badge_placements(s) {
         let badge = match placement.kind {
-            BadgeKind::Full => FULL_BADGE.get_or_init(crate::overlay::render_mirror_badge_full_bgra),
-            BadgeKind::Compact => {
-                COMPACT_BADGE.get_or_init(crate::overlay::render_mirror_badge_compact_bgra)
+            BadgeKind::Full => {
+                FULL_BADGES[idx].get_or_init(|| crate::overlay::render_mirror_badge_full_bgra(s))
             }
+            BadgeKind::Compact => COMPACT_BADGES[idx]
+                .get_or_init(|| crate::overlay::render_mirror_badge_compact_bgra(s)),
         };
         crate::overlay::blit_bgra(
             buf,
@@ -376,6 +399,7 @@ fn fill_bgra_hatch_rects(
     width: u32,
     height: u32,
     rects: &[Rect],
+    ui_scale: u32,
 ) {
     let max_x = width as i64;
     let max_y = height as i64;
@@ -394,7 +418,7 @@ fn fill_bgra_hatch_rects(
                 if p + 4 > buf.len() {
                     break;
                 }
-                let rgba = crate::overlay::hatch_color(col, row);
+                let rgba = crate::overlay::hatch_color(col, row, ui_scale);
                 buf[p] = rgba[2];
                 buf[p + 1] = rgba[1];
                 buf[p + 2] = rgba[0];
@@ -443,14 +467,21 @@ fn fill_bgra_rects(
     }
 }
 
-/// Fill an entire BGRA video buffer with the full-frame hall-of-mirrors placeholder card.
-pub fn fill_bgra_placeholder(buf: &mut [u8], stride: usize, width: u32, height: u32) {
+/// Fill an entire BGRA video buffer with the DPI-scaled full-frame hall-of-mirrors placeholder card.
+pub fn fill_bgra_placeholder(
+    buf: &mut [u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+    dpi_scale: f32,
+) {
     crate::overlay::render_full_frame_bgra(
         buf,
         stride,
         width,
         height,
         &crate::overlay::StatusCard::mirror_guard_kms(),
+        dpi_scale,
     );
 }
 
@@ -468,6 +499,7 @@ pub struct X11MirrorGuard {
     conn: RustConnection,
     root: u32,
     capture: Rect,
+    ui_scale: u32,
     atom_net_client_list: u32,
     atom_net_wm_window_opacity: u32,
     viewer_class_cache: HashMap<u32, bool>,
@@ -479,10 +511,18 @@ pub struct X11MirrorGuard {
 
 impl X11MirrorGuard {
     pub fn open(capture: Rect) -> Result<Self> {
-        Self::open_display(None, capture)
+        Self::open_display(None, capture, 1)
     }
 
-    pub fn open_display(display_name: Option<&str>, capture: Rect) -> Result<Self> {
+    pub fn open_with_scale(capture: Rect, ui_scale: u32) -> Result<Self> {
+        Self::open_display(None, capture, ui_scale)
+    }
+
+    pub fn open_display(
+        display_name: Option<&str>,
+        capture: Rect,
+        ui_scale: u32,
+    ) -> Result<Self> {
         let (conn, screen_num) = x11rb::connect(display_name)?;
         let root = conn.setup().roots[screen_num].root;
         let client_list_cookie = conn.intern_atom(false, b"_NET_CLIENT_LIST")?;
@@ -499,6 +539,7 @@ impl X11MirrorGuard {
             conn,
             root,
             capture,
+            ui_scale: ui_scale.clamp(1, 4),
             atom_net_client_list,
             atom_net_wm_window_opacity,
             viewer_class_cache: HashMap::new(),
@@ -725,7 +766,7 @@ impl X11MirrorGuard {
                 (rect, is_viewer, occludes_below)
             })
             .collect();
-        self.cached = compute_visible_masks(self.capture, &stack);
+        self.cached = compute_visible_masks_with_scale(self.capture, &stack, self.ui_scale);
         Ok(())
     }
 
@@ -888,7 +929,7 @@ mod tests {
         let rect = Rect::new(10, 12, 20, 16).unwrap();
         let masks = compute_visible_masks(Rect::new(0, 0, w, h).unwrap(), &[(rect, true, false)]);
 
-        apply_bgra_masks(&mut buf, stride, w, h, &masks);
+        apply_bgra_masks(&mut buf, stride, w, h, &masks, 1);
 
         let pixel = |x: usize, y: usize| -> [u8; 4] {
             let p = y * stride + x * 4;
@@ -901,8 +942,30 @@ mod tests {
         assert_eq!(pixel(10, 12), MASK_BORDER_BGRA);
         assert_eq!(pixel(29, 27), MASK_BORDER_BGRA);
         // Interior fill uses diagonal hatch color at (20, 20)
-        let hatch = crate::overlay::hatch_color(20, 20);
+        let hatch = crate::overlay::hatch_color(20, 20, 1);
         assert_eq!(pixel(20, 20), [hatch[2], hatch[1], hatch[0], hatch[3]]);
+    }
+
+    #[test]
+    fn hidpi_xft_dpi_parsing_and_scaled_mask_badges() {
+        assert_eq!(
+            crate::x11::parse_xft_dpi("! comment\nXft.dpi:\t192\nXcursor.size: 48\n"),
+            Some(192.0)
+        );
+        assert_eq!(crate::x11::parse_xft_dpi("xft.dpi: 144.5"), Some(144.5));
+        assert_eq!(crate::x11::parse_xft_dpi("*dpi: 288"), Some(288.0));
+        assert_eq!(crate::x11::parse_xft_dpi("Xft.dpi: bogus"), None);
+        assert_eq!(crate::x11::parse_xft_dpi(""), None);
+
+        // At 2x HiDPI, a 4K viewer (800x400) gets a 640x192 full badge and 4px outer border.
+        let screen = Rect::new(0, 0, 3840, 2160).unwrap();
+        let viewer = Rect::new(200, 200, 800, 400).unwrap();
+        let masked_2x = compute_visible_masks_with_scale(screen, &[(viewer, true, false)], 2);
+        assert_eq!(masked_2x.borders[0].height, 4);
+        let badges = masked_2x.badge_placements(2);
+        assert_eq!(badges.len(), 1);
+        assert_eq!(badges[0].kind, BadgeKind::Full);
+        assert_eq!((badges[0].width, badges[0].height), (640, 192));
     }
 
     #[test]
@@ -1010,7 +1073,7 @@ mod tests {
         conn.get_input_focus().unwrap().reply().unwrap();
 
         let capture_rect = Rect::new(0, 0, 640, 480).unwrap();
-        let mut guard = X11MirrorGuard::open_display(Some(&disp), capture_rect).unwrap();
+        let mut guard = X11MirrorGuard::open_display(Some(&disp), capture_rect, 1).unwrap();
         let masks = guard.masks().clone();
         assert!(!masks.is_empty(), "viewer window should be masked");
         assert_eq!(guard.take_transition(), Some(true));
@@ -1023,7 +1086,7 @@ mod tests {
             .unwrap();
         let mut cpu_buf = raw.data.clone();
         let stride = 640 * 4;
-        apply_bgra_masks(&mut cpu_buf, stride, 640, 480, &masks);
+        apply_bgra_masks(&mut cpu_buf, stride, 640, 480, &masks, 1);
 
         let rgb_at = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
             let p = y * stride + x * 4;
@@ -1033,7 +1096,7 @@ mod tests {
         assert_eq!(rgb_at(&cpu_buf, 20, 20), [0xff, 0x00, 0x00]);
         // Viewer outer border & interior masked (diagonal hatch, NOT green!)
         assert_eq!(rgb_at(&cpu_buf, 100, 80), [0x3a, 0x3d, 0x4d]);
-        let expected_hatch = crate::overlay::hatch_color(150, 150);
+        let expected_hatch = crate::overlay::hatch_color(150, 150, 1);
         assert_eq!(
             rgb_at(&cpu_buf, 150, 150),
             [expected_hatch[0], expected_hatch[1], expected_hatch[2]]
@@ -1084,7 +1147,7 @@ mod tests {
             0,
             0,
             depth,
-            &crate::overlay::render_hatch_tile_bgra(),
+            &crate::overlay::render_hatch_tile_bgra(1),
         )
         .unwrap()
         .check()
@@ -1152,11 +1215,11 @@ mod tests {
         let moved = guard.masks().clone();
         assert_eq!(moved.fills, vec![Rect::new(380, 260, 200, 150).unwrap()]);
         // Unoccluded 200x150 viewer qualifies for a centered compact MIRROR GUARD badge!
-        let badges = moved.badge_placements();
+        let badges = moved.badge_placements(1);
         assert_eq!(badges.len(), 1);
         assert_eq!(badges[0].kind, BadgeKind::Compact);
         let mut badge_buf = raw.data.clone();
-        apply_bgra_masks(&mut badge_buf, stride, 640, 480, &moved);
+        apply_bgra_masks(&mut badge_buf, stride, 640, 480, &moved, 1);
         let has_badge_text = (260..410usize).any(|y| {
             (380..580usize).any(|x| rgb_at(&badge_buf, x, y) == [0xec, 0xee, 0xf5])
         });
@@ -1322,6 +1385,24 @@ mod tests {
             crate::protocol::StreamStatus::ScreenLocked {
                 locker: "i3lock".into(),
             }
+        );
+
+        // 7) Verify live X11 RESOURCE_MANAGER Xft.dpi HiDPI detection.
+        conn.change_property8(
+            PropMode::REPLACE,
+            root,
+            AtomEnum::RESOURCE_MANAGER,
+            AtomEnum::STRING,
+            b"Xft.dpi:\t192\n",
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
+        let detected = xdisplay.dpi_scale_for_rect(0, 0, 640, 480);
+        assert!(
+            (detected - 2.0).abs() < 0.01,
+            "expected 2.0x scale from Xft.dpi=192, got {detected}"
         );
     }
 }

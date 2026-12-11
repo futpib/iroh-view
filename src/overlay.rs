@@ -163,22 +163,49 @@ const TEXT_PRIMARY: [u8; 4] = [0xec, 0xee, 0xf5, 0xff];
 const TEXT_SECONDARY: [u8; 4] = [0xb2, 0xb8, 0xc9, 0xff];
 const TEXT_MUTED: [u8; 4] = [0x82, 0x89, 0x9c, 0xff];
 
-/// Dimensions for pre-rendered host-side mirror-guard badges stamped onto GPU/CPU masked rects.
+/// Base (1x @ 96 DPI) dimensions for pre-rendered host-side mirror-guard badges.
 pub const BADGE_FULL_W: u32 = 320;
 pub const BADGE_FULL_H: u32 = 96;
 pub const BADGE_COMPACT_W: u32 = 172;
 pub const BADGE_COMPACT_H: u32 = 44;
 
-/// Dimensions for the repeating 16x16 diagonal hatch tile used on DRI3 GPU pixmaps and CPU fills.
+/// Base (1x @ 96 DPI) repeating diagonal hatch tile size.
 pub const HATCH_TILE_SIZE: u32 = 16;
 
-/// Generate the 16x16 BGRA diagonal hatch tile (matching `fill_hatch_bgra`).
-pub fn render_hatch_tile_bgra() -> Vec<u8> {
-    let w = HATCH_TILE_SIZE as usize;
+/// Quantize a floating-point DPI scale factor into a crisp integer pixel multiplier (1..=4).
+#[inline]
+pub fn quantize_scale(dpi_scale: f32) -> u32 {
+    if !dpi_scale.is_finite() {
+        return 1;
+    }
+    dpi_scale.round().clamp(1.0, 4.0) as u32
+}
+
+#[inline]
+pub fn badge_full_size(scale: u32) -> (u32, u32) {
+    let s = scale.clamp(1, 4);
+    (BADGE_FULL_W * s, BADGE_FULL_H * s)
+}
+
+#[inline]
+pub fn badge_compact_size(scale: u32) -> (u32, u32) {
+    let s = scale.clamp(1, 4);
+    (BADGE_COMPACT_W * s, BADGE_COMPACT_H * s)
+}
+
+#[inline]
+pub fn hatch_tile_size(scale: u32) -> u32 {
+    HATCH_TILE_SIZE * scale.clamp(1, 4)
+}
+
+/// Generate the repeating BGRA diagonal hatch tile scaled by `scale` (1..=4).
+pub fn render_hatch_tile_bgra(scale: u32) -> Vec<u8> {
+    let s = scale.clamp(1, 4);
+    let w = (HATCH_TILE_SIZE * s) as usize;
     let mut out = vec![0u8; w * w * 4];
     for y in 0..w {
         for x in 0..w {
-            let rgba = hatch_color(x, y);
+            let rgba = hatch_color(x, y, s);
             let p = (y * w + x) * 4;
             out[p] = rgba[2];
             out[p + 1] = rgba[1];
@@ -190,42 +217,54 @@ pub fn render_hatch_tile_bgra() -> Vec<u8> {
 }
 
 #[inline]
-pub const fn hatch_color(x: usize, y: usize) -> [u8; 4] {
-    if (x + y) % 16 < 3 {
+pub const fn hatch_color(x: usize, y: usize, scale: u32) -> [u8; 4] {
+    let s = if scale < 1 {
+        1
+    } else if scale > 4 {
+        4
+    } else {
+        scale
+    } as usize;
+    if (x + y) % (16 * s) < (3 * s) {
         BG_STRIPE
     } else {
         BG_DARK
     }
 }
 
-/// Render a full-canvas status card into an RGBA8 buffer (`width * height * 4` bytes).
-/// If `transparent_backdrop` is true (e.g., stalled badge over a frozen video frame), only the
-/// centered card is opaque and the surrounding pixels are transparent (`alpha = 0`).
+/// Render a full-canvas status card into an RGBA8 buffer (`width * height * 4` bytes), scaled for
+/// `dpi_scale` (1.0 = 96 DPI, 2.0 = 192 DPI, etc.). If `transparent_backdrop` is true (e.g.,
+/// stalled badge over a frozen video frame), surrounding pixels remain transparent (`alpha = 0`).
 pub fn render_card_rgba(
     width: u32,
     height: u32,
     card: &StatusCard,
     transparent_backdrop: bool,
+    dpi_scale: f32,
 ) -> Vec<u8> {
+    let scale = effective_card_scale(width, height, dpi_scale);
     let mut canvas = PixelBuf::new(width as usize, height as usize, false);
     if !transparent_backdrop {
-        canvas.fill_hatch();
+        canvas.fill_hatch(quantize_scale(scale));
     }
-    draw_centered_card(&mut canvas, card, transparent_backdrop);
+    draw_centered_card(&mut canvas, card, transparent_backdrop, scale);
     canvas.data
 }
 
-/// Render a full-frame status card into an existing BGRA buffer (e.g., KMS placeholder).
+/// Render a full-frame status card into an existing BGRA buffer (e.g., KMS placeholder), scaled
+/// for `dpi_scale`.
 pub fn render_full_frame_bgra(
     buf: &mut [u8],
     stride: usize,
     width: u32,
     height: u32,
     card: &StatusCard,
+    dpi_scale: f32,
 ) {
+    let scale = effective_card_scale(width, height, dpi_scale);
     let mut canvas = PixelBuf::new(width as usize, height as usize, true);
-    canvas.fill_hatch();
-    draw_centered_card(&mut canvas, card, false);
+    canvas.fill_hatch(quantize_scale(scale));
+    draw_centered_card(&mut canvas, card, false, scale);
     let row_bytes = width as usize * 4;
     for y in 0..height as usize {
         let src = &canvas.data[y * row_bytes..(y + 1) * row_bytes];
@@ -236,58 +275,90 @@ pub fn render_full_frame_bgra(
     }
 }
 
-/// Render the full (`320x96`) hall-of-mirrors badge in BGRA format for GPU/CPU stamping.
-pub fn render_mirror_badge_full_bgra() -> Vec<u8> {
-    let mut canvas = PixelBuf::new(BADGE_FULL_W as usize, BADGE_FULL_H as usize, true);
-    let w = BADGE_FULL_W as i32;
-    let h = BADGE_FULL_H as i32;
+/// Combine X11 DPI scale with a gentle resolution floor so even EDID-less 4K canvases never show
+/// tiny 8px fonts, while clamping to `1.0..=4.0`.
+fn effective_card_scale(width: u32, height: u32, dpi_scale: f32) -> f32 {
+    let dpi = if dpi_scale.is_finite() {
+        dpi_scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let res_floor = (width as f32 / 1920.0)
+        .min(height as f32 / 1080.0)
+        .clamp(1.0, 2.0);
+    dpi.max(res_floor).clamp(1.0, 4.0)
+}
+
+/// Render the full (`320*s x 96*s`) hall-of-mirrors badge in BGRA format for GPU/CPU stamping.
+pub fn render_mirror_badge_full_bgra(scale: u32) -> Vec<u8> {
+    let s = scale.clamp(1, 4) as i32;
+    let (bw, bh) = badge_full_size(s as u32);
+    let mut canvas = PixelBuf::new(bw as usize, bh as usize, true);
+    let w = bw as i32;
+    let h = bh as i32;
     let accent = Accent::Blue.rgba();
     canvas.fill_rect(0, 0, w, h, CARD_BG);
-    canvas.stroke_rect(0, 0, w, h, 2, CARD_BORDER);
-    canvas.fill_rect(2, 2, w - 4, 3, accent);
+    canvas.stroke_rect(0, 0, w, h, 2 * s, CARD_BORDER);
+    canvas.fill_rect(2 * s, 2 * s, w - 4 * s, 3 * s, accent);
 
-    draw_icon(&mut canvas, Icon::Mirror, 18, 26, 36, accent);
-    let text_x = 68;
-    draw_text(&mut canvas, text_x, 22, "MIRROR GUARD", 2, TEXT_PRIMARY);
+    draw_icon(&mut canvas, Icon::Mirror, 18 * s, 26 * s, 36 * s, accent);
+    let text_x = 68 * s;
     draw_text(
         &mut canvas,
         text_x,
-        48,
+        22 * s,
+        "MIRROR GUARD",
+        2 * s,
+        TEXT_PRIMARY,
+    );
+    draw_text(
+        &mut canvas,
+        text_x,
+        48 * s,
         "Viewer hidden to prevent",
-        1,
+        s,
         TEXT_SECONDARY,
     );
     draw_text(
         &mut canvas,
         text_x,
-        62,
+        62 * s,
         "hall-of-mirrors recursion",
-        1,
+        s,
         TEXT_SECONDARY,
     );
     draw_text(
         &mut canvas,
         text_x,
-        78,
+        78 * s,
         "Pass --no-mirror-guard to disable",
-        1,
+        s,
         TEXT_MUTED,
     );
     canvas.data
 }
 
-/// Render the compact (`172x44`) hall-of-mirrors badge in BGRA format for smaller visible strips.
-pub fn render_mirror_badge_compact_bgra() -> Vec<u8> {
-    let mut canvas = PixelBuf::new(BADGE_COMPACT_W as usize, BADGE_COMPACT_H as usize, true);
-    let w = BADGE_COMPACT_W as i32;
-    let h = BADGE_COMPACT_H as i32;
+/// Render the compact (`172*s x 44*s`) hall-of-mirrors badge in BGRA format for smaller strips.
+pub fn render_mirror_badge_compact_bgra(scale: u32) -> Vec<u8> {
+    let s = scale.clamp(1, 4) as i32;
+    let (bw, bh) = badge_compact_size(s as u32);
+    let mut canvas = PixelBuf::new(bw as usize, bh as usize, true);
+    let w = bw as i32;
+    let h = bh as i32;
     let accent = Accent::Blue.rgba();
     canvas.fill_rect(0, 0, w, h, CARD_BG);
-    canvas.stroke_rect(0, 0, w, h, 1, CARD_BORDER);
-    canvas.fill_rect(1, 1, w - 2, 2, accent);
-    draw_icon(&mut canvas, Icon::Mirror, 10, 10, 24, accent);
-    draw_text(&mut canvas, 42, 13, "MIRROR GUARD", 1, TEXT_PRIMARY);
-    draw_text(&mut canvas, 42, 25, "Viewer hidden", 1, TEXT_MUTED);
+    canvas.stroke_rect(0, 0, w, h, s, CARD_BORDER);
+    canvas.fill_rect(s, s, w - 2 * s, 2 * s, accent);
+    draw_icon(&mut canvas, Icon::Mirror, 10 * s, 10 * s, 24 * s, accent);
+    draw_text(
+        &mut canvas,
+        42 * s,
+        13 * s,
+        "MIRROR GUARD",
+        s,
+        TEXT_PRIMARY,
+    );
+    draw_text(&mut canvas, 42 * s, 25 * s, "Viewer hidden", s, TEXT_MUTED);
     canvas.data
 }
 
@@ -323,57 +394,78 @@ pub fn blit_bgra(
     }
 }
 
-fn draw_centered_card(canvas: &mut PixelBuf, card: &StatusCard, compact_floating: bool) {
+fn draw_centered_card(
+    canvas: &mut PixelBuf,
+    card: &StatusCard,
+    compact_floating: bool,
+    dpi_scale: f32,
+) {
     let cw = canvas.width as i32;
     let ch = canvas.height as i32;
     if cw < 64 || ch < 48 {
         return;
     }
 
-    let scale_title = if cw >= 460 && ch >= 220 { 2 } else { 1 };
-    let scale_sub = 1;
-    let max_card_w = (cw - 32).clamp(160, 620);
-    let max_text_chars = ((max_card_w - 48) / (8 * scale_sub)).max(16) as usize;
+    // Fit scale smoothly so HiDPI cards stay bold and legible on 4K/HiDPI screens while never
+    // overflowing if the user shrinks the viewer window down to a small size.
+    let fit_limit = ((cw as f32 / 460.0).min(ch as f32 / 240.0)).max(0.5);
+    let s = dpi_scale.min(fit_limit).clamp(1.0, 4.0);
+    let px = |base: f32| -> i32 { (base * s).round().max(1.0) as i32 };
 
-    let title_lines = wrap_text(
-        &card.title,
-        ((max_card_w - 48) / (8 * scale_title)).max(10) as usize,
-    );
-    let sub_lines = wrap_text(&card.subtitle, max_text_chars);
-    let hint_lines = wrap_text(&card.hint, max_text_chars);
+    let scale_title = if cw >= px(320.0) && ch >= px(160.0) {
+        (2.0 * s).round().clamp(1.0, 8.0) as i32
+    } else {
+        s.round().clamp(1.0, 4.0) as i32
+    };
+    let scale_sub = s.round().clamp(1.0, 4.0) as i32;
 
-    let icon_size = if ch >= 240 && !compact_floating {
-        44
-    } else if ch >= 150 {
-        32
+    let margin_x = px(20.0);
+    let pad_x = px(32.0);
+    let max_card_w = (cw - margin_x * 2).clamp(160.min(cw - 8), px(640.0));
+    let inner_w = (max_card_w - pad_x * 2).max(64);
+    let max_title_chars = (inner_w / (8 * scale_title)).max(10) as usize;
+    let max_sub_chars = (inner_w / (8 * scale_sub)).max(14) as usize;
+
+    let title_lines = wrap_text(&card.title, max_title_chars);
+    let sub_lines = wrap_text(&card.subtitle, max_sub_chars);
+    let hint_lines = wrap_text(&card.hint, max_sub_chars);
+
+    let icon_size = if ch >= px(220.0) && !compact_floating {
+        px(48.0)
+    } else if ch >= px(140.0) {
+        px(32.0)
     } else {
         0
     };
-    let line_h_title = 8 * scale_title + 6;
-    let line_h_sub = 8 * scale_sub + 5;
+    let line_h_title = 8 * scale_title + px(6.0);
+    let line_h_sub = 8 * scale_sub + px(5.0);
+    let border_t = px(2.0);
+    let accent_h = px(4.0);
 
-    let mut content_h = 20; // top padding + accent bar
+    let mut content_h = px(22.0); // top padding + accent bar
     if icon_size > 0 {
-        content_h += icon_size + 14;
+        content_h += icon_size + px(16.0);
     }
-    content_h += title_lines.len() as i32 * line_h_title + 8;
+    content_h += title_lines.len() as i32 * line_h_title + px(8.0);
     if !sub_lines.is_empty() {
-        content_h += sub_lines.len() as i32 * line_h_sub + 8;
+        content_h += sub_lines.len() as i32 * line_h_sub + px(8.0);
     }
-    if !hint_lines.is_empty() && ch >= 160 {
-        content_h += hint_lines.len() as i32 * line_h_sub + 6;
+    let show_hint = !hint_lines.is_empty() && ch >= px(150.0);
+    if show_hint {
+        content_h += hint_lines.len() as i32 * line_h_sub + px(6.0);
     }
-    content_h += 14; // bottom padding
+    content_h += px(16.0); // bottom padding
 
-    let card_h = content_h.min(ch - 20).max(44);
+    let card_h = content_h.min(ch - px(16.0)).max(44);
     let max_line_px = title_lines
         .iter()
         .map(|l| text_width(l, scale_title))
         .chain(sub_lines.iter().map(|l| text_width(l, scale_sub)))
         .chain(hint_lines.iter().map(|l| text_width(l, scale_sub)))
         .max()
-        .unwrap_or(160);
-    let card_w = (max_line_px + 64).clamp(240.min(max_card_w), max_card_w);
+        .unwrap_or(px(180.0));
+    let min_card_w = px(260.0).min(max_card_w);
+    let card_w = (max_line_px + pad_x * 2).clamp(min_card_w, max_card_w);
 
     let card_x = (cw - card_w) / 2;
     let card_y = (ch - card_h) / 2;
@@ -381,9 +473,10 @@ fn draw_centered_card(canvas: &mut PixelBuf, card: &StatusCard, compact_floating
 
     // Subtle drop shadow when floating over a frozen video frame.
     if compact_floating {
+        let shadow = px(4.0);
         canvas.fill_rect(
-            card_x + 4,
-            card_y + 4,
+            card_x + shadow,
+            card_y + shadow,
             card_w,
             card_h,
             [0x00, 0x00, 0x00, 0x88],
@@ -396,11 +489,17 @@ fn draw_centered_card(canvas: &mut PixelBuf, card: &StatusCard, compact_floating
         CARD_BG
     };
     canvas.fill_rect(card_x, card_y, card_w, card_h, bg);
-    canvas.stroke_rect(card_x, card_y, card_w, card_h, 2, CARD_BORDER);
-    canvas.fill_rect(card_x + 2, card_y + 2, card_w - 4, 4, accent);
+    canvas.stroke_rect(card_x, card_y, card_w, card_h, border_t, CARD_BORDER);
+    canvas.fill_rect(
+        card_x + border_t,
+        card_y + border_t,
+        card_w - border_t * 2,
+        accent_h,
+        accent,
+    );
 
-    let mut y = card_y + 18;
-    if icon_size > 0 && y + icon_size < card_y + card_h - 10 {
+    let mut y = card_y + px(20.0);
+    if icon_size > 0 && y + icon_size < card_y + card_h - px(10.0) {
         draw_icon(
             canvas,
             card.icon,
@@ -409,29 +508,29 @@ fn draw_centered_card(canvas: &mut PixelBuf, card: &StatusCard, compact_floating
             icon_size,
             accent,
         );
-        y += icon_size + 14;
+        y += icon_size + px(16.0);
     }
     for line in &title_lines {
-        if y + 8 * scale_title > card_y + card_h - 8 {
+        if y + 8 * scale_title > card_y + card_h - px(8.0) {
             break;
         }
         let tx = card_x + (card_w - text_width(line, scale_title)) / 2;
         draw_text(canvas, tx, y, line, scale_title, TEXT_PRIMARY);
         y += line_h_title;
     }
-    y += 6;
+    y += px(6.0);
     for line in &sub_lines {
-        if y + 8 * scale_sub > card_y + card_h - 8 {
+        if y + 8 * scale_sub > card_y + card_h - px(8.0) {
             break;
         }
         let tx = card_x + (card_w - text_width(line, scale_sub)) / 2;
         draw_text(canvas, tx, y, line, scale_sub, TEXT_SECONDARY);
         y += line_h_sub;
     }
-    if ch >= 160 {
-        y += 6;
+    if show_hint {
+        y += px(6.0);
         for line in &hint_lines {
-            if y + 8 * scale_sub > card_y + card_h - 8 {
+            if y + 8 * scale_sub > card_y + card_h - px(8.0) {
                 break;
             }
             let tx = card_x + (card_w - text_width(line, scale_sub)) / 2;
@@ -594,10 +693,10 @@ impl PixelBuf {
         }
     }
 
-    fn fill_hatch(&mut self) {
+    fn fill_hatch(&mut self, scale: u32) {
         for y in 0..self.height {
             for x in 0..self.width {
-                self.put_pixel(x as i32, y as i32, hatch_color(x, y));
+                self.put_pixel(x as i32, y as i32, hatch_color(x, y, scale));
             }
         }
     }
@@ -830,32 +929,58 @@ mod tests {
         assert!(StatusCard::from_status(&StreamStatus::Active).is_none());
         for status in &statuses {
             let card = StatusCard::from_status(status).expect("non-active status produces card");
-            let rgba = render_card_rgba(640, 360, &card, false);
+            let rgba = render_card_rgba(640, 360, &card, false, 1.0);
             assert_eq!(rgba.len(), 640 * 360 * 4);
             // Verify bright primary text pixels and accent pixels were actually rendered.
-            let has_text = rgba
-                .chunks_exact(4)
-                .any(|p| p == TEXT_PRIMARY);
-            let has_accent = rgba
-                .chunks_exact(4)
-                .any(|p| p == card.accent.rgba());
+            let has_text = rgba.chunks_exact(4).any(|p| p == TEXT_PRIMARY);
+            let has_accent = rgba.chunks_exact(4).any(|p| p == card.accent.rgba());
             assert!(has_text, "missing text pixels for {status:?}");
             assert!(has_accent, "missing accent pixels for {status:?}");
         }
     }
 
     #[test]
+    fn hidpi_scale_increases_rendered_card_and_badge_pixel_footprint() {
+        let card = StatusCard::from_status(&StreamStatus::WindowMinimized {
+            id: 0x42,
+            title: "Terminal".into(),
+        })
+        .unwrap();
+        let lo = render_card_rgba(1920, 1080, &card, false, 1.0);
+        let hi = render_card_rgba(1920, 1080, &card, false, 2.0);
+        let lo_text = lo.chunks_exact(4).filter(|p| *p == TEXT_PRIMARY).count();
+        let hi_text = hi.chunks_exact(4).filter(|p| *p == TEXT_PRIMARY).count();
+        assert!(
+            hi_text >= lo_text * 3,
+            "2x HiDPI text should have ~4x pixel area (lo={lo_text}, hi={hi_text})"
+        );
+
+        let full_2x = render_mirror_badge_full_bgra(2);
+        assert_eq!(full_2x.len(), (BADGE_FULL_W * 2 * BADGE_FULL_H * 2 * 4) as usize);
+        let compact_3x = render_mirror_badge_compact_bgra(3);
+        assert_eq!(
+            compact_3x.len(),
+            (BADGE_COMPACT_W * 3 * BADGE_COMPACT_H * 3 * 4) as usize
+        );
+    }
+
+    #[test]
     fn mirror_guard_badges_and_hatch_tile_have_expected_pixels() {
-        let full = render_mirror_badge_full_bgra();
+        let full = render_mirror_badge_full_bgra(1);
         assert_eq!(full.len(), (BADGE_FULL_W * BADGE_FULL_H * 4) as usize);
-        let text_bgra = [TEXT_PRIMARY[2], TEXT_PRIMARY[1], TEXT_PRIMARY[0], TEXT_PRIMARY[3]];
+        let text_bgra = [
+            TEXT_PRIMARY[2],
+            TEXT_PRIMARY[1],
+            TEXT_PRIMARY[0],
+            TEXT_PRIMARY[3],
+        ];
         assert!(full.chunks_exact(4).any(|p| p == text_bgra));
 
-        let compact = render_mirror_badge_compact_bgra();
+        let compact = render_mirror_badge_compact_bgra(1);
         assert_eq!(compact.len(), (BADGE_COMPACT_W * BADGE_COMPACT_H * 4) as usize);
         assert!(compact.chunks_exact(4).any(|p| p == text_bgra));
 
-        let tile = render_hatch_tile_bgra();
+        let tile = render_hatch_tile_bgra(1);
         assert_eq!(tile.len(), (HATCH_TILE_SIZE * HATCH_TILE_SIZE * 4) as usize);
         let dark_bgra = [BG_DARK[2], BG_DARK[1], BG_DARK[0], BG_DARK[3]];
         let stripe_bgra = [BG_STRIPE[2], BG_STRIPE[1], BG_STRIPE[0], BG_STRIPE[3]];
@@ -865,7 +990,7 @@ mod tests {
 
     #[test]
     fn transparent_floating_card_keeps_outer_corners_transparent() {
-        let rgba = render_card_rgba(640, 360, &StatusCard::stalled(5), true);
+        let rgba = render_card_rgba(640, 360, &StatusCard::stalled(5), true, 1.0);
         // Top-left corner outside centered card must remain fully transparent.
         assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
         // Center card must contain opaque text pixels.

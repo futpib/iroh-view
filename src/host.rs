@@ -277,6 +277,7 @@ enum CaptureBackend {
         placeholder: Option<ffmpeg_next::frame::Video>,
         width: u32,
         height: u32,
+        dpi_scale: f32,
         source_id: u64,
         source_kind: String,
     },
@@ -310,6 +311,11 @@ impl CaptureBackend {
                 Err(_) => None,
             };
             if let Some(capture) = kms {
+                let dpi_scale = x11::Display::open()
+                    .ok()
+                    .map_or(1.0, |d| {
+                        d.dpi_scale_for_rect(source.x, source.y, source.width, source.height)
+                    });
                 let guard = if mirror_guard {
                     crate::mirror_guard::Rect::new(source.x, source.y, source.width, source.height)
                         .and_then(|rect| crate::mirror_guard::X11MirrorGuard::open(rect).ok())
@@ -322,6 +328,7 @@ impl CaptureBackend {
                     placeholder: None,
                     width: source.width & !1,
                     height: source.height & !1,
+                    dpi_scale,
                     source_id: source.id,
                     source_kind: source.kind.clone(),
                 });
@@ -339,6 +346,7 @@ impl CaptureBackend {
                 placeholder,
                 width,
                 height,
+                dpi_scale,
                 source_id,
                 source_kind,
             } => {
@@ -370,6 +378,7 @@ impl CaptureBackend {
                                 stride,
                                 *width,
                                 *height,
+                                *dpi_scale,
                             );
                             frame
                         });

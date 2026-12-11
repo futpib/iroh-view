@@ -39,6 +39,48 @@ unsafe extern "C" fn ignore_x_error(_: *mut xlib::Display, event: *mut xlib::XEr
     0
 }
 
+pub(crate) fn parse_xft_dpi(resources: &str) -> Option<f32> {
+    for line in resources.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.eq_ignore_ascii_case("xft.dpi") || key.eq_ignore_ascii_case("*dpi") {
+            if let Ok(dpi) = value.trim().parse::<f32>()
+                && dpi.is_finite()
+                && (48.0..=600.0).contains(&dpi)
+            {
+                return Some(dpi);
+            }
+        }
+    }
+    None
+}
+
+fn env_toolkit_scale() -> Option<f32> {
+    for var in ["GDK_SCALE", "QT_SCALE_FACTOR"] {
+        if let Ok(raw) = std::env::var(var)
+            && let Ok(v) = raw.trim().parse::<f32>()
+            && v.is_finite()
+            && v > 0.0
+        {
+            return Some(v);
+        }
+    }
+    if let Ok(raw) = std::env::var("QT_FONT_DPI")
+        && let Ok(dpi) = raw.trim().parse::<f32>()
+        && dpi.is_finite()
+        && (48.0..=600.0).contains(&dpi)
+    {
+        return Some(dpi / 96.0);
+    }
+    None
+}
+
 pub struct Display {
     pub x: xlib::Xlib,
     pub raw: *mut xlib::Display,
@@ -297,6 +339,85 @@ impl Display {
             "more than {MAX_SOURCES} sources selected"
         );
         Ok(selected)
+    }
+
+    /// Detect the UI scale factor (1.0..=4.0, relative to 96 DPI) for a root-space rectangle.
+    ///
+    /// Priority: `IROH_VIEW_SCALE` env override -> X11 `RESOURCE_MANAGER` `Xft.dpi` ->
+    /// `GDK_SCALE`/`QT_SCALE_FACTOR`/`QT_FONT_DPI` -> XRandR physical monitor DPI for the
+    /// monitor containing `(x + w/2, y + h/2)` -> core X11 screen physical DPI -> `1.0`.
+    pub fn dpi_scale_for_rect(&self, x: i32, y: i32, w: u32, h: u32) -> f32 {
+        if let Ok(raw) = std::env::var("IROH_VIEW_SCALE")
+            && let Ok(v) = raw.trim().parse::<f32>()
+            && v.is_finite()
+            && v > 0.0
+        {
+            return v.clamp(1.0, 4.0);
+        }
+        let resources = self.text(self.root(), "RESOURCE_MANAGER");
+        if let Some(dpi) = parse_xft_dpi(&resources) {
+            return (dpi / 96.0).clamp(1.0, 4.0);
+        }
+        if let Some(scale) = env_toolkit_scale() {
+            return scale.clamp(1.0, 4.0);
+        }
+        if let Some(scale) = self.randr_physical_scale(x, y, w, h) {
+            return scale.clamp(1.0, 4.0);
+        }
+        unsafe {
+            let px = (self.x.XDisplayWidth)(self.raw, self.screen);
+            let mm = (self.x.XDisplayWidthMM)(self.raw, self.screen);
+            if px > 0 && mm >= 50 {
+                let dpi = px as f32 * 25.4 / mm as f32;
+                if (60.0..=400.0).contains(&dpi) {
+                    return (dpi / 96.0).clamp(1.0, 4.0);
+                }
+            }
+        }
+        1.0
+    }
+
+    pub fn window_dpi_scale(&self, window: u64) -> f32 {
+        match self.geometry(window) {
+            Ok((x, y, w, h)) => self.dpi_scale_for_rect(x, y, w, h),
+            Err(_) => self.dpi_scale_for_rect(0, 0, 0, 0),
+        }
+    }
+
+    fn randr_physical_scale(&self, x: i32, y: i32, w: u32, h: u32) -> Option<f32> {
+        let cx = i64::from(x) + i64::from(w) / 2;
+        let cy = i64::from(y) + i64::from(h) / 2;
+        unsafe {
+            let randr = xrandr::Xrandr::open().ok()?;
+            let mut count = 0;
+            let monitors = (randr.XRRGetMonitors)(self.raw, self.root(), 1, &mut count);
+            if monitors.is_null() || count <= 0 {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts(monitors, count as usize);
+            let chosen = slice
+                .iter()
+                .find(|m| {
+                    cx >= i64::from(m.x)
+                        && cy >= i64::from(m.y)
+                        && cx < i64::from(m.x) + i64::from(m.width)
+                        && cy < i64::from(m.y) + i64::from(m.height)
+                })
+                .or_else(|| slice.iter().find(|m| m.primary != 0))
+                .or_else(|| slice.first());
+            let scale = chosen.and_then(|m| {
+                if m.mwidth >= 50 && m.mheight >= 50 && m.width > 0 && m.height > 0 {
+                    let dpi_x = m.width as f32 * 25.4 / m.mwidth as f32;
+                    let dpi_y = m.height as f32 * 25.4 / m.mheight as f32;
+                    let dpi = (dpi_x + dpi_y) * 0.5;
+                    (60.0..=400.0).contains(&dpi).then_some(dpi / 96.0)
+                } else {
+                    None
+                }
+            });
+            (randr.XRRFreeMonitors)(monitors);
+            scale
+        }
     }
 
     /// Inspect why a selection currently has no visible video (e.g., minimized/hidden window,
@@ -720,6 +841,7 @@ pub struct Capture {
     gpu: Option<crate::capture_gpu::Capture>,
     cpu_buffer: Option<ffmpeg_next::frame::Video>,
     mirror_guard: Option<crate::mirror_guard::X11MirrorGuard>,
+    ui_scale: u32,
 }
 
 impl Capture {
@@ -790,6 +912,12 @@ impl Capture {
             (shm.XShmAttach)(display.raw, &mut *info);
             (display.x.XSync)(display.raw, 0);
             libc::shmctl(info.shmid, libc::IPC_RMID, ptr::null_mut());
+            let dpi_scale =
+                display.dpi_scale_for_rect(source.x, source.y, source.width, source.height);
+            let res_floor = (source.width as f32 / 1920.0)
+                .min(source.height as f32 / 1080.0)
+                .clamp(1.0, 2.0);
+            let ui_scale = crate::overlay::quantize_scale(dpi_scale.max(res_floor));
             let gpu = if gpu && std::env::var("IROH_VIEW_GPU_CAPTURE").as_deref() != Ok("0") {
                 let (drawable, x, y) = if composite {
                     (pixmap, 0, 0)
@@ -803,6 +931,7 @@ impl Capture {
                     source.width,
                     source.height,
                     attr.depth,
+                    ui_scale,
                 ) {
                     Ok(capture) => Some(capture),
                     Err(e) => {
@@ -815,11 +944,13 @@ impl Capture {
             };
             let mirror_guard = if mirror_guard && pixmap == 0 {
                 crate::mirror_guard::Rect::new(source.x, source.y, source.width, source.height)
-                    .and_then(|rect| match crate::mirror_guard::X11MirrorGuard::open(rect) {
-                        Ok(guard) => Some(guard),
-                        Err(e) => {
-                            eprintln!("Hall-of-mirrors guard unavailable: {e:#}");
-                            None
+                    .and_then(|rect| {
+                        match crate::mirror_guard::X11MirrorGuard::open_with_scale(rect, ui_scale) {
+                            Ok(guard) => Some(guard),
+                            Err(e) => {
+                                eprintln!("Hall-of-mirrors guard unavailable: {e:#}");
+                                None
+                            }
                         }
                     })
             } else {
@@ -836,6 +967,7 @@ impl Capture {
                 gpu,
                 cpu_buffer: None,
                 mirror_guard,
+                ui_scale,
             })
         }
     }
@@ -915,7 +1047,7 @@ impl Capture {
                         .copy_from_slice(&src[row * src_stride..row * src_stride + row_bytes]);
                 }
             }
-            crate::mirror_guard::apply_bgra_masks(dst, stride, w, h, masks);
+            crate::mirror_guard::apply_bgra_masks(dst, stride, w, h, masks, self.ui_scale);
             let mut out = ffmpeg_next::frame::Video::empty();
             ensure!(
                 ffmpeg_next::ffi::av_frame_ref(out.as_mut_ptr(), buf.as_ptr()) >= 0,

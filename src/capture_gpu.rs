@@ -204,6 +204,7 @@ pub struct Capture {
     hatch_tile: u32,
     badge_full: u32,
     badge_compact: u32,
+    ui_scale: u32,
     drawable: u32,
     x: i16,
     y: i16,
@@ -225,19 +226,30 @@ fn upload_bgra_pixmap(
     let gc = c.generate_id()?;
     c.create_gc(gc, pixmap, &CreateGCAux::new().graphics_exposures(0))?
         .check()?;
-    c.put_image(
-        ImageFormat::Z_PIXMAP,
-        pixmap,
-        gc,
-        width,
-        height,
-        0,
-        0,
-        0,
-        depth,
-        bgra,
-    )?
-    .check()?;
+    // Chunk PutImage into <= 64 KB horizontal bands so 2x-4x HiDPI badges never exceed X11's
+    // base maximum request length even without BIG-REQUESTS.
+    let row_bytes = usize::from(width) * 4;
+    let rows_per_chunk = (65_536 / row_bytes.max(1)).max(1).min(usize::from(height));
+    let mut y = 0usize;
+    while y < usize::from(height) {
+        let rows = (usize::from(height) - y).min(rows_per_chunk);
+        let start = y * row_bytes;
+        let end = start + rows * row_bytes;
+        c.put_image(
+            ImageFormat::Z_PIXMAP,
+            pixmap,
+            gc,
+            width,
+            rows as u16,
+            0,
+            y as i16,
+            0,
+            depth,
+            &bgra[start..end],
+        )?
+        .check()?;
+        y += rows;
+    }
     let _ = c.free_gc(gc);
     Ok(pixmap)
 }
@@ -256,7 +268,15 @@ impl Drop for Capture {
 }
 
 impl Capture {
-    pub fn new(drawable: u64, x: i32, y: i32, width: u32, height: u32, depth: i32) -> Result<Self> {
+    pub fn new(
+        drawable: u64,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        depth: i32,
+        ui_scale: u32,
+    ) -> Result<Self> {
         ensure!(
             depth == 24 || depth == 32,
             "DRI3 capture requires 24/32-bit depth"
@@ -281,29 +301,33 @@ impl Capture {
         let width = (width & !1).try_into()?;
         let height = (height & !1).try_into()?;
         let depth_u8 = depth as u8;
+        let ui_scale = ui_scale.clamp(1, 4);
+        let tile_sz = crate::overlay::hatch_tile_size(ui_scale) as u16;
         let hatch_tile = upload_bgra_pixmap(
             &connection,
             drawable,
             depth_u8,
-            crate::overlay::HATCH_TILE_SIZE as u16,
-            crate::overlay::HATCH_TILE_SIZE as u16,
-            &crate::overlay::render_hatch_tile_bgra(),
+            tile_sz,
+            tile_sz,
+            &crate::overlay::render_hatch_tile_bgra(ui_scale),
         )?;
+        let (full_w, full_h) = crate::overlay::badge_full_size(ui_scale);
         let badge_full = upload_bgra_pixmap(
             &connection,
             drawable,
             depth_u8,
-            crate::overlay::BADGE_FULL_W as u16,
-            crate::overlay::BADGE_FULL_H as u16,
-            &crate::overlay::render_mirror_badge_full_bgra(),
+            full_w as u16,
+            full_h as u16,
+            &crate::overlay::render_mirror_badge_full_bgra(ui_scale),
         )?;
+        let (compact_w, compact_h) = crate::overlay::badge_compact_size(ui_scale);
         let badge_compact = upload_bgra_pixmap(
             &connection,
             drawable,
             depth_u8,
-            crate::overlay::BADGE_COMPACT_W as u16,
-            crate::overlay::BADGE_COMPACT_H as u16,
-            &crate::overlay::render_mirror_badge_compact_bgra(),
+            compact_w as u16,
+            compact_h as u16,
+            &crate::overlay::render_mirror_badge_compact_bgra(ui_scale),
         )?;
         let mut slots = Vec::new();
         for _ in 0..4 {
@@ -322,6 +346,7 @@ impl Capture {
             hatch_tile,
             badge_full,
             badge_compact,
+            ui_scale,
             drawable,
             x: x.try_into()?,
             y: y.try_into()?,
@@ -378,7 +403,7 @@ impl Capture {
             None
         };
         let mut badge_cookies = Vec::new();
-        for placement in masks.badge_placements() {
+        for placement in masks.badge_placements(self.ui_scale) {
             let src_pixmap = match placement.kind {
                 crate::mirror_guard::BadgeKind::Full => self.badge_full,
                 crate::mirror_guard::BadgeKind::Compact => self.badge_compact,

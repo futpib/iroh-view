@@ -256,7 +256,8 @@ struct Canvas {
     cursor_pos: Option<(i32, i32)>,
     cursor_visible: bool,
     overlay_tex: glow::Texture,
-    overlay_cache: Option<(u32, u32, bool, crate::overlay::StatusCard)>,
+    overlay_cache: Option<(u32, u32, u32, bool, crate::overlay::StatusCard)>,
+    dpi_scale: f32,
     dirty: bool,
     sw_nv12: SwNv12Converter,
 }
@@ -370,6 +371,7 @@ void main() {
             for param in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::CLAMP_TO_EDGE as i32);
             }
+            let dpi_scale = window.display.window_dpi_scale(window.window);
             Ok(Self {
                 window,
                 program,
@@ -383,9 +385,18 @@ void main() {
                 cursor_visible: false,
                 overlay_tex,
                 overlay_cache: None,
+                dpi_scale,
                 dirty: true,
                 sw_nv12: SwNv12Converter::default(),
             })
+        }
+    }
+
+    fn refresh_dpi_scale(&mut self) {
+        let next = self.window.display.window_dpi_scale(self.window.window);
+        if (next - self.dpi_scale).abs() >= 0.05 {
+            self.dpi_scale = next;
+            self.dirty = true;
         }
     }
 
@@ -958,14 +969,15 @@ void main() {
             if let Some((card, transparent)) = overlay_spec {
                 let ow = self.window.width.max(1);
                 let oh = self.window.height.max(1);
-                let cache_hit = self
-                    .overlay_cache
-                    .as_ref()
-                    .is_some_and(|(w, h, tr, c)| *w == ow && *h == oh && *tr == transparent && *c == card);
+                let dpi_key = (self.dpi_scale * 100.0).round() as u32;
+                let cache_hit = self.overlay_cache.as_ref().is_some_and(|(w, h, d, tr, c)| {
+                    *w == ow && *h == oh && *d == dpi_key && *tr == transparent && *c == card
+                });
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.overlay_tex));
                 if !cache_hit {
-                    let rgba = crate::overlay::render_card_rgba(ow, oh, &card, transparent);
+                    let rgba =
+                        crate::overlay::render_card_rgba(ow, oh, &card, transparent, self.dpi_scale);
                     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
                     gl.tex_image_2d(
                         glow::TEXTURE_2D,
@@ -979,7 +991,7 @@ void main() {
                         glow::PixelUnpackData::Slice(Some(&rgba)),
                     );
                     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-                    self.overlay_cache = Some((ow, oh, transparent, card));
+                    self.overlay_cache = Some((ow, oh, dpi_key, transparent, card));
                 }
                 if transparent {
                     gl.enable(glow::BLEND);
@@ -1595,7 +1607,7 @@ fn ui(
                         if !matches!(host_status, StreamStatus::Active) {
                             last_frame = Instant::now();
                             if drm_presenter.is_none() && canvases.is_empty() {
-                                let canvas = Canvas::new("IrohView", 800, 450)?;
+                                let canvas = Canvas::new("IrohView", 1280, 720)?;
                                 stats.renderer = unsafe {
                                     format!(
                                         "{} ({})",
@@ -1675,7 +1687,7 @@ fn ui(
                             && let std::collections::hash_map::Entry::Vacant(entry) =
                                 canvases.entry(0)
                         {
-                            let canvas = Canvas::new("IrohView", 800, 450)?;
+                            let canvas = Canvas::new("IrohView", 1280, 720)?;
                             stats.renderer = unsafe {
                                 format!(
                                     "{} ({})",
@@ -1745,6 +1757,9 @@ fn ui(
                     break 'ui;
                 }
                 if kind == xlib::Expose || kind == xlib::ConfigureNotify {
+                    if kind == xlib::ConfigureNotify {
+                        canvas.refresh_dpi_scale();
+                    }
                     canvas.dirty = true;
                 }
                 if !request.input {

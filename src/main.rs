@@ -104,10 +104,10 @@ enum Command {
         quality: String,
         #[arg(long)]
         audio: bool,
-        /// Forward keyboard and pointer input (auto-enabled with isolated MPX for local --window/--app/--pick).
+        /// Forward keyboard and pointer input (enabled by default for remote connections and local --window/--app/--pick; opt-in for local --screen/--layout).
         #[arg(long, conflicts_with = "no_input")]
         input: bool,
-        /// Disable keyboard and pointer input forwarding (opt out of local auto-enabled input).
+        /// Disable keyboard and pointer input forwarding (read-only view).
         #[arg(long, conflicts_with = "input")]
         no_input: bool,
         /// Disable the hall-of-mirrors guard that masks local IrohView windows during screen/layout capture.
@@ -268,7 +268,7 @@ fn resolve_input_mode(
     no_input_flag: bool,
 ) -> (bool, bool) {
     let is_local = destination == "local";
-    let auto_input = is_local && matches!(selection, Selection::Window(_) | Selection::App(_));
+    let auto_input = !is_local || matches!(selection, Selection::Window(_) | Selection::App(_));
     let enabled = if input_flag {
         true
     } else if no_input_flag {
@@ -316,6 +316,18 @@ mod tests {
         );
         assert_eq!(
             resolve_input_mode("ssh:user@host", &Selection::Window(0x42), false, false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_input_mode("ssh:user@host", &Selection::Screen("DP-0".into()), false, false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_input_mode("ssh:user@host", &Selection::Layout, false, false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_input_mode("ssh:user@host", &Selection::Screen("DP-0".into()), false, true),
             (false, false)
         );
         assert_eq!(

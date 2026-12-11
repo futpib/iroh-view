@@ -1,6 +1,6 @@
 # Performance work
 
-The goal is Sunshine/Moonlight-class performance while retaining Iroh, SSH authentication, local connections, all source types, grouped/separate windows, input, and audio. The goal is still open: the measurements below show progress, not performance parity.
+The goal is Sunshine/Moonlight-class performance while retaining Iroh, SSH authentication, local connections, all source types, grouped/separate windows, input, and audio. NVIDIA now reaches 58.93 fps versus Sunshine/Moonlight's 60.02 fps on a matched native 4K local workload. Intel reaches 53.07 fps in the native 4K QP comparison below; capped-bitrate performance remains limited by unavailable low-power bitrate control on this host. The overall goal remains open. These results establish video throughput, not end-to-end latency parity.
 
 ## GPU presentation, 2026-12-10
 
@@ -177,7 +177,7 @@ A later comparison attempted to remove viewer self-capture by extending the nati
 
 The comparison did not complete. Moonlight initially waited in SDL/PipeWire audio initialization. Forcing its PulseAudio backend produced `Failed to open audio device: Could not connect PulseAudio stream`. A video-only attempt with SDL dummy audio and Sunshine `stream_audio = disabled` failed with `RTSP ANNOUNCE request failed: 110`; Sunshine logged `Initial Ping Timeout`. These attempts supply no valid performance comparison. Their logs and diagnostic screenshot remain under `target/performance/isolated-*` in this checkout. The framebuffer and original VT were restored, and temporary processes, identities, and audio sinks were removed; the original `auto_null` sink was restored after unloading the temporary sinks.
 
-## Remaining verification and work
+## Remaining work at the earlier 1080p milestone
 
 The stronger local Sunshine comparison, longer audio stress, and pacing/congestion tuning remain open. The existing Sunshine and iroh-ssh services were left running. Work is currently limited to local verification at the user's request; there are no two-machine LAN/WAN or physical input-to-photon measurements.
 
@@ -220,4 +220,257 @@ NVIDIA testing used the local Quadro T1000 Max-Q, driver 615.71.09. NVENC previo
 
 The corresponding 30-second 3840×2160 scrolling-window run at QP 28 delivered only 0.87 fps: MIT-SHM capture averaged 26.12 ms and the encode path 26.04 ms. Most frames exceeded the unchanged 50 ms capture-to-send deadline. Actual decoded and viewer dimensions were 4K, with zero CPU presentation copies; capture and NVENC upload still traversed CPU memory. This does not meet the performance goal. An earlier native 4096×2304 full-layout test also expired all frames while compilation was active; its failure artifacts are `/tmp/.tmp8Pryz5` and `target/performance/4k-pipeline-nvenc-native`.
 
-A standalone probe on the same NVIDIA card verified exact BGRA and NV12 pixels through CPU→CUDA→Vulkan→CUDA→CPU, plus Vulkan DMA-BUF export, using the installed FFmpeg libraries. This establishes a usable GPU transfer building block, not integrated streaming or performance. CUDA capture/decode/presentation integration and a matched Sunshine/Moonlight reference for each GPU remain open. The Iroh media protocol and authentication paths are unchanged.
+A standalone probe on the same NVIDIA card verified exact BGRA and NV12 pixels through CPU→CUDA→Vulkan→CUDA→CPU, plus Vulkan DMA-BUF export, using the installed FFmpeg libraries. That probe established pixel transfers and API return values, not valid exported plane descriptors or integrated streaming. Subsequent native integration found unusable DMA-BUF plane descriptors and capture synchronization/lifetime failures; that Vulkan capture/presentation experiment is not shipped. CUDA decoding and presentation are covered below; GPU capture and a matched Sunshine/Moonlight reference for each GPU remain open. The Iroh media protocol and authentication paths are unchanged.
+
+
+## NVIDIA decoding and OpenGL presentation
+
+The viewer now prefers CUDA decoding when its actual OpenGL vendor is NVIDIA. It copies the two NV12 planes directly from CUDA memory into registered OpenGL textures, following the [CUDA graphics interoperability API](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GL.html). The synchronous device copies finish reading each decoder surface before it can be reused; GL fences protect the textures during drawing. VAAPI/EGL remains the preferred path for other renderers. CUDA device creation and graphics-interoperability failures retain hardware-device, software-decoder, and CPU-presentation fallbacks. Rust owns the bindings and resource lifetimes; the installed CUDA driver is loaded dynamically.
+
+The following paired runs used an isolated, hardware-accelerated native NVIDIA Xorg display on the Quadro T1000 Max-Q, driver 615.71.09. Each streamed the same full-window scrolling fixture through XComposite/MIT-SHM, NVENC QP 28, and direct loopback Iroh for 30 seconds at a requested 60 fps. Source, decoded frames, and viewer were all 3840×2160. The fixture sustained 59.7 fps in both runs. This native Xorg display has no physical scanout; these are pipeline measurements, not photon latency or LAN/WAN results.
+
+The baseline was rebuilt from the `fed4603` source archive. An earlier attempted baseline reused stale Cargo artifacts and is excluded. In the valid baseline, the viewer decoded on Intel VAAPI and copied the pixels to the NVIDIA renderer. The new viewer uses CUDA decoding on NVIDIA and avoids those CPU presentation copies. Capture and encoder code are unchanged.
+
+| # | Measurement | Baseline | CUDA/OpenGL presentation |
+|---|---|---:|---:|
+| 1 | Decoded fps | 19.9 | 41.1 |
+| 2 | Capture mean | 12.07 ms | 10.01 ms |
+| 3 | Encode path mean | 17.44 ms | 13.97 ms |
+| 4 | Decode mean | 0.29 ms | 5.73 ms |
+| 5 | Presentation import/upload mean | 47.80 ms | 0.12 ms |
+| 6 | CPU presentation copies | 597 | 0 |
+| 7 | GPU presentations | 0 | 1233 |
+| 8 | Viewer recovery requests | 17 | 0 |
+
+Both runs had zero sender timeouts and zero GPU-busy presentation drops. The baseline expired two frames and the new version one. Per-stage timings include synchronization differently, so the decode and import stages should be considered together: approximately 48.1 ms versus 5.9 ms. The approximately 24 ms capture-plus-encode path still prevents 60 fps. This is not a Sunshine/Moonlight parity result. NVIDIA GPU capture and the Intel 4K encode bottleneck remain open.
+
+Raw results and screenshots are in `target/performance/fed4603-4k-nvidia` and `cuda-presentation-4k-nvidia` in the isolated `iroh-view-nvidia-experiment` worktree. Native tests require the actual CUDA decoder and GPU presentation; the hardware codec regression also checks CUDA-decoded pixels after forced keyframes and bitrate reconfiguration.
+
+The ordinary native suite passed on NVIDIA with EGL/QP 28 GPU presentation, GLX/adaptive CBR/FEC 20 GPU presentation, and forced CPU presentation/QP 28/FEC 20. It also passed on Intel with VAAPI, DRI3 capture, GPU conversion, EGL presentation, QP 28, and FEC 20. These runs cover every selection mode, separate windows, software encoding, transients, resize, input, and bootstrap authorization. The ignored NVENC/CUDA codec test, sixteen unit tests, Clippy, formatting, and whitespace checks passed.
+
+At the presentation-only milestone, the enlarged 4096×2304 desktop suite still failed; the GPU capture change below subsequently fixes these cases. With adaptive CBR and FEC 20, the full-monitor case delivered 27 frames in three seconds and capture plus encoding averaged nearly 47 ms. With QP 28 and FEC 20, the monitor case delivered 49 frames, but the following full-layout case delivered none: expired keyframes and dependent-frame drops prevented delivery. No frame deadlines or throughput assertions were relaxed. These host-side limitations are distinct from the successful 3840×2160 window benchmark. Logs are in `cuda-native-4k-cbr-fec` and `cuda-native-4k-qp-fec`; failure artifacts are `/tmp/.tmpA5Hr2v` and `/tmp/.tmp3tYjwJ`. Each run restored the original VT and removed its temporary native display and credentials.
+
+## NVIDIA GPU capture
+
+DRI3 snapshots can now feed NVENC without a CPU readback or upload. An offscreen EGL context imports each owned X11 snapshot, samples it into an ordinary RGBA texture, and copies that texture into an FFmpeg CUDA frame using CUDA/OpenGL interoperability. Sampling also handles imported textures that cannot be attached to a framebuffer. GL finishes reading the snapshot before its lease is released; the CUDA copy completes before NVENC receives its own frame. Unsupported imports retain MIT-SHM capture and CPU-upload fallbacks. Automatic encoder selection now prefers NVENC on an NVIDIA X11 renderer and VAAPI otherwise.
+
+The same native NVIDIA Xorg setup and scrolling fixture were used for 30-second 3840×2160 runs. The source, decoded frames, and viewer were all 4K, with the viewer outside the captured app. The fixture remained at approximately 59.7 fps. Both new runs used direct loopback Iroh, Cubic, no FEC, and CUDA decoding/presentation. This display has no physical scanout.
+
+| # | Host path and rate control | Decoded fps | Capture mean | Encode path mean | CPU uploads / presentation copies | GPU presentation drops |
+|---|---|---:|---:|---:|---|---:|
+| 1 | Previous MIT-SHM capture, QP 28 | 41.1 | 10.01 ms | 13.97 ms | NVENC uploads CPU frames / 0 | 0 |
+| 2 | DRI3/EGL/CUDA capture, QP 28 | 58.1 | 0.98 ms | 10.15 ms | 0 / 0 | 0 |
+| 3 | DRI3/EGL/CUDA capture, 50 Mbit/s target | 58.8 | 0.80 ms | 10.15 ms | 0 / 0 | 0 |
+
+The new QP run delivered 1,742 GPU-presented frames and 25.51 Mbit/s of compressed video; the bitrate-target run delivered 49.01 Mbit/s. Both had zero expired frames, dependent-frame drops, and sender timeouts. The QP run requested one viewer recovery; the bitrate-target run requested none. Mean capture-to-send was 11.20 ms in QP mode. These are throughput and stage timings, not physical display latency. They establish near-60-fps local NVIDIA throughput, not a matched Sunshine/Moonlight comparison or LAN/WAN result. Raw data, screenshots, and logs are in `target/performance/cuda-capture-4k-qp` and `cuda-capture-4k-cbr` in the isolated worktree.
+
+The previously failing 4096×2304 monitor and layout cases now pass in the complete native suite, including automatic NVENC selection, adaptive CBR, and FEC 20. The QP suite's additional 4K scrolling-window case delivered 459 frames in eight seconds, with 459 GPU presentations and no presentation drops or CPU copies. A separate 3840×2160 monitor test placed the viewer outside the selected monitor and verified actual moving red-marker pixels in two full-resolution screenshots; it used DRI3 and NVENC without CPU uploads or presentation copies. This checks monitor image content as well as frame counters.
+
+The ordinary native suite also passed with MIT-SHM capture and CPU presentation forced on NVIDIA, using GLX, adaptive bitrate, and FEC 20; input at 1 fps arrived in 15.5 ms. Intel's native suite passed with automatic VAAPI selection, DRI3/GPU conversion, EGL presentation, QP 28, and FEC 20. A native NVIDIA hardware-codec run passed immediate output, forced keyframes, bitrate reconfiguration, CUDA decoding, and pixel checks through the CUDA encoder-input pool. All sixteen unit tests, Clippy with warnings denied, formatting, and whitespace checks passed. Temporary displays, processes, credentials, and VT changes were cleaned up. Intel 4K bitrate-mode performance and a matched Sunshine/Moonlight reference remain open.
+
+## Intel low-power bitrate support
+
+The local Comet Lake-H UHD GPU reports `HuC disabled` through its i915 debug interface. A direct FFmpeg probe of low-power H.264 CBR failed with `Driver does not support CBR RC mode (supported modes: CQP)`. Intel documents [HuC as a requirement for low-power encoding bitrate control](https://github.com/intel/media-driver#known-issues-and-limitations). A QSV probe with external bitrate control could not initialize the installed MFX runtime, so it supplies no alternate encoding result. No driver reload or boot configuration change was performed.
+
+The encoder now attempts low-power VAAPI for both fixed quantization and bitrate requests, then tries the normal engine if initialization fails. This permits the faster engine on systems that support low-power CBR without removing bitrate control on systems that do not. The local hardware codec regression passed in both modes, including immediate packet output, reconfiguration, keyframes, and decoded pixels. The complete native suite also passed with CBR/adaptation/FEC 20, explicitly requiring normal-engine fallback, DRI3 capture, VAAPI GPU conversion, and GPU presentation. Local 1 fps input delivery was 30.6 ms. This change establishes fallback correctness here; it does not claim a local CBR speedup or verification on a HuC-enabled system. Logs are in `target/performance/intel-lowpower-*`.
+
+Sunshine's current VAAPI implementation queries the selected engine's supported rate-control modes and can fall back to CQP when CBR is unavailable. Future comparisons must check its selected mode in the logs, not just the requested bitrate or configuration. An uncapped CQP run is not an equivalent CBR result.
+
+## Matched native 4K NVIDIA reference
+
+A completed comparison uses two separate screens of the same native NVIDIA Xorg server. Screen 0 contains only the fullscreen 3840×2160 scrolling fixture; screen 1 has a 4096×2304 root containing a fully visible 3840×2160 viewer. Both programs capture the entire source desktop. Source geometry, decoded resolution, client geometry, and screenshots establish native 4K content without viewer self-capture or clipping. The Quadro T1000 Max-Q and driver 615.71.09 handle capture, encoding, decoding, and presentation for both runs. There is no physical 4K scanout.
+
+The reference uses the official Sunshine 2026.1210.14002 prerelease AppImage, extracted and run without installing its system configuration, plus installed Moonlight 6.2.0. The installed September Sunshine release could not capture this headless desktop; the December prerelease supports NvFBC virtual-desktop capture. The AppImage SHA256 is `be2b3d19065812db0b6139b8dd5995651fea3cf24fdf074496aca1539e0190b3`, matching the release asset digest; its release commit is `f8e5db537bc0171be9996ea4b53c93e9eb10ccb3`. The local reference source checkouts remain separate from the tested executables.
+
+Both runs request 60 fps H.264 and use 20% FEC. Moonlight's 50,000 kbit/s total request makes Sunshine log a 38,988 kbit/s video target; Iroh explicitly uses that same video target. Iroh uses Cubic and direct loopback datagrams, after real OpenSSH authentication through a temporary server with fresh keys and a pinned host key. Each stream runs for approximately 60 seconds. These are video-only runs: Moonlight uses dummy audio and reports no received audio traffic.
+
+| # | Measurement | Sunshine / Moonlight | Iroh at `09718b1` |
+|---|---|---:|---:|
+| 1 | Decoded fps | 60.02 | 58.93 |
+| 2 | Rendered / GPU-presented fps | 60.02 | 58.93 |
+| 3 | Capture and encoder | NvFBC / NVENC | DRI3, EGL, CUDA / NVENC |
+| 4 | Decoder and presentation | VDPAU | CUDA / OpenGL |
+| 5 | Iroh capture mean | Not measured | 0.88 ms |
+| 6 | Iroh encode path mean | Not measured | 10.16 ms |
+| 7 | Iroh decode plus import mean | Not comparable | 5.81 ms |
+| 8 | CPU uploads / presentation copies | Not instrumented | 0 / 0 |
+| 9 | Iroh expired frames / sender timeouts / presentation drops | Not applicable | 0 / 0 / 0 |
+
+Iroh delivered 98.2% of the reference's throughput, with 3,536 GPU-presented frames, 38.30 Mbit/s of received compressed video, and one viewer keyframe recovery request. The fixture sustained 59.69 fps during its run. Moonlight reported zero network and jitter drops. This establishes close local NVIDIA throughput on this workload, not equal visual quality, input-to-photon latency, audio behavior, or LAN/WAN performance. Sunshine's NvFBC path supplies no capture timestamp for host-processing telemetry in this run. Moonlight's asynchronous VDPAU timings also have different synchronization boundaries from Iroh's synchronous CUDA copies, so their stage times must not be added into a latency comparison.
+
+Raw logs, source/viewer geometry, full-resolution screenshots, and Iroh counters are in `target/performance/sunshine-native4k-final`, `iroh-native4k-final`, and their `-display` directories in this isolated worktree. The helpers restore the original VT and remove owned X servers, processes, temporary SSH/pairing identities, and audio sinks. The existing user services remain running.
+
+A further experiment converted captured RGB to NV12 in an OpenGL shader before NVENC. It passed the complete NVIDIA native suite, including 4K, but did not improve the paired 30-second window benchmark: 58.69 versus 58.80 fps, 10.32 versus 10.15 ms encode-path mean, and 11.19 versus 10.99 ms capture-to-send mean. The extra plane copies offset the small reduction in encoder submission time. The experiment was removed; the committed capture path remains RGBA. Its patch and evidence are retained only under ignored `target/performance/nv12-capture-experiment.patch` and `cuda-nv12-4k-cbr`.
+
+## Native 4K Intel X11 reference
+
+The Intel comparison uses the existing native Xorg server on VT2 with a temporary 3840×2160 root and one scrolling fixture covering it exactly. Each viewer is a 3840×2160 XComposite-redirected window at x=4000, outside that root. This lets both source and viewer use the same Intel GPU without viewer self-capture. Reading the viewer's named pixmap confirms a complete 4K rendered image and a moving red marker in two captures. The physical panel remains 1920×1080; the viewer is rendered offscreen, so neither run measures physical scanout or photon latency.
+
+Sunshine uses X11 shared-memory capture, Intel VAAPI low-power H.264 at QP 28, and Moonlight's VAAPI/EGL renderer. Its log explicitly confirms the low-power encoder and CQP. Iroh uses DRI3 snapshots, VAAPI GPU conversion, the same low-power H.264 mode and QP, and VAAPI/EGL presentation. Both request 60 fps, use 20% FEC, run for approximately 60 seconds, and render the full-resolution output on Intel. Iroh again authenticates through temporary OpenSSH before sending media over direct Iroh/Cubic. The source fixture sustains 59.6 fps in both runs. This is a video-only reference; equal QP does not establish identical image quality or traffic.
+
+| # | Measurement | Sunshine / Moonlight | Iroh |
+|---|---|---:|---:|
+| 1 | Decoded fps | 27.23 | 53.07 |
+| 2 | Rendered / GPU-presented fps | 27.13 | 52.96 |
+| 3 | Capture mean | Not separately instrumented | 0.35 ms |
+| 4 | Encode path mean | Not separately instrumented | 18.11 ms |
+| 5 | Decode plus import mean | Not directly comparable | 4.80 ms |
+| 6 | CPU video uploads / presentation copies | Capture uses CPU memory | 0 / 0 |
+| 7 | Iroh presentation drops / expired frames / sender timeouts | Not applicable | 7 / 1 / 0 |
+
+Iroh received 16.30 Mbit/s of compressed video, presented 3,179 GPU frames, and requested no keyframe recovery. Its capture-to-send mean was 18.53 ms and p95 22.98 ms. Moonlight reported zero network drops and 0.22% jitter drops; its reported host-processing mean was 85.2 ms. These telemetry boundaries differ and do not measure complete display latency. A preceding Sunshine run produced 31.45 decoded / 31.35 rendered fps and a 69.3 ms host-processing mean; its quit-key command returned an error as the window closed, although streaming counters and cleanup completed. The final run completed without that harness error. The range illustrates local variation; the comparison is not a universal speedup claim.
+
+This reference verifies native 4K detail through Sunshine's X11 capture path. It does not establish its best possible KMS performance: the earlier scaled-panel KMS run did not prove native 4K source detail. The current 1080p panel does not supply a native 4K scanout target. Separate-display attempts are also excluded: inactive-VT rendering produced black client images, and sharing the Intel VT with a headless NVIDIA X server failed during stream startup. An initial extracted-AppImage run could not find its relative shader assets and fell back to NVENC; running from the extraction root corrected this, and the final helper rejects encoder fallback. None of these failed configurations supplies Intel comparison numbers.
+
+The successful evidence is in `target/performance/iroh-intel-pixmap4k`, `sunshine-intel-pixmap4k-final`, and their `-display` directories. The preceding reference is `sunshine-intel-pixmap4k`. Each completed helper restores the framebuffer and original VT and removes owned processes, temporary authentication, and audio sinks. Host boot configuration remains unchanged.
+
+A separate Iroh run on exactly this display/workload requested 38,988 kbit/s CBR with FEC 20. The normal-engine fallback delivered 29.34 decoded fps, with 0.34 ms capture, 33.28 ms encode-path mean, and 19.07 Mbit/s of received video. It had no CPU uploads/presentation copies, no recovery requests, no sender timeouts, one presentation drop, and five expired frames. The lower actual traffic accompanies the lower delivered frame rate; the encoder is configured for 60 fps. This is not comparable to Sunshine's uncapped CQP as an equal-rate-control result. It supplies the VAAPI baseline for the QSV improvement below. Evidence is in `iroh-intel-pixmap4k-cbr` and its `-display` directory.
+
+## Intel QSV software rate control
+
+The installed MFX/oneVPL dispatcher could not initialize QSV on this Comet Lake GPU without the legacy hardware runtime. The official Manjaro package `intel-media-sdk-23.2.2-6-x86_64.pkg.tar.zst` was downloaded, checked against the local pacman sync database's SHA-256 (`6ac7cd3a8ee6b890ba771c28252b7ab883499fb4c71f722e28fa8daf69f6861a`), and extracted only into ignored `target/performance/qsv-reference/runtime`. It was not installed systemwide. Test processes set `LD_LIBRARY_PATH` and `ONEVPL_SEARCH_PATH` to that directory's `usr/lib`; QSV then loaded hardware API 1.35. HuC remains disabled and boot configuration is unchanged. [Intel documents runtime discovery through these loader paths](https://intel.github.io/libvpl/latest/programming_guide/VPL_prg_session.html).
+
+To use that already-extracted runtime from this isolated checkout, start the graphical host with:
+
+```sh
+qsv_lib="$PWD/target/performance/qsv-reference/runtime/usr/lib"
+LD_LIBRARY_PATH="$qsv_lib" ONEVPL_SEARCH_PATH="$qsv_lib" \
+  target/release/iroh-view host
+```
+
+The viewer does not need this encoder runtime. The extracted package is a local test artifact, not bundled with the project; other installations need their own compatible Intel runtime.
+
+[Intel's support matrix](https://github.com/intel/media-delivery/blob/master/doc/quality.rst) identifies software ExtBRC on the normal encoding engine as a supported Gen9 path; it does not make Gen9 low-power bitrate control work without HuC. An isolated FFmpeg 180-frame 4K synthetic encoding probe reached 89 fps with normal-engine QSV/ExtBRC versus 42 fps with normal-engine VAAPI CBR. These are encoder-only probes, not streaming results.
+
+The application now offers `h264_qsv` and automatically tries it after low-power VAAPI rejects a bitrate request, before normal-engine VAAPI. NVIDIA still prefers NVENC; explicit VAAPI and fixed-QP auto selection retain their existing order. Missing QSV support falls through to the existing encoders. The host converts captured BGRA to NV12 through VAAPI, imports the VA surface handles into QSV without a CPU pixel transfer, and keeps the capture lease through packet completion. The decoder and presenter stay on the existing VAAPI path. CPU capture/conversion remain available.
+
+QSV uses the veryfast preset, ExtBRC for CBR, no lookahead or B frames, disabled adaptive I/B decisions, one outstanding encode operation, and forced IDR keyframes. Detailed 4K keyframes exposed a driver failure (`Invalid FrameType: 0`) with the existing two-frame VBV at 12 Mbit/s. Stock FFmpeg reproduced it with the same source pixels and with both CPU upload and VAAPI mapping. A VBV of at least 100 ms resolves that case. This is a larger rate-control burst allowance, not a 100 ms frame queue. Hardware tests require one nonempty packet immediately per input, forced keyframes, bitrate recreation, and decoded pixel correctness; a separate detailed 4K case checks the one-second bitrate budget with two allowed keyframe bursts.
+
+The final 60-second run uses exactly the preceding Intel 3840×2160 source and redirected full-resolution viewer, 60 fps requested, a 38,988 kbit/s target, FEC 20, OpenSSH bootstrap, and direct Iroh/Cubic. The source produces 59.65 fps. Full pixmap readback confirms both complete 4K images and movement of the 10,000-pixel red marker. There are no CPU video uploads or presentation copies.
+
+| # | Measurement | VAAPI normal-engine CBR | QSV normal-engine ExtBRC |
+|---|---|---:|---:|
+| 1 | Decoded fps | 29.34 | 49.97 |
+| 2 | Capture mean | 0.34 ms | 0.32 ms |
+| 3 | Encode path mean | 33.28 ms | 19.44 ms |
+| 4 | Decode plus import mean | 4.43 ms | 4.14 ms |
+| 5 | Capture-to-send mean / p95 | 33.67 / 44.18 ms | 19.82 / 22.47 ms |
+| 6 | Received video payload | 19.07 Mbit/s | 32.45 Mbit/s |
+| 7 | CPU uploads / presentation copies | 0 / 0 | 0 / 0 |
+| 8 | Presentation drops / expired frames / send timeouts | 1 / 5 / 0 | 1 / 0 / 1 |
+
+QSV presents 2,998 GPU frames, has no recovery requests, and drops one dependent frame after the sender timeout. An initial QSV run with adaptive I/B decisions enabled reached 48.09 fps; the final setting reaches 49.97 fps, about 70% above the VAAPI baseline. The runs use the same target bitrate, but a larger VBV and different rate-control implementations; they do not prove equal perceptual quality. Received payload also reflects the delivered frame rate.
+
+This improves capped-bitrate Intel streaming without a reboot, but does not establish sustained 4K60. Sunshine's verified Intel X11 reference above uses uncapped QP 28, so it is not an equal-rate-control comparison. The physical panel is still 1080p; all new measurements are same-machine 4K capture/decode/render throughput, not physical 4K scanout, real LAN/WAN performance, or input-to-photon latency. Evidence is in `qsv-intel-pixmap4k-cbr`, `qsv-intel-tuned4k-cbr`, their `-display` directories, and `qsv-reference`. Runtime package metadata and the encoder probes are retained under `qsv-reference`.
+
+The automatic QSV path passed the full native feature suite with a 4096×2304 desktop, including the separate 3840×2160 scrolling source, adaptive bitrate, FEC 20, all source selections, grouped/separate windows, transient lifecycle, resize, input, and authorization checks. Its eight-second 4K case at the default 12 Mbit/s reached 41.01 fps with 329 GPU frames and no presentation copies or drops. This lower-bitrate case is distinct from the 38.988 Mbit/s comparison. Forced MIT-SHM capture, CPU conversion, and GLX/CPU presentation also passed the complete non-4K suite with QSV. Evidence: `qsv-auto-native4k`, its `-display` directory, and `qsv-native-cpu-fallback`.
+
+Without the checkout-local runtime, automatic fallback to VAAPI passed the complete 1920×1080 native feature suite (`qsv-absent-auto-vaapi-native`). A separate enlarged 4096×2304 root-layout attempt failed in the VAAPI driver with `Failed to end picture encode issue: 24 (internal encoding error)`. The saved pre-QSV binary reproduces the same failure at that size, so it is an existing VAAPI limitation on this host, not a successful fallback result at that resolution. QSV handles the enlarged layout in the passing suite. Failure evidence is in `qsv-absent-auto-vaapi4k/failure-artifacts` and `vaapi-preqsv-large-layout` with their display logs.
+
+An exact 3840×2160 no-runtime fallback recheck completes the same 60-second SSH/Iroh benchmark at 29.91 fps, with 32.80 ms encode-path mean, 1,792 GPU frames, no CPU uploads/copies or recoveries, three presentation drops, two expired frames, and no sender timeouts. The source maintains 59.63 fps. This confirms that the new automatic selection retains the working native 4K VAAPI fallback separately from the oversized-layout failure. Evidence: `qsv-absent-auto-vaapi4k-exact` and its `-display` directory.
+
+The NVIDIA regression also passed the complete native suite on its separate hardware Xorg 4096×2304 display, including 4K, adaptive bitrate, and FEC 20. Assertions require automatic NVENC selection, CUDA decoding, DRI3 capture, GPU conversion/presentation, and zero CPU video copies. Evidence: `qsv-nvidia-regression4k`. Every completed display helper restored the original VT and framebuffer and removed its owned processes and temporary authentication files.
+
+Final checks passed: 16 ordinary unit tests; all four opt-in hardware codec tests (VAAPI, NVENC, and both QSV cases); both QSV cases again with GPU conversion disabled; `cargo clippy --workspace --all-targets --all-features -- -D warnings`; `cargo fmt --all --check`; and `git diff --check`. Hardware codec tests run sequentially. Their NVENC case uses CPU input without an X11 display, while the separate NVIDIA native suite verifies the complete GPU capture path. Logs are retained under `qsv-reference`.
+
+## Intel bottleneck profiling and conversion experiments
+
+The committed QSV path was profiled on the same native 4K Intel source/viewer workload. A 40-second run reached 50.33 fps. Between seconds 5 and 30, `/proc` CPU counters averaged 0.13 CPU cores for the host and 0.095 for the viewer. Intel's active GPU frequency stayed at its configured maximum of 1200 MHz. Per-process DRM counters accumulated 0.262 render-engine seconds and 0.419 video-engine seconds per wall-second in the host, plus 0.138 render and 0.172 video in the viewer. These are engine-time counters for those processes, not whole-system GPU utilization; they exclude Xorg and other clients. They indicate CPU headroom and shared GPU work, not proof that every GPU engine is saturated.
+
+The `perf` executable and its missing libraries were extracted into ignored `target/performance/qsv-profile/runtime` after checking their packages against the local pacman database's SHA-256 values. No system packages or profiling permissions were changed. CPU samples, process/GPU counters, package provenance, and streaming statistics are retained under `qsv-profile-native4k` and `qsv-profile`.
+
+A temporary `vaSyncSurface` measurement separates completion of VAAPI color conversion from the following QSV call. Conversion submission plus completion averaged 5.37 ms, and subsequent encoder submission averaged 14.11 ms. The conversion measurement includes GPU queue waits; it is not pure kernel execution time. Total encode-path time was 19.55 ms and delivery 49.45 fps over 40 seconds. Explicit synchronization did not improve throughput, so the instrumentation was removed. Its patch and evidence remain under `qsv-profile/vpp-sync.patch` and `qsv-vpp-sync-profile4k`.
+
+To measure the effect of sharing the Intel GPU, another run leaves source capture and QSV encoding on Intel and moves only the viewer to NVIDIA with PRIME render offload and GLX. Actual statistics confirm Intel QSV encoding, NVIDIA CUDA decoding, and NVIDIA OpenGL presentation. Full 3840×2160 named-pixmap readbacks confirm complete rendered detail and a moving marker. This reaches 54.32 fps with a 17.05 ms encode-path mean, 3,259 GPU frames, no CPU video uploads/copies or presentation drops, one recovery, one expired frame, and one sender timeout. It still runs on one machine and includes PRIME display sharing; it does not substitute for a two-machine Intel-to-Intel test. Evidence: `qsv-split-gpu4k` and its `-display` directory.
+
+Two direct GPU conversion experiments import the X11 snapshot and writable VAAPI NV12 surface planes into EGL/OpenGL, perform BT.601 limited-range conversion, and finish GPU work before releasing the capture lease or submitting the encoder surface. One uses separate fragment passes for luma and chroma; the other uses one compute pass for each 2×2 block. Both preserve GPU-only video memory paths and display correct full-resolution moving pixels, but both reduce throughput on the tested Intel GPU.
+
+| # | Path | Viewer GPU | Duration | Decoded fps | Total encode-path mean |
+|---|---|---|---:|---:|---:|
+| 1 | Committed VAAPI conversion → QSV | Intel | 60 s | 49.97 | 19.44 ms |
+| 2 | VAAPI conversion with explicit completion wait → QSV | Intel | 40 s | 49.45 | 19.55 ms |
+| 3 | Committed VAAPI conversion → QSV | NVIDIA | 60 s | 54.32 | 17.05 ms |
+| 4 | Direct fragment-shader conversion → QSV | Intel | 60 s | 41.77 | 23.32 ms |
+| 5 | Direct compute-shader conversion → QSV | Intel | 60 s | 44.00 | 22.08 ms |
+
+Every row requests 60 fps, 38,988 kbit/s, and FEC 20 through OpenSSH bootstrap and direct Iroh. Source animation remains approximately 59.5–59.7 fps. Shader conversion through completion costs 6.65 ms with fragments and 7.35 ms with compute; submission to QSV then costs 16.52 and 14.58 ms respectively. These results do not support replacing the existing VPP path.
+
+The fragment experiment additionally passed the full native 4K feature suite with adaptive bitrate and FEC 20, including all selection/presentation modes, lifecycle, resizing, input, authorization checks, and CPU-encoding fallback. The compute experiment was limited to the full-resolution benchmark because its performance also regressed. Both implementations were removed from the runtime, and the committed sources were rebuilt. The experimental sources/patches remain under ignored `qsv-profile`; native and benchmark evidence is in `qsv-gl-convert-native4k`, `qsv-gl-convert-4k-cbr`, and `qsv-gl-compute-4k-cbr` with their display logs. HuC and host boot configuration remain unchanged.
+
+## Intel low-power encoding with a separate viewer GPU
+
+Using the restored committed runtime, the same split-GPU setup was measured with explicit QP 28. Automatic selection chooses Intel low-power VAAPI; NVIDIA handles CUDA decoding and GLX presentation through PRIME offload. A 60-second run reaches 59.17 decoded/GPU-presented fps from a 59.67-fps source, with 0.30 ms capture and 14.76 ms encode-path mean. It presents 3,551 GPU frames, has zero CPU video uploads/copies or presentation drops, one recovery, one expired frame, and no sender timeouts. Full-resolution screenshots verify the moving marker and 3840×2160 rendered detail. Received video payload is 18.05 Mbit/s, but QP mode has no bitrate cap.
+
+This establishes near-60-fps native 4K Intel-host throughput when decoding/rendering runs on another GPU in this machine. It does not establish Intel-to-Intel LAN performance or predict the result of enabling HuC for bitrate control. The shared-Intel-GPU QP result remains 53.07 fps, and the default bitrate-controlled QSV result remains 49.97 fps on the shared GPU or 54.32 fps with the NVIDIA viewer. Evidence: `intel-lp-split-gpu4k-qp` and its `-display` directory.
+
+The corresponding Sunshine/Moonlight run uses the same Intel Xorg root, 3840×2160 scrolling fixture, QP 28 low-power VAAPI encoding, NVIDIA viewer GPU, 60-fps request, 20% FEC, and approximately 60-second duration. Sunshine captures the whole virtual desktop through X11 shared memory; Iroh uses DRI3 GPU snapshots. Sunshine's log confirms Intel iHD, low-power encoding, and CQP 28. Its requested monitor name is unavailable, so it selects the complete 3840×2160 virtual desktop, matching Iroh's layout selection.
+
+Moonlight initially retained Intel VAAPI decoding despite the PRIME rendering environment. That run (`sunshine-intel-split-gpu4k-qp`) is excluded from the matched comparison. In the final run, a temporary empty VAAPI driver directory is supplied only to the Moonlight process to prevent selection of the Intel decoder. VDPAU cannot open this offload display, and Moonlight selects NVIDIA Vulkan video decoding and libplacebo rendering; its log identifies the Quadro T1000 for both. No driver installation or persistent environment setting changes. Full-resolution screenshots confirm complete 4K content and substantial scrolling-pattern changes outside the performance overlay. This uses the same official Sunshine prerelease and Moonlight 6.2.0 as the other references.
+
+| # | Measurement | Sunshine / Moonlight | Iroh |
+|---|---|---:|---:|
+| 1 | Source fixture fps | 59.64 | 59.67 |
+| 2 | Decoded fps | 35.88 | 59.17 |
+| 3 | Rendered / GPU-presented fps | 35.58 | 59.17 |
+| 4 | Intel encoding mode | Low-power VAAPI, QP 28 | Low-power VAAPI, QP 28 |
+| 5 | Capture | X11 CPU shared memory | DRI3 GPU snapshot |
+| 6 | NVIDIA decode / rendering | Vulkan / libplacebo | CUDA / OpenGL |
+| 7 | Iroh CPU video uploads / presentation copies | Not instrumented | 0 / 0 |
+
+Moonlight reports 0.71% network drops, 0.21% jitter drops, and 62.6 ms mean host processing. Its stage timers differ from Iroh's and are not an input-to-photon comparison. This is a video-only X11 reference with dummy audio and offscreen 4K rendering, not physical 4K scanout, an equal-perceptual-quality test, or Sunshine's best possible KMS capture result. It establishes that Iroh is not behind the tested Intel X11 reference. Evidence: `sunshine-intel-split-gpu4k-final`, its `-display` directory, and the Iroh directories above. Source/viewport geometry, actual decoder logs, pixel checks, and all settings are retained. Temporary pairing state, audio sinks, auth files, processes, framebuffer changes, and the active VT were cleaned up/restored.
+
+## Combined 4K window, authentication, audio, and input checks
+
+The committed runtime from `7ffc2f7` was exercised with a single 3840×2160 scrolling window, real `iroh-ssh proxy` bootstrap through a temporary OpenSSH server, direct Iroh/Cubic media, keyboard forwarding, adaptive bitrate, and FEC 20. Each run requests 60 fps and 38,988 kbit/s. Temporary client keys and a pinned temporary host key authenticate SSH; media uses the normal application authorization path. The Intel host and viewer share the native Intel GPU; NVIDIA uses the two native Xorg screens described above. These select an individual window through XComposite, rather than the desktop-layout selection in the matched reference benchmarks.
+
+Full-resolution screenshots verify the rendered 3840×2160 image, marker orientation, and substantial movement of the detailed pattern. The NVIDIA marker nearly repeats its position over the multi-second screenshot interval, so its displacement alone is insufficient for the native suite's short-interval 20-pixel criterion. An independent pattern-region comparison confirms mean absolute RGB differences of 55.69, 64.55, and 63.06; the original native test is unchanged. Actual encoder, decoder, renderer, GPU-frame accounting, and DRI3 capture are checked. All completed rows below have zero CPU video uploads and zero presentation copies. Source animation stays at approximately 59.6–59.8 fps.
+
+| # | GPU and encoder | Audio transport to private server | Duration | Decoded fps | Encode-path mean | Received audio packets |
+|---|---|---|---:|---:|---:|---:|
+| 1 | NVIDIA NVENC | Unix socket | 60 s | 59.12 | 10.14 ms | 5,900 |
+| 2 | Intel QSV | Shared memory enabled | 60 s | 41.07 | 23.70 ms | 5,919 |
+| 3 | Intel QSV | Unix socket | 60 s | 35.15 | 27.32 ms | 5,908 |
+| 4 | Intel QSV | Application audio disabled | 30 s | 41.30 | 23.25 ms | 0 |
+
+The audio transport column concerns the local PulseAudio connection, not Iroh. In the socket runs, only the temporary audio daemon disables shared memory and memfd. The final bitrate target remains 38,988 kbit/s with no QP override. NVIDIA presents all 3,547 received video frames, has no recovery requests, no presentation drops or expired frames, and one sender timeout. Intel's two audio-enabled runs present 2,462 and 2,102 GPU frames, with three/eight presentation drops, four/20 expired frames, and one/zero sender timeouts respectively. Both have zero recovery requests.
+
+A generated 440 Hz tone is played into a private capture sink. The host captures it, encodes Opus, transports it over Iroh, and the viewer decodes and plays it into a separate private sink. An independent `parec` recording of that sink measures approximately 440.37 Hz in every passing audio run. Active tone spans 58.87 seconds on NVIDIA and 59.18/59.08 seconds on Intel. The longest run of nearly silent 10 ms analysis blocks within the active interval is 20 ms on NVIDIA and 10/30 ms on Intel. This confirms non-silent end-to-end audio and bounds the observed gaps at that analysis resolution; it does not establish audiovisual synchronization or perceptual audio quality. A forwarded key increments the fixture's key counter in every row, including the audio-disabled control.
+
+The audio-disabled Intel control retains window selection, input, adaptive bitrate, FEC, iroh-ssh, and the private test audio environment. Intel GPU frequency samples during it remain at the configured 1200 MHz maximum. Its 41.30 fps result is close to the first audio-enabled window run, but the second audio-enabled result is slower. These runs do not isolate a consistent audio overhead or explain all local variation. They also do not reproduce the previous 49.97 fps desktop-layout result with individual-window capture. Before the audio fix below, the combined-feature Intel result was 35.15–41.07 fps, separately from the layout benchmark. NVIDIA remains near 60 fps with the combined features, but Sunshine's earlier reference was video-only, so this is not a new matched audio comparison.
+
+Audio setup failures are retained as evidence. The existing PipeWire PulseAudio server produced `audio: Timeout`; an independent recorder also timed out, wrote zero samples, and had no assigned source. Creating null sinks before or after the VT switch did not resolve that probe. A private PulseAudio 17.0+r98 server was then extracted from the official Manjaro package, with its SHA-256 checked against the local pacman database, without installation or service restarts. Some shared-memory runs received audio packets but recorded silence; one additionally recorded the source tone independently. The private server logged memfd registration errors and socket-copy fallback. Disabling shared memory/memfd produced the passing final NVIDIA and Intel socket runs. This is an isolated test-environment workaround, not a fix or successful revalidation of the user's running PipeWire service. No audio is played through speakers.
+
+Passing evidence is in `target/performance/nvenc-features4k-socket-final`, `qsv-features4k-final`, `qsv-features4k-socket-final`, `qsv-features4k-noaudio`, and their audio/display directories. Each includes streaming statistics, input evidence, full-resolution screenshots, and pixel verification; audio runs also retain PCM and tone/gap summaries. Package provenance and setup probes are in `audio-reference`, `audio-setup-probe`, and `audio-route-probe`. Failed combined attempts are retained under `qsv-features4k`, `qsv-features4k-private`, and `nvenc-features4k-final`. Short successful audio-routing probes are separate from the 60-second results.
+
+These checks use one machine and 4K framebuffers/pixmaps with a 1080p physical panel. They do not measure physical 4K scanout, LAN/WAN performance, or input-to-photon latency. Helpers restore the original framebuffer/VT, remove their X server, SSH/iroh-ssh processes, temporary identities, private audio server/sinks, and session state. Existing user services and host boot configuration remain unchanged. No application source changes were needed for this validation milestone.
+
+## Audio underrun recovery and final 4K checkpoint
+
+The earlier audio checks established transport and non-silence, but missed strong 100 Hz packet-rate modulation. Further spectral analysis found interrupted playback despite the correct 440 Hz dominant tone. A focused capture → Opus → playback probe reproduced a separate sustained-silence failure after a 250 ms processing stall: the capture monitor remained at RMS 2047, while playback RMS fell from 2049 to zero for the rest of the observation. These failures cannot be attributed to the private server's memfd warnings alone.
+
+Playback now uses a 3,840-byte prebuffer, matching the existing 20 ms target buffer at 48 kHz stereo S16. [PulseAudio documents that a zero prebuffer selects manual start/stop control and permits the read index to overtake the write index during an underrun](https://www.freedesktop.org/software/pulseaudio/doxygen/structpa__buffer__attr.html); this application does not implement that manual control. Positive prebuffering allows playback to resume after refilling. The same stalled capture/playback probe now retains RMS 2049 and approximately −64.6 dBc combined 340/540 Hz sidebands in samples both before and after the stall. The 20 ms buffer setting is not a measurement of total audio or audiovisual latency.
+
+Final runs repeat the individual-window setup above for 60 seconds per GPU, with real iroh-ssh authentication, direct Iroh, audio, input, adaptive bitrate, FEC 20, and a 38,988 kbit/s ceiling. Both private PulseAudio servers have shared memory/memfd enabled, so these runs do not need the earlier socket-only workaround. The user's separate PipeWire capture timeout remains unresolved; no user audio service was changed.
+
+| # | GPU and encoder | Decoded fps | GPU-presented frames | Encode-path mean | Decode mean | Encoded payload | Presentation drops |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | NVIDIA NVENC | 59.11 | 3,549 | 10.13 ms | 5.64 ms | 38.41 Mbit/s | 0 |
+| 2 | Intel QSV | 41.06 | 2,458 | 23.60 ms | 0.44 ms | 26.64 Mbit/s | 7 |
+
+NVIDIA has zero expired frames and one sender timeout; Intel has 11 expired frames and zero sender timeouts. Both have zero recovery requests, zero CPU video uploads, and zero presentation copies. Source animation runs at 59.75/59.64 fps respectively. Full 3840×2160 screenshots verify orientation and changing image content, and forwarded keyboard input changes the source fixture's key counter. Actual hardware paths are NVENC/CUDA/NVIDIA GL and QSV/VAAPI/Intel GL, respectively.
+
+Independent playback recordings contain 5,899/5,910 received audio packets and 58.97/59.12 seconds of active tone for NVIDIA/Intel. The longest nearly silent run in 10 ms blocks is 0/20 ms respectively. Additional one-second analysis windows at seconds 2, 12, 22, 32, 42, and 52 all show a dominant 440 Hz tone, RMS approximately 2049.72, and combined packet-rate sidebands approximately −64.6 dBc. These checks detect the previously missed interruption/modulation; they do not establish perceptual quality for arbitrary audio or audiovisual synchronization.
+
+The audio fix does not establish a video throughput improvement: the final rates are essentially the earlier 59.12/41.07 fps results. NVIDIA's previous matched video-only desktop comparison remains 58.93 versus Sunshine/Moonlight's 60.02 fps. Intel's previous capped desktop-layout result remains 49.97 fps; this individual-window result is 41.06 fps. Different capture modes and enabled features must not be merged into one comparison. Physical 4K scanout, LAN/WAN performance, and input-to-photon latency remain unmeasured.
+
+Brief encoder-only H.264 tuning and HEVC probes did not identify a useful gain for this checkpoint. A temporary QSV VPP conversion path reached 36.34 fps in a short window run and was removed; production video code remains unchanged from the prior checkpoint. No HuC or host boot changes were made.
+
+Evidence is under `target/performance/nvenc-features4k-prebuf-final` and `qsv-features4k-prebuf-final`, including `stats.json`, `summary.json`, `audio-summary.json`, `audio-quality.json`, input evidence, screenshots, and `pixel-verification.json`. Their audio/display directories retain setup logs. The before/after stall recordings are in `audio-stalled-before` and `audio-stalled-after`; exploratory logs are in `intel-codec-probes`. Release workspace tests pass (16 ordinary tests; hardware/native cases opt-in), as do release build, Clippy with warnings denied, formatting, and diff checks. The two final native 4K runs provide the actual GPU/audio/input validation for this change. Work pauses at this checkpoint; the overall performance goal remains open.
+
+## Proposed Intel HuC verification
+
+The running kernel is Manjaro `6.12.112-1-MANJARO`; `i915.enable_guc` is at its automatic default (`-1`) and the runtime reports HuC disabled. The Comet Lake HuC firmware is already installed at `/usr/lib/firmware/i915/cml_huc_4.0.0.bin.zst`. The module documents bit 2 as HuC loading; [Intel recommends `enable_guc=2` for low-power bitrate control on these older platforms](https://github.com/intel/media-driver#known-issues-and-limitations). This host has early KMS and `modconf` in its initramfs hooks, and one `linux612` initramfs preset.
+
+An optional further experiment is to create `/etc/modprobe.d/iroh-view-huc.conf` containing `options i915 enable_guc=2`, preserve the current `/boot/initramfs-6.12-x86_64.img`, rebuild only the `linux612` preset, and verify that the new configuration and required firmware are present in the image. This needs a later reboot to load the setting. After reboot, check HuC authentication, repeat the low-power CBR hardware-codec probe, and run the full native 4K/adaptive-CBR/FEC suite plus a matched bitrate benchmark. Enabling firmware alone would not establish performance or stability. QSV now supplies a faster capped-bitrate path independently of this proposal.
+
+This host-wide configuration change and reboot have not been performed. They are outside the isolated checkout work. Rollback would remove the new configuration and restore the saved initramfs, or rebuild it without the option, before rebooting. The running desktop driver will not be unloaded as a shortcut.

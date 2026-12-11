@@ -18,7 +18,7 @@ fn stream(direction: Direction) -> Result<Simple> {
     let buffer = BufferAttr {
         maxlength: 19200,
         tlength: 3840,
-        prebuf: 0,
+        prebuf: 3840,
         minreq: 1920,
         fragsize: 1920,
     };

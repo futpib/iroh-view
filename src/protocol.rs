@@ -70,7 +70,8 @@ impl StreamRequest {
         );
         ensure!(self.fec <= 50, "FEC must be 0..50 percent");
         ensure!(
-            ["auto", "h264_nvenc", "h264_vaapi", "libx264"].contains(&self.encoder.as_str()),
+            ["auto", "h264_nvenc", "h264_vaapi", "h264_qsv", "libx264"]
+                .contains(&self.encoder.as_str()),
             "unsupported encoder"
         );
         Ok(())

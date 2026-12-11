@@ -2,9 +2,12 @@ use serde_json::Value;
 use std::{
     fs::{self, File},
     process::{Child, Command},
+    sync::Mutex,
     thread::sleep,
     time::{Duration, Instant},
 };
+
+static NATIVE_DISPLAY: Mutex<()> = Mutex::new(());
 
 struct Process(Child);
 struct TestDirectory(Option<tempfile::TempDir>);
@@ -96,6 +99,9 @@ fn profile(command: &mut Command) -> &mut Command {
     command
 }
 fn assert_video(stats: &Value, tracks: usize) {
+    if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_DECODER") {
+        assert_eq!(stats["decoder"], expected);
+    }
     if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_CONGESTION") {
         for timing in stats["host_timing"].as_array().unwrap() {
             assert_eq!(timing["congestion"], expected);
@@ -109,7 +115,10 @@ fn assert_video(stats: &Value, tracks: usize) {
     if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_LOW_POWER") {
         for timing in stats["host_timing"].as_array().unwrap() {
             let source = timing["source"].as_u64().unwrap().to_string();
-            if stats["encoders"][&source] == "h264_vaapi" {
+            if matches!(
+                stats["encoders"][&source].as_str(),
+                Some("h264_vaapi" | "h264_qsv")
+            ) {
                 assert_eq!(timing["low_power"], expected == "1");
             }
         }
@@ -117,7 +126,10 @@ fn assert_video(stats: &Value, tracks: usize) {
     if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_GPU_CAPTURE") {
         for timing in stats["host_timing"].as_array().unwrap() {
             let source = timing["source"].as_u64().unwrap().to_string();
-            if stats["encoders"][&source] == "h264_vaapi" {
+            if matches!(
+                stats["encoders"][&source].as_str(),
+                Some("h264_vaapi" | "h264_nvenc" | "h264_qsv")
+            ) {
                 assert_eq!(
                     timing["capture_backend"].as_str().unwrap().contains("DRI3"),
                     expected == "1",
@@ -136,7 +148,10 @@ fn assert_video(stats: &Value, tracks: usize) {
     if let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_GPU_CONVERT") {
         for timing in stats["host_timing"].as_array().unwrap() {
             let source = timing["source"].as_u64().unwrap().to_string();
-            if stats["encoders"][&source] == "h264_vaapi" {
+            if matches!(
+                stats["encoders"][&source].as_str(),
+                Some("h264_vaapi" | "h264_nvenc" | "h264_qsv")
+            ) {
                 assert_eq!(
                     timing["gpu_conversion"],
                     expected == "1",
@@ -333,7 +348,123 @@ fn click_viewer() {
 
 #[test]
 #[ignore = "requires an active native Xorg display, a window manager, and xdotool; see README"]
+fn native_encoder_fallback_reports_streaming_and_fatal_errors() {
+    let _display_lock = NATIVE_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    let info = Command::new("xdpyinfo").output().unwrap();
+    assert!(info.status.success());
+    assert!(!String::from_utf8_lossy(&info.stdout).contains("XWAYLAND"));
+    let dir = TestDirectory(Some(tempfile::tempdir().unwrap()));
+    let report = dir.path().join("fixture.json");
+    let _fixture = spawn(
+        binary()
+            .args(["fixture", "--windows", "1", "--duration", "30", "--report"])
+            .arg(&report),
+        &dir.path().join("fixture.log"),
+    );
+    let fixture = wait_file(&report);
+    let window = fixture["windows"][0].as_u64().unwrap().to_string();
+    let session = format!("native-fallback-{}", std::process::id());
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap();
+    let session_file = std::path::Path::new(&runtime).join(format!("iroh-view/{session}"));
+    let _session_files = SessionFiles(session_file.clone());
+    let host_log = dir.path().join("host.log");
+    let _host = spawn(
+        binary()
+            .args(["host", "--no-relay", "--session", &session])
+            .env("LIBVA_DRIVER_NAME", "iroh_view_nonexistent_test_driver")
+            .env("CUDA_VISIBLE_DEVICES", "-1"),
+        &host_log,
+    );
+    wait_file(&session_file.with_extension("json"));
+    let stats_path = dir.path().join("stats.json");
+    let mut viewer = spawn(
+        binary()
+            .args([
+                "view",
+                "local",
+                "--session",
+                &session,
+                "--window",
+                &window,
+                "--duration",
+                "4",
+                "--stats",
+            ])
+            .arg(&stats_path),
+        &dir.path().join("viewer.log"),
+    );
+    viewer_window();
+    sleep(Duration::from_secs(1));
+    let first = red_marker_position();
+    sleep(Duration::from_millis(200));
+    let second = red_marker_position();
+    assert!(
+        (first.0 - second.0).abs() > 20.0,
+        "fallback video did not advance"
+    );
+    assert!(viewer.0.wait().unwrap().success());
+    let stats = wait_file(&stats_path);
+    assert!(stats["frames"].as_u64().unwrap() > 40);
+    assert!(stats["rendered"].as_u64().unwrap() > 20);
+    assert_eq!(stats["active_sources"], 1);
+    let renderer = stats["renderer"].as_str().unwrap().to_lowercase();
+    assert!(!renderer.contains("llvmpipe") && !renderer.contains("softpipe"));
+    assert!(
+        stats["encoders"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|v| v == "libx264")
+    );
+    let log = fs::read_to_string(&host_log).unwrap();
+    assert!(
+        log.contains("Host ready: waiting for an authenticated viewer"),
+        "{log}"
+    );
+    assert!(log.contains("Encoder probe unavailable:"), "{log}");
+    assert!(log.contains("Encoder ready: libx264;"), "{log}");
+    assert!(
+        log.contains("Encoder fallback: hardware encoding unavailable; continuing with libx264"),
+        "{log}"
+    );
+    assert!(
+        log.contains("first encoded frame submitted to Iroh"),
+        "{log}"
+    );
+    assert!(!log.contains("stream error:"), "{log}");
+
+    let fatal = binary()
+        .args([
+            "view",
+            "local",
+            "--session",
+            &session,
+            "--window",
+            &window,
+            "--encoder",
+            "h264_nvenc",
+            "--duration",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    fs::write(dir.path().join("fatal-viewer.log"), &fatal.stderr).unwrap();
+    assert!(
+        !fatal.status.success(),
+        "explicit unavailable encoder must fail"
+    );
+    let log = fs::read_to_string(&host_log).unwrap();
+    assert!(
+        log.contains("stream error: capture: no usable encoder:"),
+        "{log}"
+    );
+    eprintln!("fallback and fatal host logs:\n{log}");
+}
+
+#[test]
+#[ignore = "requires an active native Xorg display, a window manager, and xdotool; see README"]
 fn native_capture_render_input_and_source_lifecycle() {
+    let _display_lock = NATIVE_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
     let display = std::env::var("DISPLAY").expect("set DISPLAY to a native Xorg server");
     assert!(display.starts_with(':'), "requires local Xorg");
     let info = Command::new("xdpyinfo").output().unwrap();
@@ -461,6 +592,13 @@ fn native_capture_render_input_and_source_lifecycle() {
         );
         let stats = wait_file(&stats_path);
         assert_video(&stats, tracks);
+        if index != 5
+            && let Ok(expected) = std::env::var("IROH_VIEW_EXPECT_ENCODER")
+        {
+            for encoder in stats["encoders"].as_object().unwrap().values() {
+                assert_eq!(encoder, &expected);
+            }
+        }
         if index == 0 {
             assert!(
                 wait_file(&report)["buttons"].as_u64().unwrap() > 0,

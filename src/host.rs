@@ -82,6 +82,7 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
         info,
         _lock: lock,
     };
+    let display_name = display.name();
     drop(display);
     let endpoint = connection::endpoint(no_relay).await?;
     if !no_relay {
@@ -89,7 +90,11 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
     }
     let grants: Grants = Arc::default();
     let limit = Arc::new(Semaphore::new(8));
-    eprintln!("Publishing session {name}; endpoint {}", endpoint.id());
+    eprintln!(
+        "Publishing session {name}; X11 display {display_name}; endpoint {}",
+        endpoint.id()
+    );
+    eprintln!("Host ready: waiting for an authenticated viewer; video has not started.");
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
@@ -146,6 +151,7 @@ const SEND_BUDGET: Duration = Duration::from_millis(20);
 
 #[derive(Default)]
 struct Delivery {
+    started: bool,
     waiting: bool,
     last_request: Option<Instant>,
     capture_to_send: crate::metrics::Samples,
@@ -286,6 +292,16 @@ fn capture(
                             request.qp,
                         )?;
                         let capture = x11::Capture::new(source, encoder.gpu_conversion())?;
+                        eprintln!(
+                            "Source ready: {} 0x{:x} {:?}, {}x{}; encoder={}; capture={}",
+                            source.kind,
+                            source.id,
+                            source.title,
+                            source.width & !1,
+                            source.height & !1,
+                            encoder.name,
+                            capture.name()
+                        );
                         tx.blocking_send(Output::Control(ServerMessage::Encoder {
                             source: source.id,
                             name: encoder.name.clone(),
@@ -465,6 +481,11 @@ async fn serve(conn: Connection) -> Result<()> {
         _ => anyhow::bail!("expected list or subscribe"),
     };
     request.validate()?;
+    let client = conn.remote_id();
+    eprintln!(
+        "Viewer authenticated: {client}; selection={:?}; audio={}; input={}; adaptive bitrate={}; FEC={} percent",
+        request.selection, request.audio, request.input, request.adaptive_bitrate, request.fec
+    );
     let congestion = conn
         .paths()
         .iter()
@@ -606,7 +627,16 @@ async fn serve(conn: Connection) -> Result<()> {
                         match &mut message {
                             ServerMessage::Sources(sources) => {
                                 active_tracks = sources.len();
+                                if sources.is_empty() {
+                                    eprintln!("Viewer {client}: waiting for a matching mapped source; no video to send yet.");
+                                }
                                 delivery.retain(|id, _| *id == 0 || sources.iter().any(|s| s.id == *id));
+                            }
+                            ServerMessage::Encoder { source, name, capture, .. } => {
+                                eprintln!("Viewer {client}: source 0x{source:x} uses {name}; capture={capture}");
+                            }
+                            ServerMessage::Error(error) => {
+                                eprintln!("Viewer {client}: stream error: {error}");
                             }
                             ServerMessage::Performance(metrics) => {
                                 for timing in metrics {
@@ -620,7 +650,6 @@ async fn serve(conn: Connection) -> Result<()> {
                                     }
                                 }
                             }
-                            _ => (),
                         }
                         write_message(&mut send, &message).await?;
                     }
@@ -651,6 +680,14 @@ async fn serve(conn: Connection) -> Result<()> {
                         state.enqueue.record(now.elapsed());
                         if complete {
                             state.delivered(frame.key);
+                            if !state.started {
+                                state.started = true;
+                                if frame.source == 0 {
+                                    eprintln!("Viewer {client}: audio started; first Opus packet submitted to Iroh.");
+                                } else {
+                                    eprintln!("Viewer {client}: video started for source 0x{:x}; first encoded frame submitted to Iroh. Viewer display is not confirmed by this message.", frame.source);
+                                }
+                            }
                         } else {
                             state.timeouts += 1;
                             if backpressure { timeout_count += 1; }
@@ -665,6 +702,7 @@ async fn serve(conn: Connection) -> Result<()> {
         }
     }
     drop(reader);
+    eprintln!("Viewer {client}: stream ended.");
     conn.close(0u32.into(), b"stream ended");
     Ok(())
 }

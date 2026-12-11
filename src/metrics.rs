@@ -10,7 +10,7 @@ pub struct Timing {
     pub max_ms: f64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Samples {
     count: u64,
     total: f64,

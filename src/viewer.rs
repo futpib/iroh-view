@@ -1,18 +1,33 @@
-use crate::{audio, codec::Decoder, connection::Peer, protocol::*, x11::GlWindow};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{
+    audio,
+    codec::{DecodePreference, Decoder, VideoCodec},
+    connection::Peer,
+    cuda::{self, CudaGlRegistration, SurfaceFormat},
+    protocol::*,
+    x11::GlWindow,
+};
+use anyhow::{Result, bail, ensure};
+use ffmpeg_next::{
+    format::Pixel,
+    frame,
+    software::scaling::{context::Context as Scaler, flag::Flags},
+};
 use glow::HasContext;
 use serde::Serialize;
 use std::{
     collections::HashMap,
+    os::fd::RawFd,
     path::PathBuf,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 use x11_dl::xlib;
+
+const RING_SLOTS: usize = 3;
 
 #[derive(Default, Serialize)]
 struct Stats {
@@ -44,31 +59,201 @@ struct Stats {
     fec_recovered_frames: u64,
     fec_percent: u8,
 }
-struct Texture {
+
+/// Eventfd-based zero-polling wakeup for the viewer UI thread.
+struct WakeFd(RawFd);
+
+impl WakeFd {
+    fn new() -> Result<Self> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        ensure!(fd >= 0, "eventfd failed: {}", std::io::Error::last_os_error());
+        Ok(Self(fd))
+    }
+
+    fn signal(&self) {
+        let one: u64 = 1;
+        unsafe {
+            let _ = libc::write(self.0, (&one as *const u64).cast(), 8);
+        }
+    }
+
+    fn drain(&self) {
+        let mut buf: u64 = 0;
+        unsafe {
+            let _ = libc::read(self.0, (&mut buf as *mut u64).cast(), 8);
+        }
+    }
+
+    fn raw(&self) -> RawFd {
+        self.0
+    }
+}
+
+impl Drop for WakeFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+/// CPU-side NV12 download/conversion scratchpad owned by the UI thread for fallback uploads,
+/// avoiding 33 MB CPU RGBA swscale conversions.
+struct SwNv12Converter {
+    downloaded: Option<frame::Video>,
+    scratch: Option<frame::Video>,
+    scaler: Option<Scaler>,
+    shape: (Pixel, u32, u32),
+}
+
+impl Default for SwNv12Converter {
+    fn default() -> Self {
+        Self {
+            downloaded: None,
+            scratch: None,
+            scaler: None,
+            shape: (Pixel::None, 0, 0),
+        }
+    }
+}
+
+impl SwNv12Converter {
+    fn prepare<'a>(&'a mut self, input: &'a frame::Video) -> Result<&'a frame::Video> {
+        let is_hw = matches!(input.format(), Pixel::VAAPI | Pixel::CUDA);
+        let sw: &frame::Video = if is_hw {
+            let buf = self.downloaded.get_or_insert_with(frame::Video::empty);
+            unsafe {
+                ffmpeg_next::ffi::av_frame_unref(buf.as_mut_ptr());
+                let code = ffmpeg_next::ffi::av_hwframe_transfer_data(
+                    buf.as_mut_ptr(),
+                    input.as_ptr(),
+                    0,
+                );
+                ensure!(code >= 0, "hwframe transfer: {}", ffmpeg_next::Error::from(code));
+            }
+            self.downloaded.as_ref().unwrap()
+        } else {
+            input
+        };
+        if matches!(sw.format(), Pixel::NV12 | Pixel::P010LE | Pixel::YUV444P) {
+            return Ok(sw);
+        }
+        let shape = (sw.format(), sw.width(), sw.height());
+        if self.shape != shape {
+            self.scaler = Some(Scaler::get(
+                shape.0,
+                shape.1,
+                shape.2,
+                Pixel::NV12,
+                shape.1,
+                shape.2,
+                Flags::FAST_BILINEAR,
+            )?);
+            self.shape = shape;
+        }
+        let dst = self.scratch.get_or_insert_with(frame::Video::empty);
+        self.scaler.as_mut().unwrap().run(sw, dst)?;
+        Ok(self.scratch.as_ref().unwrap())
+    }
+}
+
+fn color_params(frame: &frame::Video) -> ([f32; 9], [f32; 3], bool) {
+    unsafe {
+        let ptr = frame.as_ptr();
+        let full = (*ptr).color_range == ffmpeg_next::ffi::AVColorRange::AVCOL_RANGE_JPEG;
+        let spc = (*ptr).colorspace;
+        let bt2020 = matches!(
+            spc,
+            ffmpeg_next::ffi::AVColorSpace::AVCOL_SPC_BT2020_NCL
+                | ffmpeg_next::ffi::AVColorSpace::AVCOL_SPC_BT2020_CL
+        );
+        let bt709 = spc == ffmpeg_next::ffi::AVColorSpace::AVCOL_SPC_BT709;
+        let is_hdr =
+            (*ptr).color_trc == ffmpeg_next::ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084;
+        let (y, rv, gu, gv, bu) = if bt2020 {
+            if full {
+                (1.0, 1.474600, -0.164553, -0.571353, 1.881400)
+            } else {
+                (1.164383, 1.678674, -0.187326, -0.650424, 2.141772)
+            }
+        } else {
+            match (full, bt709) {
+                (false, false) => (1.164383, 1.596027, -0.391762, -0.812968, 2.017232),
+                (false, true) => (1.164383, 1.792741, -0.213249, -0.532909, 2.112402),
+                (true, false) => (1.0, 1.402, -0.344136, -0.714136, 1.772),
+                (true, true) => (1.0, 1.5748, -0.187324, -0.468124, 1.8556),
+            }
+        };
+        (
+            [y, y, y, 0.0, gu, bu, rv, gv, 0.0],
+            [
+                if full { 0.0 } else { 16.0 / 255.0 },
+                128.0 / 255.0,
+                128.0 / 255.0,
+            ],
+            is_hdr,
+        )
+    }
+}
+
+struct TextureSlot {
     id: glow::Texture,
+    chroma: glow::Texture,
+    chroma_v: glow::Texture,
     width: u32,
     height: u32,
-    chroma: glow::Texture,
-    // Keep the VA surface alive until the last GL read completes; otherwise the decoder can reuse it.
-    dma: Option<ffmpeg_next::frame::Video>,
-    cuda: Option<crate::cuda_gl::Textures>,
+    /// 0 = RGBA, 1 = 2-plane NV12/P010, 2 = 3-plane YUV444.
+    yuv_mode: i32,
+    sw_format: Pixel,
+    // Keep the VAAPI/CUDA hardware frame alive until the GL read fence completes.
+    hw_hold: Option<frame::Video>,
+    cuda_gl: Option<CudaGlRegistration>,
     fence: Option<glow::Fence>,
-    import_failed: bool,
+}
+
+struct Texture {
+    slots: [TextureSlot; RING_SLOTS],
+    active: usize,
+    next: usize,
+    has_frame: bool,
+    dmabuf_import_failed: bool,
+    dmabuf_verified: bool,
+    cuda_import_failed: bool,
     matrix: [f32; 9],
     offset: [f32; 3],
+    hdr: bool,
 }
+
 enum Upload {
     Gpu,
     Copy,
     Busy,
 }
+
+struct Uniforms {
+    image: Option<glow::UniformLocation>,
+    chroma: Option<glow::UniformLocation>,
+    chroma_v: Option<glow::UniformLocation>,
+    yuv: Option<glow::UniformLocation>,
+    hdr: Option<glow::UniformLocation>,
+    conversion: Option<glow::UniformLocation>,
+    offset: Option<glow::UniformLocation>,
+    rect: Option<glow::UniformLocation>,
+}
+
 struct Canvas {
     window: GlWindow,
     program: glow::Program,
+    uniforms: Uniforms,
     vao: glow::VertexArray,
     textures: HashMap<u64, Texture>,
     sources: Vec<Source>,
+    cursor_tex: glow::Texture,
+    cursor_shape: Option<(u16, u16, u16, u16)>,
+    cursor_pos: Option<(i32, i32)>,
+    cursor_visible: bool,
     dirty: bool,
+    sw_nv12: SwNv12Converter,
 }
 
 impl Canvas {
@@ -91,7 +276,49 @@ impl Canvas {
                 ),
                 (
                     glow::FRAGMENT_SHADER,
-                    "#version 130\nin vec2 uv; out vec4 color; uniform sampler2D image; uniform sampler2D chroma; uniform int yuv; uniform mat3 conversion; uniform vec3 offset; void main(){ if(yuv==0){color=texture(image,uv);}else{vec3 c=vec3(texture(image,uv).r,texture(chroma,uv).rg);color=vec4(conversion*(c-offset),1);}}",
+                    "#version 130
+in vec2 uv;
+out vec4 color;
+uniform sampler2D image;
+uniform sampler2D chroma;
+uniform sampler2D chroma_v;
+uniform int yuv;
+uniform int hdr;
+uniform mat3 conversion;
+uniform vec3 offset;
+vec3 pq_to_linear(vec3 pq) {
+    vec3 p = clamp(pq, 0.0, 1.0);
+    vec3 pm = pow(p, vec3(1.0 / 78.84375));
+    vec3 num = max(pm - 0.8359375, 0.0);
+    vec3 den = max(18.8515625 - 18.6875 * pm, 1e-6);
+    return pow(num / den, vec3(1.0 / 0.1593017578125)) * 10000.0;
+}
+void main() {
+    if (yuv == 0) {
+        color = texture(image, uv);
+        return;
+    }
+    vec3 c;
+    if (yuv == 2) {
+        c = vec3(texture(image, uv).r, texture(chroma, uv).r, texture(chroma_v, uv).r);
+    } else {
+        c = vec3(texture(image, uv).r, texture(chroma, uv).rg);
+    }
+    vec3 rgb = conversion * (c - offset);
+    if (hdr == 1) {
+        vec3 lin2020 = pq_to_linear(rgb) / 203.0;
+        mat3 bt2020_to_709 = mat3(
+             1.660491, -0.124550, -0.018151,
+            -0.587641,  1.132900, -0.100579,
+            -0.072850, -0.008349,  1.118730
+        );
+        vec3 lin709 = max(bt2020_to_709 * lin2020, 0.0);
+        vec3 knee = 0.8 + 0.2 * (1.0 - exp(-max(lin709 - 0.8, 0.0) / 0.2));
+        vec3 mapped = mix(lin709, knee, step(vec3(0.8), lin709));
+        rgb = mix(mapped * 12.92, 1.055 * pow(max(mapped, 0.0), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), mapped));
+    }
+    color = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+}",
                 ),
             ] {
                 let shader = gl.create_shader(kind).map_err(anyhow::Error::msg)?;
@@ -111,183 +338,457 @@ impl Canvas {
                 "shader link: {}",
                 gl.get_program_info_log(program)
             );
+            let uniforms = Uniforms {
+                image: gl.get_uniform_location(program, "image"),
+                chroma: gl.get_uniform_location(program, "chroma"),
+                chroma_v: gl.get_uniform_location(program, "chroma_v"),
+                yuv: gl.get_uniform_location(program, "yuv"),
+                hdr: gl.get_uniform_location(program, "hdr"),
+                conversion: gl.get_uniform_location(program, "conversion"),
+                offset: gl.get_uniform_location(program, "offset"),
+                rect: gl.get_uniform_location(program, "rect"),
+            };
             let vao = gl.create_vertex_array().map_err(anyhow::Error::msg)?;
+            let cursor_tex = gl.create_texture().map_err(anyhow::Error::msg)?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(cursor_tex));
+            for param in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::LINEAR as i32);
+            }
+            for param in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::CLAMP_TO_EDGE as i32);
+            }
             Ok(Self {
                 window,
                 program,
+                uniforms,
                 vao,
                 textures: HashMap::new(),
                 sources: Vec::new(),
+                cursor_tex,
+                cursor_shape: None,
+                cursor_pos: None,
+                cursor_visible: false,
                 dirty: true,
+                sw_nv12: SwNv12Converter::default(),
             })
         }
     }
+
+    fn create_slot(gl: &glow::Context) -> Result<TextureSlot> {
+        unsafe {
+            let id = gl.create_texture().map_err(anyhow::Error::msg)?;
+            let chroma = gl.create_texture().map_err(anyhow::Error::msg)?;
+            let chroma_v = gl.create_texture().map_err(anyhow::Error::msg)?;
+            for texture in [id, chroma, chroma_v] {
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                for param in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::LINEAR as i32);
+                }
+                for param in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::CLAMP_TO_EDGE as i32);
+                }
+            }
+            Ok(TextureSlot {
+                id,
+                chroma,
+                chroma_v,
+                width: 0,
+                height: 0,
+                yuv_mode: 1,
+                sw_format: Pixel::None,
+                hw_hold: None,
+                cuda_gl: None,
+                fence: None,
+            })
+        }
+    }
+
     fn upload(
         &mut self,
         source: u64,
-        frame: &ffmpeg_next::frame::Video,
-        decoder: &mut Decoder,
+        frame: frame::Video,
+        pre_exported_dma: Option<frame::Video>,
+        export_vaapi_flag: &AtomicBool,
     ) -> Result<Upload> {
         self.window.make_current();
-        unsafe {
-            let gl = &self.window.gl;
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.textures.entry(source) {
-                let id = gl.create_texture().map_err(anyhow::Error::msg)?;
-                let chroma = gl.create_texture().map_err(anyhow::Error::msg)?;
-                for texture in [id, chroma] {
-                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                    for param in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-                        gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::LINEAR as i32);
-                    }
-                    for param in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
-                        gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::CLAMP_TO_EDGE as i32);
-                    }
-                }
-                entry.insert(Texture {
-                    id,
-                    width: 0,
-                    height: 0,
-                    chroma,
-                    dma: None,
-                    cuda: None,
-                    fence: None,
-                    import_failed: false,
-                    matrix: [
-                        1.164383, 1.164383, 1.164383, 0.0, -0.391762, 2.017232, 1.596027,
-                        -0.812968, 0.0,
-                    ],
-                    offset: [16.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0],
-                });
-            }
-            let texture = self.textures.get_mut(&source).unwrap();
-            if let Some(fence) = texture.fence {
-                match gl.client_wait_sync(fence, 0, 0) {
+        let gl = &self.window.gl;
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.textures.entry(source) {
+            let slots = [
+                Self::create_slot(gl)?,
+                Self::create_slot(gl)?,
+                Self::create_slot(gl)?,
+            ];
+            entry.insert(Texture {
+                slots,
+                active: 0,
+                next: 0,
+                has_frame: false,
+                dmabuf_import_failed: false,
+                dmabuf_verified: false,
+                cuda_import_failed: false,
+                matrix: [
+                    1.164383, 1.164383, 1.164383, 0.0, -0.391762, 2.017232, 1.596027, -0.812968,
+                    0.0,
+                ],
+                offset: [16.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0],
+                hdr: false,
+            });
+        }
+        let texture = self.textures.get_mut(&source).unwrap();
+
+        // Pick the next idle slot in the 3-slot ring; never drop a frame just because
+        // the previously drawn slot's GL fence is still in flight on the GPU.
+        let mut chosen = None;
+        for step in 0..RING_SLOTS {
+            let idx = (texture.next + step) % RING_SLOTS;
+            let slot = &mut texture.slots[idx];
+            if let Some(fence) = slot.fence {
+                match unsafe { gl.client_wait_sync(fence, 0, 0) } {
                     glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => {
-                        gl.delete_sync(fence);
-                        texture.fence = None;
+                        unsafe { gl.delete_sync(fence) };
+                        slot.fence = None;
+                        slot.hw_hold = None;
+                        chosen = Some(idx);
+                        break;
                     }
-                    glow::TIMEOUT_EXPIRED => return Ok(Upload::Busy),
+                    glow::TIMEOUT_EXPIRED => continue,
                     error => bail!("GPU presentation fence failed: {error:#x}"),
                 }
+            } else {
+                chosen = Some(idx);
+                break;
             }
-            if matches!(
-                frame.format(),
-                ffmpeg_next::format::Pixel::VAAPI | ffmpeg_next::format::Pixel::CUDA
-            ) && !texture.import_failed
-                && std::env::var("IROH_VIEW_GPU_IMPORT").as_deref() != Ok("0")
-            {
-                let imported = (|| -> Result<Option<ffmpeg_next::frame::Video>> {
-                    if frame.format() == ffmpeg_next::format::Pixel::CUDA {
-                        if !texture
-                            .cuda
-                            .as_ref()
-                            .is_some_and(|cuda| cuda.matches(frame))
-                        {
-                            texture.cuda = None;
-                            texture.cuda = Some(crate::cuda_gl::Textures::new(
-                                gl,
-                                [texture.id, texture.chroma],
-                                frame,
-                            )?);
-                        }
-                        texture.cuda.as_mut().unwrap().upload(frame)?;
-                        return Ok(None);
-                    }
-                    texture.cuda = None;
-                    let egl = self
-                        .window
-                        .egl
-                        .as_ref()
-                        .context("EGL DMA-BUF presentation unavailable")?;
-                    let dma = crate::graphics::export_frame(frame)?;
+        }
+        let Some(slot_idx) = chosen else {
+            return Ok(Upload::Busy);
+        };
+
+        let gpu_import_enabled = std::env::var("IROH_VIEW_GPU_IMPORT").as_deref() != Ok("0");
+        let (matrix, offset, is_hdr) = color_params(&frame);
+        let w = frame.width();
+        let h = frame.height();
+
+        // Path 1: Intel / AMD VAAPI zero-copy EGL DMA-BUF import (NV12 R8+GR88, P010 R16+GR32,
+        // or 3-plane YUV444 R8+R8+R8; uses pre-exported DMA-BUF from the decode thread).
+        if frame.format() == Pixel::VAAPI
+            && !texture.dmabuf_import_failed
+            && gpu_import_enabled
+            && let Some(egl) = &self.window.egl
+        {
+            let check_err = !texture.dmabuf_verified;
+            let slot = &mut texture.slots[slot_idx];
+            let imported = (|| -> Result<(frame::Video, i32)> {
+                let dma = match pre_exported_dma {
+                    Some(dma) => dma,
+                    None => crate::graphics::export_frame(&frame)?,
+                };
+                let yuv_mode = unsafe {
                     let descriptor =
                         &*(*dma.as_ptr()).data[0].cast::<ffmpeg_next::ffi::AVDRMFrameDescriptor>();
+                    let f0 = descriptor.layers[0].format;
+                    let f1 = if descriptor.nb_layers > 1 {
+                        descriptor.layers[1].format
+                    } else {
+                        0
+                    };
+                    let f2 = if descriptor.nb_layers > 2 {
+                        descriptor.layers[2].format
+                    } else {
+                        0
+                    };
+                    let is_nv12 = descriptor.nb_layers == 2
+                        && f0 == u32::from_le_bytes(*b"R8  ")
+                        && f1 == u32::from_le_bytes(*b"GR88");
+                    let is_p010 = descriptor.nb_layers == 2
+                        && f0 == u32::from_le_bytes(*b"R16 ")
+                        && f1 == u32::from_le_bytes(*b"GR32");
+                    let is_444 = descriptor.nb_layers == 3
+                        && f0 == u32::from_le_bytes(*b"R8  ")
+                        && f1 == u32::from_le_bytes(*b"R8  ")
+                        && f2 == u32::from_le_bytes(*b"R8  ");
                     ensure!(
-                        descriptor.nb_layers == 2
-                            && descriptor.layers[0].format == u32::from_le_bytes(*b"R8  ")
-                            && descriptor.layers[1].format == u32::from_le_bytes(*b"GR88"),
-                        "DMA-BUF layout is not separate NV12 planes"
+                        is_nv12 || is_p010 || is_444,
+                        "unsupported DMA-BUF plane layout (layers={})",
+                        descriptor.nb_layers
                     );
-                    egl.import_plane(gl, &dma, 0, frame.width(), frame.height(), texture.id)?;
+                    if is_444 { 2 } else { 1 }
+                };
+                egl.import_plane(gl, &dma, 0, w, h, slot.id, check_err)?;
+                if yuv_mode == 2 {
+                    egl.import_plane(gl, &dma, 1, w, h, slot.chroma, check_err)?;
+                    egl.import_plane(gl, &dma, 2, w, h, slot.chroma_v, check_err)?;
+                } else {
                     egl.import_plane(
                         gl,
                         &dma,
                         1,
-                        frame.width().div_ceil(2),
-                        frame.height().div_ceil(2),
-                        texture.chroma,
+                        w.div_ceil(2),
+                        h.div_ceil(2),
+                        slot.chroma,
+                        check_err,
                     )?;
-                    Ok(Some(dma))
-                })();
-                match imported {
-                    Ok(dma) => {
-                        let full = (*frame.as_ptr()).color_range
-                            == ffmpeg_next::ffi::AVColorRange::AVCOL_RANGE_JPEG;
-                        let bt709 = (*frame.as_ptr()).colorspace
-                            == ffmpeg_next::ffi::AVColorSpace::AVCOL_SPC_BT709;
-                        let (y, rv, gu, gv, bu) = match (full, bt709) {
-                            (false, false) => (1.164383, 1.596027, -0.391762, -0.812968, 2.017232),
-                            (false, true) => (1.164383, 1.792741, -0.213249, -0.532909, 2.112402),
-                            (true, false) => (1.0, 1.402, -0.344136, -0.714136, 1.772),
-                            (true, true) => (1.0, 1.5748, -0.187324, -0.468124, 1.8556),
-                        };
-                        texture.matrix = [y, y, y, 0.0, gu, bu, rv, gv, 0.0];
-                        texture.offset = [
-                            if full { 0.0 } else { 16.0 / 255.0 },
-                            128.0 / 255.0,
-                            128.0 / 255.0,
-                        ];
-                        texture.dma = dma;
-                        texture.width = frame.width();
-                        texture.height = frame.height();
-                        return Ok(Upload::Gpu);
+                }
+                Ok((dma, yuv_mode))
+            })();
+            match imported {
+                Ok((dma, yuv_mode)) => {
+                    slot.cuda_gl = None;
+                    slot.hw_hold = Some(dma);
+                    slot.width = w;
+                    slot.height = h;
+                    slot.yuv_mode = yuv_mode;
+                    slot.sw_format = Pixel::None;
+                    texture.dmabuf_verified = true;
+                    texture.matrix = matrix;
+                    texture.offset = offset;
+                    texture.hdr = is_hdr;
+                    texture.active = slot_idx;
+                    texture.next = (slot_idx + 1) % RING_SLOTS;
+                    texture.has_frame = true;
+                    return Ok(Upload::Gpu);
+                }
+                Err(e) => {
+                    eprintln!("DMA-BUF presentation unavailable ({e:#}); using frame copies");
+                    texture.dmabuf_import_failed = true;
+                    export_vaapi_flag.store(false, Ordering::Release);
+                    slot.width = 0;
+                }
+            }
+        }
+
+        // Path 2: NVIDIA CUDA (NVDEC) zero-copy CUDA-GL interop (NV12, P010, YUV444P).
+        if frame.format() == Pixel::CUDA && !texture.cuda_import_failed && gpu_import_enabled {
+            let slot = &mut texture.slots[slot_idx];
+            let copied = (|| -> Result<i32> {
+                let (cuda_ctx, stream, fmt) = unsafe { cuda::frame_cuda_info(&frame)? };
+                let needs_reg = !slot
+                    .cuda_gl
+                    .as_ref()
+                    .is_some_and(|reg| reg.matches(cuda_ctx, fmt, w, h));
+                if needs_reg {
+                    slot.cuda_gl = None;
+                    slot.cuda_gl = Some(unsafe {
+                        CudaGlRegistration::register(
+                            gl,
+                            cuda_ctx,
+                            [slot.id, slot.chroma, slot.chroma_v],
+                            fmt,
+                            w,
+                            h,
+                        )?
+                    });
+                }
+                unsafe {
+                    slot.cuda_gl
+                        .as_mut()
+                        .unwrap()
+                        .copy_from_frame(&frame, stream)?;
+                }
+                Ok(if fmt == SurfaceFormat::Yuv444p { 2 } else { 1 })
+            })();
+            match copied {
+                Ok(yuv_mode) => {
+                    slot.hw_hold = Some(frame);
+                    slot.width = w;
+                    slot.height = h;
+                    slot.yuv_mode = yuv_mode;
+                    slot.sw_format = Pixel::None;
+                    texture.matrix = matrix;
+                    texture.offset = offset;
+                    texture.hdr = is_hdr;
+                    texture.active = slot_idx;
+                    texture.next = (slot_idx + 1) % RING_SLOTS;
+                    texture.has_frame = true;
+                    return Ok(Upload::Gpu);
+                }
+                Err(e) => {
+                    eprintln!("CUDA-GL presentation unavailable ({e:#}); using YUV uploads");
+                    texture.cuda_import_failed = true;
+                    slot.cuda_gl = None;
+                    slot.width = 0;
+                }
+            }
+        }
+
+        // Path 3: Fast planar YUV texture upload fallback (NV12, P010LE, or YUV444P directly
+        // to GPU YUV shader; eliminates expensive CPU RGBA swscale + upload).
+        let slot = &mut texture.slots[slot_idx];
+        slot.cuda_gl = None;
+        if slot.hw_hold.take().is_some() {
+            slot.width = 0;
+        }
+        let sw_yuv = self.sw_nv12.prepare(&frame)?;
+        let (nw, nh) = (sw_yuv.width(), sw_yuv.height());
+        let sw_fmt = sw_yuv.format();
+        let yuv_mode = if sw_fmt == Pixel::YUV444P { 2 } else { 1 };
+        let realloc = (slot.width, slot.height) != (nw, nh)
+            || slot.yuv_mode != yuv_mode
+            || slot.sw_format != sw_fmt;
+        unsafe {
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            match sw_fmt {
+                Pixel::P010LE => {
+                    let (cw, ch) = (nw.div_ceil(2), nh.div_ceil(2));
+                    gl.bind_texture(glow::TEXTURE_2D, Some(slot.id));
+                    gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, (sw_yuv.stride(0) / 2) as i32);
+                    if realloc {
+                        gl.tex_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            glow::R16 as i32,
+                            nw as i32,
+                            nh as i32,
+                            0,
+                            glow::RED,
+                            glow::UNSIGNED_SHORT,
+                            glow::PixelUnpackData::Slice(Some(sw_yuv.data(0))),
+                        );
+                    } else {
+                        gl.tex_sub_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            0,
+                            0,
+                            nw as i32,
+                            nh as i32,
+                            glow::RED,
+                            glow::UNSIGNED_SHORT,
+                            glow::PixelUnpackData::Slice(Some(sw_yuv.data(0))),
+                        );
                     }
-                    Err(e) => {
-                        eprintln!("GPU presentation unavailable ({e:#}); using frame copies");
-                        texture.import_failed = true;
-                        texture.width = 0;
+                    gl.bind_texture(glow::TEXTURE_2D, Some(slot.chroma));
+                    gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, (sw_yuv.stride(1) / 4) as i32);
+                    if realloc {
+                        gl.tex_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            glow::RG16 as i32,
+                            cw as i32,
+                            ch as i32,
+                            0,
+                            glow::RG,
+                            glow::UNSIGNED_SHORT,
+                            glow::PixelUnpackData::Slice(Some(sw_yuv.data(1))),
+                        );
+                    } else {
+                        gl.tex_sub_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            0,
+                            0,
+                            cw as i32,
+                            ch as i32,
+                            glow::RG,
+                            glow::UNSIGNED_SHORT,
+                            glow::PixelUnpackData::Slice(Some(sw_yuv.data(1))),
+                        );
+                    }
+                }
+                Pixel::YUV444P => {
+                    for (plane, tex) in [(0, slot.id), (1, slot.chroma), (2, slot.chroma_v)] {
+                        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, sw_yuv.stride(plane) as i32);
+                        if realloc {
+                            gl.tex_image_2d(
+                                glow::TEXTURE_2D,
+                                0,
+                                glow::R8 as i32,
+                                nw as i32,
+                                nh as i32,
+                                0,
+                                glow::RED,
+                                glow::UNSIGNED_BYTE,
+                                glow::PixelUnpackData::Slice(Some(sw_yuv.data(plane))),
+                            );
+                        } else {
+                            gl.tex_sub_image_2d(
+                                glow::TEXTURE_2D,
+                                0,
+                                0,
+                                0,
+                                nw as i32,
+                                nh as i32,
+                                glow::RED,
+                                glow::UNSIGNED_BYTE,
+                                glow::PixelUnpackData::Slice(Some(sw_yuv.data(plane))),
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    let (cw, ch) = (nw.div_ceil(2), nh.div_ceil(2));
+                    gl.bind_texture(glow::TEXTURE_2D, Some(slot.id));
+                    gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, sw_yuv.stride(0) as i32);
+                    if realloc {
+                        gl.tex_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            glow::R8 as i32,
+                            nw as i32,
+                            nh as i32,
+                            0,
+                            glow::RED,
+                            glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(Some(sw_yuv.data(0))),
+                        );
+                    } else {
+                        gl.tex_sub_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            0,
+                            0,
+                            nw as i32,
+                            nh as i32,
+                            glow::RED,
+                            glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(Some(sw_yuv.data(0))),
+                        );
+                    }
+                    gl.bind_texture(glow::TEXTURE_2D, Some(slot.chroma));
+                    gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, (sw_yuv.stride(1) / 2) as i32);
+                    if realloc {
+                        gl.tex_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            glow::RG8 as i32,
+                            cw as i32,
+                            ch as i32,
+                            0,
+                            glow::RG,
+                            glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(Some(sw_yuv.data(1))),
+                        );
+                    } else {
+                        gl.tex_sub_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            0,
+                            0,
+                            cw as i32,
+                            ch as i32,
+                            glow::RG,
+                            glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(Some(sw_yuv.data(1))),
+                        );
                     }
                 }
             }
-            let had_dma = texture.dma.take().is_some();
-            let had_cuda = texture.cuda.take().is_some();
-            if had_dma || had_cuda {
-                texture.width = 0;
-            }
-            let frame = decoder.rgba(frame)?;
-            gl.bind_texture(glow::TEXTURE_2D, Some(texture.id));
-            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, (frame.stride(0) / 4) as i32);
-            if (texture.width, texture.height) != (frame.width(), frame.height()) {
-                gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    glow::RGBA8 as i32,
-                    frame.width() as i32,
-                    frame.height() as i32,
-                    0,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(frame.data(0))),
-                );
-                texture.width = frame.width();
-                texture.height = frame.height();
-            } else {
-                gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    frame.width() as i32,
-                    frame.height() as i32,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(frame.data(0))),
-                );
-            }
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
         }
+        slot.width = nw;
+        slot.height = nh;
+        slot.yuv_mode = yuv_mode;
+        slot.sw_format = sw_fmt;
+        texture.matrix = matrix;
+        texture.offset = offset;
+        texture.hdr = is_hdr;
+        texture.active = slot_idx;
+        texture.next = (slot_idx + 1) % RING_SLOTS;
+        texture.has_frame = true;
         Ok(Upload::Copy)
     }
+
     fn bounds(&self) -> (f32, f32, f32, f32) {
         let x = self.sources.iter().map(|s| s.x).min().unwrap_or(0) as f32;
         let y = self.sources.iter().map(|s| s.y).min().unwrap_or(0) as f32;
@@ -305,6 +806,7 @@ impl Canvas {
             .unwrap_or(1) as f32;
         (x, y, (right - x).max(1.0), (bottom - y).max(1.0))
     }
+
     fn viewport(&self) -> (f32, f32, f32) {
         let (_, _, width, height) = self.bounds();
         let scale = (self.window.width as f32 / width).min(self.window.height as f32 / height);
@@ -314,6 +816,7 @@ impl Canvas {
             scale,
         )
     }
+
     fn hit(&self, x: i32, y: i32) -> Option<(u64, i32, i32)> {
         let (left, top, scale) = self.viewport();
         let (bx, by, _, _) = self.bounds();
@@ -330,6 +833,7 @@ impl Canvas {
             })
             .map(|s| (s.id, (x - s.x as f32) as i32, (y - s.y as f32) as i32))
     }
+
     fn draw(&mut self) {
         self.window.make_current();
         let (bx, by, _, _) = self.bounds();
@@ -341,56 +845,120 @@ impl Canvas {
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.use_program(Some(self.program));
             gl.bind_vertex_array(Some(self.vao));
+            gl.uniform_1_i32(self.uniforms.image.as_ref(), 0);
+            gl.uniform_1_i32(self.uniforms.chroma.as_ref(), 1);
+            gl.uniform_1_i32(self.uniforms.chroma_v.as_ref(), 2);
             for source in &self.sources {
-                if let Some(texture) = self.textures.get_mut(&source.id) {
+                if let Some(texture) = self.textures.get_mut(&source.id)
+                    && texture.has_frame
+                {
+                    let slot = &mut texture.slots[texture.active];
                     gl.active_texture(glow::TEXTURE0);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(texture.id));
-                    gl.uniform_1_i32(gl.get_uniform_location(self.program, "image").as_ref(), 0);
-                    gl.uniform_1_i32(
-                        gl.get_uniform_location(self.program, "yuv").as_ref(),
-                        i32::from(texture.dma.is_some() || texture.cuda.is_some()),
-                    );
-                    if texture.dma.is_some() || texture.cuda.is_some() {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(slot.id));
+                    gl.uniform_1_i32(self.uniforms.yuv.as_ref(), slot.yuv_mode);
+                    gl.uniform_1_i32(self.uniforms.hdr.as_ref(), i32::from(texture.hdr));
+                    if slot.yuv_mode != 0 {
                         gl.active_texture(glow::TEXTURE1);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(texture.chroma));
-                        gl.uniform_1_i32(
-                            gl.get_uniform_location(self.program, "chroma").as_ref(),
-                            1,
-                        );
+                        gl.bind_texture(glow::TEXTURE_2D, Some(slot.chroma));
+                        if slot.yuv_mode == 2 {
+                            gl.active_texture(glow::TEXTURE2);
+                            gl.bind_texture(glow::TEXTURE_2D, Some(slot.chroma_v));
+                        }
                         gl.uniform_matrix_3_f32_slice(
-                            gl.get_uniform_location(self.program, "conversion").as_ref(),
+                            self.uniforms.conversion.as_ref(),
                             false,
                             &texture.matrix,
                         );
                         gl.uniform_3_f32_slice(
-                            gl.get_uniform_location(self.program, "offset").as_ref(),
+                            self.uniforms.offset.as_ref(),
                             &texture.offset,
                         );
                         gl.active_texture(glow::TEXTURE0);
                     }
                     gl.uniform_4_f32(
-                        gl.get_uniform_location(self.program, "rect").as_ref(),
+                        self.uniforms.rect.as_ref(),
                         (left + (source.x as f32 - bx) * scale) / self.window.width as f32,
                         (top + (source.y as f32 - by) * scale) / self.window.height as f32,
                         source.width as f32 * scale / self.window.width as f32,
                         source.height as f32 * scale / self.window.height as f32,
                     );
                     gl.draw_arrays(glow::TRIANGLES, 0, 6);
-                    if texture.dma.is_some() || texture.cuda.is_some() {
-                        if let Some(fence) = texture.fence.take() {
+                    if slot.hw_hold.is_some() {
+                        if let Some(fence) = slot.fence.take() {
                             gl.delete_sync(fence);
                         }
-                        texture.fence = Some(
+                        slot.fence = Some(
                             gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)
                                 .expect("GPU completion fence"),
                         );
                     }
                 }
             }
+            if self.cursor_visible
+                && let (Some((cw, ch, xhot, yhot)), Some((cx, cy))) =
+                    (self.cursor_shape, self.cursor_pos)
+            {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.cursor_tex));
+                gl.uniform_1_i32(self.uniforms.yuv.as_ref(), 0);
+                gl.uniform_1_i32(self.uniforms.hdr.as_ref(), 0);
+                gl.uniform_4_f32(
+                    self.uniforms.rect.as_ref(),
+                    (left + ((cx - i32::from(xhot)) as f32 - bx) * scale)
+                        / self.window.width as f32,
+                    (top + ((cy - i32::from(yhot)) as f32 - by) * scale)
+                        / self.window.height as f32,
+                    f32::from(cw) * scale / self.window.width as f32,
+                    f32::from(ch) * scale / self.window.height as f32,
+                );
+                gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                gl.disable(glow::BLEND);
+            }
         }
         self.window.swap();
         self.dirty = false;
     }
+
+    fn set_cursor_shape(&mut self, width: u16, height: u16, xhot: u16, yhot: u16, rgba: &[u8]) {
+        if width == 0
+            || height == 0
+            || rgba.len() != usize::from(width) * usize::from(height) * 4
+        {
+            return;
+        }
+        self.window.make_current();
+        unsafe {
+            let gl = &self.window.gl;
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.cursor_tex));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                i32::from(width),
+                i32::from(height),
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(rgba)),
+            );
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+        }
+        self.cursor_shape = Some((width, height, xhot, yhot));
+        self.dirty = true;
+    }
+
+    fn set_cursor_pos(&mut self, x: i32, y: i32, visible: bool) {
+        let prev = (self.cursor_pos, self.cursor_visible);
+        self.cursor_pos = Some((x, y));
+        self.cursor_visible = visible;
+        if prev != (self.cursor_pos, self.cursor_visible) {
+            self.dirty = true;
+        }
+    }
+
     fn sample(&self) -> Vec<u8> {
         self.window.make_current();
         let mut pixel = vec![0; 4];
@@ -409,6 +977,7 @@ impl Canvas {
         }
         pixel
     }
+
     fn set_sources(&mut self, sources: Vec<Source>) {
         self.window.make_current();
         if self
@@ -423,12 +992,16 @@ impl Canvas {
         self.textures.retain(|id, texture| {
             let keep = sources.iter().any(|s| s.id == *id);
             if !keep {
-                texture.cuda = None;
                 unsafe {
-                    self.window.gl.delete_texture(texture.id);
-                    self.window.gl.delete_texture(texture.chroma);
-                    if let Some(fence) = texture.fence.take() {
-                        self.window.gl.delete_sync(fence);
+                    for slot in &mut texture.slots {
+                        slot.cuda_gl = None;
+                        slot.hw_hold = None;
+                        self.window.gl.delete_texture(slot.id);
+                        self.window.gl.delete_texture(slot.chroma);
+                        self.window.gl.delete_texture(slot.chroma_v);
+                        if let Some(fence) = slot.fence.take() {
+                            self.window.gl.delete_sync(fence);
+                        }
                     }
                 }
             }
@@ -438,30 +1011,251 @@ impl Canvas {
         self.dirty = true;
     }
 }
+
 impl Drop for Canvas {
     fn drop(&mut self) {
         self.window.make_current();
         unsafe {
             self.window.gl.finish();
             for t in self.textures.values_mut() {
-                t.cuda = None;
-                self.window.gl.delete_texture(t.id);
-                self.window.gl.delete_texture(t.chroma);
-                if let Some(fence) = t.fence {
-                    self.window.gl.delete_sync(fence);
+                for slot in &mut t.slots {
+                    slot.cuda_gl = None;
+                    slot.hw_hold = None;
+                    self.window.gl.delete_texture(slot.id);
+                    self.window.gl.delete_texture(slot.chroma);
+                    if let Some(fence) = slot.fence.take() {
+                        self.window.gl.delete_sync(fence);
+                    }
                 }
             }
+            self.window.gl.delete_texture(self.cursor_tex);
             self.window.gl.delete_program(self.program);
             self.window.gl.delete_vertex_array(self.vao);
         }
     }
 }
 
-struct Track {
+enum DecodeEvent {
+    Frame(MediaFrame),
+    Loss(u64),
+    Sources(Vec<u64>),
+    Codec(u64, VideoCodec),
+}
+
+struct DecodedEntry {
+    frame: frame::Video,
+    dma: Option<frame::Video>,
+    decoder_name: String,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Default)]
+struct DecodeShared {
+    latest: HashMap<u64, DecodedEntry>,
+    video_bytes: u64,
+    decoded_frames: u64,
+    recovery_requests: u64,
+    decode_ms_total: f64,
+    decode_samples: crate::metrics::Samples,
+    decoder_name: String,
+    decoded_sizes: HashMap<u64, [u32; 2]>,
+    last_frame: Option<Instant>,
+    error: Option<String>,
+}
+
+struct DecodeTrack {
     decoder: Decoder,
+    codec: VideoCodec,
     sequence: u64,
     waiting: bool,
     last_request: Instant,
+    consecutive_idr_requests: u32,
+}
+
+/// Congestion-safe IDR request backoff: fast initial recovery (100 ms), backing off up to 500 ms
+/// if repeated requests haven't produced a clean decoded frame so IDR bursts cannot collapse a
+/// congested link.
+fn idr_cooldown(consecutive: u32) -> Duration {
+    let ms = match consecutive {
+        0 => 100,
+        1 => 200,
+        2 => 350,
+        _ => 500,
+    };
+    Duration::from_millis(ms)
+}
+
+fn encode_pref(pref: DecodePreference) -> u8 {
+    match pref {
+        DecodePreference::Auto => 0,
+        DecodePreference::Vaapi => 1,
+        DecodePreference::Cuda => 2,
+        DecodePreference::Software => 3,
+    }
+}
+
+fn decode_pref(raw: u8) -> DecodePreference {
+    match raw {
+        1 => DecodePreference::Vaapi,
+        2 => DecodePreference::Cuda,
+        3 => DecodePreference::Software,
+        _ => DecodePreference::Auto,
+    }
+}
+
+fn decode_worker(
+    rx: std::sync::mpsc::Receiver<DecodeEvent>,
+    shared: Arc<Mutex<DecodeShared>>,
+    pref_atomic: Arc<AtomicU8>,
+    export_vaapi_flag: Arc<AtomicBool>,
+    commands: mpsc::Sender<ClientMessage>,
+    wake: Arc<WakeFd>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut tracks: HashMap<u64, DecodeTrack> = HashMap::new();
+    let mut active_sources: Vec<u64> = Vec::new();
+    let mut source_codecs: HashMap<u64, VideoCodec> = HashMap::new();
+
+    while !stop.load(Ordering::Relaxed) {
+        let Ok(event) = rx.recv() else {
+            break;
+        };
+        match event {
+            DecodeEvent::Sources(ids) => {
+                tracks.retain(|id, _| ids.contains(id));
+                source_codecs.retain(|id, _| ids.contains(id));
+                active_sources = ids;
+            }
+            DecodeEvent::Codec(source, codec) => {
+                source_codecs.insert(source, codec);
+                if tracks.get(&source).is_some_and(|t| t.codec != codec) {
+                    tracks.remove(&source);
+                }
+            }
+            DecodeEvent::Loss(source) => {
+                if let Some(track) = tracks.get_mut(&source) {
+                    track.waiting = true;
+                    if track.last_request.elapsed() >= idr_cooldown(track.consecutive_idr_requests)
+                    {
+                        let _ = commands.try_send(ClientMessage::Keyframe(source));
+                        track.last_request = Instant::now();
+                        track.consecutive_idr_requests =
+                            track.consecutive_idr_requests.saturating_add(1);
+                        let mut s = shared.lock().unwrap();
+                        s.recovery_requests += 1;
+                    }
+                }
+            }
+            DecodeEvent::Frame(frame) => {
+                if !active_sources.contains(&frame.source) {
+                    continue;
+                }
+                let wanted_codec = source_codecs
+                    .get(&frame.source)
+                    .copied()
+                    .unwrap_or(VideoCodec::H264);
+                let pref = decode_pref(pref_atomic.load(Ordering::Acquire));
+                let track = match tracks.entry(frame.source) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let decoder = match Decoder::new_with(wanted_codec, pref) {
+                            Ok(d) => d,
+                            Err(err) => {
+                                let mut s = shared.lock().unwrap();
+                                s.error = Some(format!("decoder init: {err:#}"));
+                                wake.signal();
+                                return;
+                            }
+                        };
+                        e.insert(DecodeTrack {
+                            decoder,
+                            codec: wanted_codec,
+                            sequence: 0,
+                            waiting: true,
+                            last_request: Instant::now() - Duration::from_secs(1),
+                            consecutive_idr_requests: 0,
+                        })
+                    }
+                };
+                if frame.sequence != track.sequence + 1 {
+                    track.waiting = true;
+                }
+                track.sequence = frame.sequence;
+                if frame.key {
+                    track.waiting = false;
+                }
+                if track.waiting {
+                    if track.last_request.elapsed() >= idr_cooldown(track.consecutive_idr_requests)
+                    {
+                        let _ = commands.try_send(ClientMessage::Keyframe(frame.source));
+                        track.last_request = Instant::now();
+                        track.consecutive_idr_requests =
+                            track.consecutive_idr_requests.saturating_add(1);
+                        let mut s = shared.lock().unwrap();
+                        s.recovery_requests += 1;
+                    }
+                    continue;
+                }
+                let decode_start = Instant::now();
+                let payload_len = frame.data.len() as u64;
+                let decoded = match track.decoder.decode(&frame.data) {
+                    Ok(f) => f,
+                    Err(_) => {
+                        track.waiting = true;
+                        continue;
+                    }
+                };
+                // Export VAAPI DMA-BUF (which invokes vaSyncSurface) on the decode thread so the
+                // UI/input thread never stalls waiting for hardware decode completion.
+                let (decoded, dma) = if let Some(decoded) = decoded {
+                    let dma = if decoded.format() == Pixel::VAAPI
+                        && export_vaapi_flag.load(Ordering::Acquire)
+                    {
+                        match crate::graphics::export_frame(&decoded) {
+                            Ok(dma) => Some(dma),
+                            Err(_) => {
+                                export_vaapi_flag.store(false, Ordering::Release);
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    (Some(decoded), dma)
+                } else {
+                    (None, None)
+                };
+                let elapsed = decode_start.elapsed();
+                let mut s = shared.lock().unwrap();
+                s.video_bytes += payload_len;
+                s.decode_ms_total += elapsed.as_secs_f64() * 1000.0;
+                s.decode_samples.record(elapsed);
+                s.decoder_name = track.decoder.name.clone();
+                if let Some(decoded) = decoded {
+                    track.consecutive_idr_requests = 0;
+                    let (w, h) = (decoded.width(), decoded.height());
+                    s.decoded_frames += 1;
+                    s.decoded_sizes.insert(frame.source, [w, h]);
+                    s.last_frame = Some(Instant::now());
+                    // Overwrite any unpresented older decoded frame for this source so
+                    // presentation never lags behind live frames.
+                    s.latest.insert(
+                        frame.source,
+                        DecodedEntry {
+                            frame: decoded,
+                            dma,
+                            decoder_name: track.decoder.name.clone(),
+                            width: w,
+                            height: h,
+                        },
+                    );
+                    drop(s);
+                    wake.signal();
+                }
+            }
+        }
+    }
 }
 
 pub async fn run(
@@ -472,13 +1266,53 @@ pub async fn run(
     stats_path: Option<PathBuf>,
 ) -> Result<()> {
     write_message(&mut peer.send, &ClientMessage::Subscribe(request.clone())).await?;
+    let wake = Arc::new(WakeFd::new()?);
+    let stop = Arc::new(AtomicBool::new(false));
     let (control_tx, control_rx) = std::sync::mpsc::sync_channel(32);
-    let (media_tx, media_rx) = std::sync::mpsc::sync_channel(16);
+    let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeEvent>(32);
+    let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<MediaFrame>(8);
     let (command_tx, mut command_rx) = mpsc::channel(256);
     let (source_tx, mut source_rx) = tokio::sync::watch::channel(Vec::<u64>::new());
     let conn = peer.conn.clone();
     let recovered = Arc::new(AtomicU64::new(0));
+    let audio_packets = Arc::new(AtomicU64::new(0));
     let network_recovered = recovered.clone();
+    let network_audio_packets = audio_packets.clone();
+
+    let decode_shared = Arc::new(Mutex::new(DecodeShared::default()));
+    let decode_pref_atomic = Arc::new(AtomicU8::new(0));
+    let export_vaapi_flag = Arc::new(AtomicBool::new(false));
+    let decode_thread = {
+        let shared = decode_shared.clone();
+        let pref = decode_pref_atomic.clone();
+        let export_flag = export_vaapi_flag.clone();
+        let commands = command_tx.clone();
+        let wake = wake.clone();
+        let stop = stop.clone();
+        std::thread::Builder::new()
+            .name("video-decode".into())
+            .spawn(move || decode_worker(decode_rx, shared, pref, export_flag, commands, wake, stop))?
+    };
+
+    let audio_thread = if request.audio {
+        Some(
+            std::thread::Builder::new()
+                .name("audio-playback".into())
+                .spawn(move || -> Result<()> {
+                    let mut playback = audio::Playback::new()?;
+                    while let Ok(frame) = audio_rx.recv() {
+                        playback.play(&frame)?;
+                    }
+                    Ok(())
+                })?,
+        )
+    } else {
+        drop(audio_rx);
+        None
+    };
+
+    let control_decode_tx = decode_tx.clone();
+    let control_wake = wake.clone();
     // Each reliable stream has one persistent reader: cancellation mid-message loses framing.
     let control = tokio::spawn(async move {
         loop {
@@ -487,35 +1321,74 @@ pub async fn run(
                 Err(e) => {
                     let _ =
                         control_tx.try_send(ServerMessage::Error(format!("connection ended: {e}")));
+                    control_wake.signal();
                     break;
                 }
             };
-            if let ServerMessage::Sources(sources) = &message {
-                let mut ids: Vec<_> = sources.iter().map(|s| s.id).collect();
-                ids.push(0);
-                let _ = source_tx.send(ids);
+            match &message {
+                ServerMessage::Sources(sources) => {
+                    let video_ids: Vec<_> = sources.iter().map(|s| s.id).collect();
+                    let _ = control_decode_tx.try_send(DecodeEvent::Sources(video_ids.clone()));
+                    let mut ids = video_ids;
+                    ids.push(0);
+                    let _ = source_tx.send(ids);
+                }
+                ServerMessage::Encoder { source, name, .. } => {
+                    let _ = control_decode_tx.try_send(DecodeEvent::Codec(
+                        *source,
+                        VideoCodec::from_encoder_name(name),
+                    ));
+                }
+                _ => (),
             }
             if control_tx.try_send(message).is_err() {
                 break;
             }
+            control_wake.signal();
         }
     });
+
+    let audio_enabled = request.audio;
     let network = tokio::spawn(async move {
         let mut reassembler = Reassembler::default();
         let mut ids = Vec::new();
         loop {
             tokio::select! {
-                changed = source_rx.changed() => { if changed.is_err() { break; } ids = source_rx.borrow_and_update().clone(); reassembler.retain_sources(&ids); }
+                changed = source_rx.changed() => {
+                    if changed.is_err() { break; }
+                    ids = source_rx.borrow_and_update().clone();
+                    reassembler.retain_sources(&ids);
+                }
                 packet = conn.read_datagram() => {
                     let Ok(packet) = packet else { break };
                     if packet.len() < HEADER { continue; }
                     let id = u64::from_be_bytes(packet[4..12].try_into().unwrap());
                     if !ids.contains(&id) { continue; }
-                    match reassembler.push(&packet) { Ok(Some(frame)) => { network_recovered.store(reassembler.recovered_frames, Ordering::Relaxed); let _ = media_tx.try_send(frame); }, Err(e) if std::env::var_os("IROH_VIEW_TRACE").is_some() => { eprintln!("reassembly: {e:#}"); }, _ => () }
+                    match reassembler.push(&packet) {
+                        Ok(Some(frame)) => {
+                            network_recovered.store(reassembler.recovered_frames, Ordering::Relaxed);
+                            if frame.source == 0 {
+                                network_audio_packets.fetch_add(1, Ordering::Relaxed);
+                                if audio_enabled {
+                                    let _ = audio_tx.try_send(frame);
+                                }
+                            } else {
+                                let _ = decode_tx.try_send(DecodeEvent::Frame(frame));
+                            }
+                        }
+                        Err(e) if std::env::var_os("IROH_VIEW_TRACE").is_some() => {
+                            eprintln!("reassembly: {e:#}");
+                        }
+                        _ => (),
+                    }
+                    if let Some(lost_source) = reassembler.take_loss_signal() {
+                        let _ = decode_tx.try_send(DecodeEvent::Loss(lost_source));
+                    }
                 }
             }
         }
     });
+
     let writer = tokio::spawn(async move {
         while let Some(message) = command_rx.recv().await {
             if write_message(&mut peer.send, &message).await.is_err() {
@@ -523,11 +1396,22 @@ pub async fn run(
             }
         }
     });
+
     let result = tokio::task::block_in_place(|| {
         ui(
-            control_rx, media_rx, command_tx, &request, separate, duration,
+            control_rx,
+            decode_shared.clone(),
+            decode_pref_atomic,
+            export_vaapi_flag,
+            command_tx,
+            wake,
+            &request,
+            separate,
+            duration,
         )
     });
+
+    stop.store(true, Ordering::Relaxed);
     let path = peer.conn.paths().iter().find(|p| p.is_selected()).map(|p| {
         (
             if p.is_ip() {
@@ -546,8 +1430,13 @@ pub async fn run(
     control.abort();
     network.abort();
     writer.abort();
+    let _ = decode_thread.join();
+    if let Some(audio) = audio_thread {
+        let _ = audio.join();
+    }
     let mut stats = result?;
     stats.fec_recovered_frames = recovered.load(Ordering::Relaxed);
+    stats.audio_packets = audio_packets.load(Ordering::Relaxed);
     if let Some((kind, rtt)) = path {
         stats.selected_path = kind;
         stats.path_rtt_ms = Some(rtt);
@@ -560,48 +1449,83 @@ pub async fn run(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ui(
     control: std::sync::mpsc::Receiver<ServerMessage>,
-    media: std::sync::mpsc::Receiver<MediaFrame>,
+    decode_shared: Arc<Mutex<DecodeShared>>,
+    decode_pref_atomic: Arc<AtomicU8>,
+    export_vaapi_flag: Arc<AtomicBool>,
     commands: mpsc::Sender<ClientMessage>,
+    wake: Arc<WakeFd>,
     request: &StreamRequest,
     separate: bool,
     duration: Option<u64>,
 ) -> Result<Stats> {
     let mut stats = Stats {
-        decoder: "FFmpeg H264 software; RGBA upload".into(),
+        decoder: "FFmpeg H264 software; NV12 upload".into(),
         fec_percent: request.fec,
         ..Stats::default()
     };
     let mut canvases: HashMap<u64, Canvas> = HashMap::new();
-    let mut tracks: HashMap<u64, Track> = HashMap::new();
+    let mut drm_presenter = if std::env::var("IROH_VIEW_RENDERER").as_deref() == Ok("drm") {
+        match crate::drm_kms::DrmPresenter::open() {
+            Ok(p) => {
+                stats.renderer = if p.supports_async_flip() {
+                    "DRM KMS atomic async scanout".into()
+                } else {
+                    "DRM KMS atomic scanout".into()
+                };
+                decode_pref_atomic.store(encode_pref(DecodePreference::Vaapi), Ordering::Release);
+                export_vaapi_flag.store(true, Ordering::Release);
+                Some(p)
+            }
+            Err(e) => {
+                eprintln!("DRM scanout unavailable ({e:#}); falling back to OpenGL window");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut last_cursor_shape: Option<(u16, u16, u16, u16, Vec<u8>)> = None;
+    let mut last_cursor_pos: Option<(i32, i32, bool)> = None;
     let mut sources: Vec<Source> = Vec::new();
-    let mut decode_time = crate::metrics::Samples::default();
     let mut upload_time = crate::metrics::Samples::default();
     let mut present_time = crate::metrics::Samples::default();
     let mut focused = None;
     let start = Instant::now();
     let mut last_frame = Instant::now();
-    let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<MediaFrame>(4);
-    let audio = if request.audio {
-        Some(std::thread::spawn(move || -> Result<()> {
-            let mut playback = audio::Playback::new()?;
-            while let Ok(frame) = audio_rx.recv() {
-                playback.play(&frame)?;
-            }
-            Ok(())
-        }))
-    } else {
-        None
-    };
+    let mut pollfds: Vec<libc::pollfd> = Vec::new();
+
     'ui: loop {
         if duration.is_some_and(|s| start.elapsed().as_secs() >= s) {
             break;
         }
+        wake.drain();
+
+        // 1. Control messages (source layout, encoder metadata, host profiling).
         for message in control.try_iter() {
             match message {
                 ServerMessage::Performance(timing) => stats.host_timing = timing,
                 ServerMessage::Error(e) => bail!(e),
+                ServerMessage::CursorShape {
+                    width,
+                    height,
+                    xhot,
+                    yhot,
+                    rgba,
+                } => {
+                    for canvas in canvases.values_mut() {
+                        canvas.set_cursor_shape(width, height, xhot, yhot, &rgba);
+                    }
+                    last_cursor_shape = Some((width, height, xhot, yhot, rgba));
+                }
+                ServerMessage::CursorPos { x, y, visible } => {
+                    for canvas in canvases.values_mut() {
+                        canvas.set_cursor_pos(x, y, visible);
+                    }
+                    last_cursor_pos = Some((x, y, visible));
+                }
                 ServerMessage::Encoder {
                     source,
                     name,
@@ -635,7 +1559,6 @@ fn ui(
                             "invalid source dimensions"
                         );
                     }
-                    tracks.retain(|id, _| selected.iter().any(|s| s.id == *id));
                     if separate {
                         canvases.retain(|id, _| selected.iter().any(|s| s.id == *id));
                     }
@@ -644,13 +1567,21 @@ fn ui(
                             stats.sources_seen.push(source.id);
                         }
                         let id = if separate { source.id } else { 0 };
-                        if let std::collections::hash_map::Entry::Vacant(entry) = canvases.entry(id)
+                        if drm_presenter.is_none()
+                            && let std::collections::hash_map::Entry::Vacant(entry) =
+                                canvases.entry(id)
                         {
-                            let canvas = Canvas::new(
+                            let mut canvas = Canvas::new(
                                 if separate { &source.title } else { "IrohView" },
                                 if separate { source.width } else { 1280 },
                                 if separate { source.height } else { 720 },
                             )?;
+                            if let Some((cw, ch, xhot, yhot, ref rgba)) = last_cursor_shape {
+                                canvas.set_cursor_shape(cw, ch, xhot, yhot, rgba);
+                            }
+                            if let Some((cx, cy, vis)) = last_cursor_pos {
+                                canvas.set_cursor_pos(cx, cy, vis);
+                            }
                             stats.renderer = unsafe {
                                 format!(
                                     "{} ({})",
@@ -658,6 +1589,13 @@ fn ui(
                                     canvas.window.gl.get_parameter_string(glow::VENDOR),
                                 )
                             };
+                            let pref = DecodePreference::from_renderer(&stats.renderer);
+                            decode_pref_atomic.store(encode_pref(pref), Ordering::Release);
+                            if canvas.window.egl.is_some()
+                                && std::env::var("IROH_VIEW_GPU_IMPORT").as_deref() != Ok("0")
+                            {
+                                export_vaapi_flag.store(true, Ordering::Release);
+                            }
                             entry.insert(canvas);
                         }
                     }
@@ -674,78 +1612,8 @@ fn ui(
                 }
             }
         }
-        let batch_start = Instant::now();
-        for _ in 0..32 {
-            if batch_start.elapsed() >= Duration::from_millis(4) {
-                break;
-            }
-            let Ok(frame) = media.try_recv() else {
-                break;
-            };
-            if frame.source == 0 {
-                stats.audio_packets += 1;
-                let _ = audio_tx.try_send(frame);
-                continue;
-            }
-            if !sources.iter().any(|s| s.id == frame.source) {
-                continue;
-            }
-            let track = match tracks.entry(frame.source) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => e.insert(Track {
-                    decoder: Decoder::new(&stats.renderer)?,
-                    sequence: 0,
-                    waiting: true,
-                    last_request: Instant::now() - Duration::from_secs(1),
-                }),
-            };
-            if frame.sequence != track.sequence + 1 {
-                track.waiting = true;
-            }
-            track.sequence = frame.sequence;
-            if frame.key {
-                track.waiting = false;
-            }
-            if track.waiting {
-                if track.last_request.elapsed() > Duration::from_millis(100) {
-                    let _ = commands.try_send(ClientMessage::Keyframe(frame.source));
-                    track.last_request = Instant::now();
-                    stats.recovery_requests += 1;
-                }
-                continue;
-            }
-            let decode_start = Instant::now();
-            stats.video_bytes += frame.data.len() as u64;
-            let decoded = match track.decoder.decode(&frame.data) {
-                Ok(f) => f,
-                Err(_) => {
-                    track.waiting = true;
-                    continue;
-                }
-            };
-            stats.decoder = track.decoder.name.clone();
-            stats.decode_ms_total += decode_start.elapsed().as_secs_f64() * 1000.0;
-            decode_time.record(decode_start.elapsed());
-            if let Some(decoded) = decoded {
-                stats
-                    .decoded_sizes
-                    .insert(frame.source, [decoded.width(), decoded.height()]);
-                let id = if separate { frame.source } else { 0 };
-                if let Some(canvas) = canvases.get_mut(&id) {
-                    let upload_start = Instant::now();
-                    let uploaded = canvas.upload(frame.source, &decoded, &mut track.decoder)?;
-                    match uploaded {
-                        Upload::Gpu => stats.gpu_frames += 1,
-                        Upload::Copy => stats.copied_frames += 1,
-                        Upload::Busy => stats.presentation_drops += 1,
-                    }
-                    upload_time.record(upload_start.elapsed());
-                    canvas.dirty |= !matches!(uploaded, Upload::Busy);
-                    stats.frames += 1;
-                    last_frame = Instant::now();
-                }
-            }
-        }
+
+        // 2. Forward X11 input events first so keyboard/pointer never wait behind video presentation.
         for canvas in canvases.values_mut() {
             for mut event in canvas.window.events() {
                 let kind = event.get_type();
@@ -802,6 +1670,63 @@ fn ui(
                     );
                 }
             }
+        }
+
+        // 3. Pull the latest decoded frame(s) from the decoder mailbox and bind into the 3-slot ring.
+        let ready: Vec<(u64, DecodedEntry)> = {
+            let mut s = decode_shared.lock().unwrap();
+            if let Some(err) = s.error.take() {
+                bail!(err);
+            }
+            if let Some(t) = s.last_frame {
+                last_frame = t;
+            }
+            s.latest.drain().collect()
+        };
+        for (source_id, entry) in ready {
+            stats.decoder = entry.decoder_name;
+            stats
+                .decoded_sizes
+                .insert(source_id, [entry.width, entry.height]);
+            if let Some(drm) = &mut drm_presenter {
+                let present_start = Instant::now();
+                let dma = match entry.dma {
+                    Some(dma) => Ok(dma),
+                    None if entry.frame.format() == Pixel::VAAPI => {
+                        crate::graphics::export_frame(&entry.frame)
+                    }
+                    None => Err(anyhow::anyhow!("DRM scanout requires VAAPI DMA-BUF frame")),
+                };
+                match dma.and_then(|d| drm.present_dmabuf(&d)) {
+                    Ok(()) => {
+                        stats.gpu_frames += 1;
+                        stats.rendered += 1;
+                        present_time.record(present_start.elapsed());
+                    }
+                    Err(e) => {
+                        eprintln!("DRM scanout failed ({e:#}); dropping frame");
+                        stats.presentation_drops += 1;
+                    }
+                }
+                continue;
+            }
+            let canvas_id = if separate { source_id } else { 0 };
+            if let Some(canvas) = canvases.get_mut(&canvas_id) {
+                let upload_start = Instant::now();
+                let uploaded =
+                    canvas.upload(source_id, entry.frame, entry.dma, &export_vaapi_flag)?;
+                match uploaded {
+                    Upload::Gpu => stats.gpu_frames += 1,
+                    Upload::Copy => stats.copied_frames += 1,
+                    Upload::Busy => stats.presentation_drops += 1,
+                }
+                upload_time.record(upload_start.elapsed());
+                canvas.dirty |= !matches!(uploaded, Upload::Busy);
+            }
+        }
+
+        // 4. Present dirty canvases.
+        for canvas in canvases.values_mut() {
             if canvas.dirty {
                 let present_start = Instant::now();
                 canvas.draw();
@@ -809,12 +1734,47 @@ fn ui(
                 stats.rendered += 1;
             }
         }
+
         ensure!(
             last_frame.elapsed() < Duration::from_secs(30) || sources.is_empty(),
             "no video received for 30 seconds"
         );
-        std::thread::sleep(Duration::from_millis(1));
+
+        // 5. Block cleanly on X11 FDs + wakeup eventfd (zero 1 ms busy-polling).
+        let already_pending = canvases
+            .values()
+            .any(|c| unsafe { (c.window.display.x.XPending)(c.window.display.raw) > 0 });
+        if already_pending {
+            continue;
+        }
+        let timeout_ms = if let Some(limit) = duration {
+            let limit_dur = Duration::from_secs(limit);
+            let remaining = limit_dur.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            remaining.as_millis().min(25) as i32
+        } else {
+            25
+        };
+        pollfds.clear();
+        pollfds.push(libc::pollfd {
+            fd: wake.raw(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for canvas in canvases.values() {
+            pollfds.push(libc::pollfd {
+                fd: canvas.window.connection_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        unsafe {
+            let _ = libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, timeout_ms);
+        }
     }
+
     if let Some(canvas) = canvases.values().next() {
         stats.last_display_pixel = canvas.sample();
     }
@@ -823,16 +1783,63 @@ fn ui(
         .map(|(id, canvas)| (*id, [canvas.window.width, canvas.window.height]))
         .collect();
     let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
-    drop(audio_tx);
-    if let Some(audio) = audio {
-        audio
-            .join()
-            .map_err(|_| anyhow::anyhow!("audio thread panicked"))??;
+
+    {
+        let s = decode_shared.lock().unwrap();
+        stats.frames = s.decoded_frames;
+        stats.recovery_requests = s.recovery_requests;
+        stats.video_bytes = s.video_bytes;
+        stats.decode_ms_total = s.decode_ms_total;
+        stats.decode_timing = s.decode_samples.summary();
+        if !s.decoder_name.is_empty() {
+            stats.decoder = s.decoder_name.clone();
+        }
+        for (&id, &size) in &s.decoded_sizes {
+            stats.decoded_sizes.insert(id, size);
+        }
     }
     stats.seconds = start.elapsed().as_secs_f64();
-    stats.decode_timing = decode_time.summary();
     stats.upload_timing = upload_time.summary();
     stats.present_timing = present_time.summary();
     stats.active_sources = sources.len();
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idr_cooldown_backs_off_cleanly_under_sustained_loss() {
+        assert_eq!(idr_cooldown(0), Duration::from_millis(100));
+        assert_eq!(idr_cooldown(1), Duration::from_millis(200));
+        assert_eq!(idr_cooldown(2), Duration::from_millis(350));
+        assert_eq!(idr_cooldown(3), Duration::from_millis(500));
+        assert_eq!(idr_cooldown(10), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn color_params_detects_bt2020_hdr10_and_sdr_matrices() {
+        let mut frame = frame::Video::empty();
+        unsafe {
+            (*frame.as_mut_ptr()).colorspace =
+                ffmpeg_next::ffi::AVColorSpace::AVCOL_SPC_BT2020_NCL;
+            (*frame.as_mut_ptr()).color_trc =
+                ffmpeg_next::ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084;
+            (*frame.as_mut_ptr()).color_range = ffmpeg_next::ffi::AVColorRange::AVCOL_RANGE_MPEG;
+        }
+        let (mat, off, hdr) = color_params(&frame);
+        assert!(hdr);
+        assert!((mat[6] - 1.678674).abs() < 1e-4);
+        assert!((off[0] - 16.0 / 255.0).abs() < 1e-5);
+
+        unsafe {
+            (*frame.as_mut_ptr()).colorspace = ffmpeg_next::ffi::AVColorSpace::AVCOL_SPC_BT709;
+            (*frame.as_mut_ptr()).color_trc =
+                ffmpeg_next::ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+        }
+        let (mat709, _, hdr709) = color_params(&frame);
+        assert!(!hdr709);
+        assert!((mat709[6] - 1.792741).abs() < 1e-4);
+    }
 }

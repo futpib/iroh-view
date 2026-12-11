@@ -299,6 +299,11 @@ impl Drop for Display {
     }
 }
 
+pub enum CapturedFrame {
+    Gpu(crate::capture_gpu::GpuFrame),
+    Cpu(ffmpeg_next::frame::Video),
+}
+
 pub struct Capture {
     display: Display,
     source: Source,
@@ -308,6 +313,7 @@ pub struct Capture {
     image: *mut xlib::XImage,
     info: Box<xshm::XShmSegmentInfo>,
     gpu: Option<crate::capture_gpu::Capture>,
+    cpu_buffer: Option<ffmpeg_next::frame::Video>,
 }
 
 impl Capture {
@@ -410,13 +416,14 @@ impl Capture {
                 image,
                 info,
                 gpu,
+                cpu_buffer: None,
             })
         }
     }
-    pub fn frame(&mut self) -> Result<ffmpeg_next::frame::Video> {
+    pub fn frame(&mut self) -> Result<CapturedFrame> {
         if let Some(gpu) = &self.gpu {
             match gpu.frame() {
-                Ok(frame) => return Ok(frame),
+                Ok(frame) => return Ok(CapturedFrame::Gpu(frame)),
                 Err(e) => self.disable_gpu(&e),
             }
         }
@@ -436,18 +443,41 @@ impl Capture {
             );
             let w = self.source.width & !1;
             let h = self.source.height & !1;
-            let mut frame = ffmpeg_next::frame::Video::new(ffmpeg_next::format::Pixel::BGRA, w, h);
-            let stride = frame.stride(0);
+            let reuse = self.cpu_buffer.as_mut().is_some_and(|buf| {
+                buf.width() == w
+                    && buf.height() == h
+                    && ffmpeg_next::ffi::av_frame_is_writable(buf.as_mut_ptr()) != 0
+            });
+            if !reuse {
+                self.cpu_buffer = Some(ffmpeg_next::frame::Video::new(
+                    ffmpeg_next::format::Pixel::BGRA,
+                    w,
+                    h,
+                ));
+            }
+            let buf = self.cpu_buffer.as_mut().unwrap();
+            let stride = buf.stride(0);
             let src_stride = (*self.image).bytes_per_line as usize;
             let src = std::slice::from_raw_parts(
                 (*self.image).data.cast::<u8>(),
                 src_stride * h as usize,
             );
-            for row in 0..h as usize {
-                frame.data_mut(0)[row * stride..row * stride + w as usize * 4]
-                    .copy_from_slice(&src[row * src_stride..row * src_stride + w as usize * 4]);
+            let dst = buf.data_mut(0);
+            let row_bytes = w as usize * 4;
+            if stride == src_stride {
+                dst[..stride * h as usize].copy_from_slice(&src[..stride * h as usize]);
+            } else {
+                for row in 0..h as usize {
+                    dst[row * stride..row * stride + row_bytes]
+                        .copy_from_slice(&src[row * src_stride..row * src_stride + row_bytes]);
+                }
             }
-            Ok(frame)
+            let mut out = ffmpeg_next::frame::Video::empty();
+            ensure!(
+                ffmpeg_next::ffi::av_frame_ref(out.as_mut_ptr(), buf.as_ptr()) >= 0,
+                "failed to reference capture frame"
+            );
+            Ok(CapturedFrame::Cpu(out))
         }
     }
     pub fn disable_gpu(&mut self, error: &anyhow::Error) {
@@ -854,6 +884,9 @@ impl GlWindow {
         unsafe {
             (self.glx.as_ref().unwrap().glXSwapBuffers)(self.display.raw, self.window);
         }
+    }
+    pub fn connection_fd(&self) -> i32 {
+        unsafe { (self.display.x.XConnectionNumber)(self.display.raw) }
     }
     pub fn events(&mut self) -> Vec<xlib::XEvent> {
         let mut events = Vec::new();

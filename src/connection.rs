@@ -110,8 +110,9 @@ pub fn socket_path(name: &str) -> Result<PathBuf> {
 pub async fn endpoint(no_relay: bool) -> Result<Endpoint> {
     let mut config = QuicTransportConfig::builder()
         .enable_segmentation_offload(std::env::var("IROH_VIEW_GSO").as_deref() != Ok("0"))
-        .datagram_receive_buffer_size(Some(4 * 1024 * 1024))
-        .datagram_send_buffer_size(256 * 1024);
+        .datagram_receive_buffer_size(Some(8 * 1024 * 1024))
+        .datagram_send_buffer_size(2 * 1024 * 1024)
+        .initial_rtt(Duration::from_millis(5));
     match std::env::var("IROH_VIEW_CONGESTION")
         .as_deref()
         .unwrap_or("cubic")

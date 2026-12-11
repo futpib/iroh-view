@@ -1,4 +1,10 @@
-use crate::{audio, codec::Encoder, connection, protocol::*, x11};
+use crate::{
+    audio,
+    codec::{EncodeOptions, Encoder, PreparedFrame, Preparer},
+    connection,
+    protocol::*,
+    x11,
+};
 use anyhow::{Context, Result, ensure};
 use iroh::{EndpointId, endpoint::Connection};
 use std::{
@@ -8,7 +14,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -148,6 +154,36 @@ enum Output {
 
 const MAX_FRAME_AGE: Duration = Duration::from_millis(50);
 const SEND_BUDGET: Duration = Duration::from_millis(20);
+const BURST_PACE_THRESHOLD_BYTES: usize = 65_536;
+const BURST_CHUNK_BYTES: usize = 32_768;
+
+/// Compute burst chunk size (in packets) and inter-chunk pacing delay for oversized frames
+/// (such as 4K IDR keyframes > 64 KB) on non-loopback links (RTT >= 2 ms) so shallow router/Wi-Fi
+/// queues do not tail-drop recovery keyframes, while keeping loopback/P-frames at zero pacing delay.
+fn burst_pacing_plan(
+    total_bytes: usize,
+    packet_count: usize,
+    fps: u32,
+    rtt: Duration,
+) -> Option<(usize, Duration)> {
+    if total_bytes <= BURST_PACE_THRESHOLD_BYTES
+        || packet_count <= 2
+        || rtt < Duration::from_millis(2)
+    {
+        return None;
+    }
+    let avg_pkt = (total_bytes / packet_count).max(1);
+    let pkts_per_chunk = (BURST_CHUNK_BYTES / avg_pkt).clamp(4, packet_count);
+    let chunks = packet_count.div_ceil(pkts_per_chunk);
+    if chunks <= 1 {
+        return None;
+    }
+    let frame_period = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+    let spread_budget = (frame_period / 3).min(Duration::from_millis(6));
+    let gap = (spread_budget / (chunks as u32 - 1))
+        .clamp(Duration::from_micros(200), Duration::from_micros(1500));
+    Some((pkts_per_chunk, gap))
+}
 
 #[derive(Default)]
 struct Delivery {
@@ -197,15 +233,202 @@ impl Delivery {
         }
     }
 }
+struct EncodeJob {
+    prepared: PreparedFrame,
+    capture_start: Instant,
+    prepare_elapsed: Duration,
+}
+
+#[derive(Default)]
+struct TrackMetrics {
+    encode_time: crate::metrics::Samples,
+    color_convert: crate::metrics::Samples,
+    hw_upload: crate::metrics::Samples,
+    hw_import: crate::metrics::Samples,
+    submit: crate::metrics::Samples,
+    receive: crate::metrics::Samples,
+    producer_drops: u64,
+    error: Option<String>,
+}
+
+enum CaptureBackend {
+    X11(x11::Capture),
+    Kms(crate::drm_kms::KmsCapture),
+    PipeWire(crate::wayland::PipeWireCapture),
+}
+
+impl CaptureBackend {
+    fn open(source: &Source, fps: u32, gpu: bool, requested: &str) -> Result<Self> {
+        let env_cap = std::env::var("IROH_VIEW_CAPTURE").unwrap_or_default();
+        let mode = if !requested.is_empty() && requested != "auto" {
+            requested
+        } else if !env_cap.is_empty() {
+            env_cap.as_str()
+        } else {
+            "auto"
+        };
+        if mode == "pipewire" {
+            return Ok(Self::PipeWire(crate::wayland::PipeWireCapture::open(fps)?));
+        }
+        if mode == "kms" {
+            if let Ok(kms) = crate::drm_kms::KmsCapture::open(source.width, source.height) {
+                return Ok(Self::Kms(kms));
+            }
+            if requested == "kms" {
+                return Ok(Self::Kms(crate::drm_kms::KmsCapture::open(
+                    source.width,
+                    source.height,
+                )?));
+            }
+        }
+        Ok(Self::X11(x11::Capture::new(source, gpu)?))
+    }
+
+    fn frame(&mut self) -> Result<x11::CapturedFrame> {
+        match self {
+            Self::X11(c) => c.frame(),
+            Self::Kms(k) => Ok(x11::CapturedFrame::Gpu(k.capture()?)),
+            Self::PipeWire(pw) => pw.frame(),
+        }
+    }
+
+    fn disable_gpu(&mut self, error: &anyhow::Error) {
+        if let Self::X11(c) = self {
+            c.disable_gpu(error);
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::X11(c) => c.name(),
+            Self::Kms(_) => "DRM KMS DMA-BUF",
+            Self::PipeWire(pw) => pw.name(),
+        }
+    }
+}
+
 struct Track {
     source: Source,
-    capture: x11::Capture,
-    encoder: Encoder,
-    key: bool,
+    capture: CaptureBackend,
+    preparer: Preparer,
+    encoder_name: String,
+    qp: Option<u8>,
+    low_power: bool,
+    bitrate: u32,
+    key: Arc<AtomicBool>,
+    encode_tx: Option<std::sync::mpsc::SyncSender<EncodeJob>>,
+    encode_thread: Option<std::thread::JoinHandle<()>>,
+    metrics: Arc<Mutex<TrackMetrics>>,
     capture_failures: u32,
     capture_time: crate::metrics::Samples,
-    encode_time: crate::metrics::Samples,
-    producer_drops: u64,
+}
+
+impl Track {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        source: Source,
+        fps: u32,
+        bitrate: u32,
+        encoder_choice: &str,
+        qp: Option<u8>,
+        options: EncodeOptions,
+        capture_choice: &str,
+        sequence: Arc<AtomicU64>,
+        tx: mpsc::Sender<Output>,
+    ) -> Result<Self> {
+        let mut encoder = Encoder::new_with_options(
+            source.width,
+            source.height,
+            fps,
+            bitrate,
+            encoder_choice,
+            qp,
+            options,
+        )?;
+        let preparer = encoder
+            .take_preparer()
+            .context("encoder missing frame preparer")?;
+        let capture =
+            CaptureBackend::open(&source, fps, preparer.gpu_conversion(), capture_choice)?;
+        let encoder_name = encoder.name.clone();
+        let low_power = encoder.low_power;
+        let actual_qp = encoder.qp;
+        let actual_bitrate = encoder.bitrate;
+        let key = Arc::new(AtomicBool::new(true));
+        let metrics = Arc::new(Mutex::new(TrackMetrics::default()));
+        // Capacity 1 lets capture+GPU-convert of frame N+1 overlap with hardware encode of frame N
+        // without ever running ahead or wasting conversions.
+        let (encode_tx, encode_rx) = std::sync::mpsc::sync_channel::<EncodeJob>(1);
+        let source_id = source.id;
+        let key_w = key.clone();
+        let metrics_w = metrics.clone();
+        let encode_thread = std::thread::Builder::new()
+            .name(format!("video-encode-{source_id}"))
+            .spawn(move || {
+                while let Ok(job) = encode_rx.recv() {
+                    let force_key = key_w.swap(false, Ordering::AcqRel);
+                    let enc_start = Instant::now();
+                    let packets = match encoder.encode_prepared(job.prepared, force_key) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            metrics_w.lock().unwrap().error = Some(format!("{e:#}"));
+                            break;
+                        }
+                    };
+                    let total_encode = job.prepare_elapsed + enc_start.elapsed();
+                    let mut dropped = false;
+                    for (is_key, data) in packets {
+                        let seq = sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                        let frame = MediaFrame {
+                            source: source_id,
+                            sequence: seq,
+                            key: is_key,
+                            data,
+                        };
+                        if tx.try_send(Output::Frame(frame, job.capture_start)).is_err() {
+                            key_w.store(true, Ordering::Release);
+                            dropped = true;
+                        }
+                    }
+                    let mut m = metrics_w.lock().unwrap();
+                    m.encode_time.record(total_encode);
+                    m.color_convert = encoder.color_convert.clone();
+                    m.hw_upload = encoder.hw_upload.clone();
+                    m.hw_import = encoder.hw_import.clone();
+                    m.submit = encoder.submit.clone();
+                    m.receive = encoder.receive.clone();
+                    if dropped {
+                        m.producer_drops += 1;
+                    }
+                }
+            })?;
+        Ok(Self {
+            source,
+            capture,
+            preparer,
+            encoder_name,
+            qp: actual_qp,
+            low_power,
+            bitrate: actual_bitrate,
+            key,
+            encode_tx: Some(encode_tx),
+            encode_thread: Some(encode_thread),
+            metrics,
+            capture_failures: 0,
+            capture_time: Default::default(),
+        })
+    }
+}
+
+impl Drop for Track {
+    fn drop(&mut self) {
+        // Close the encode channel and join before dropping `preparer`/`capture` so all in-flight
+        // GPU leases and hardware surfaces unwind cleanly.
+        drop(self.encode_tx.take());
+        if let Some(handle) = self.encode_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 enum InputCommand {
@@ -240,6 +463,23 @@ fn input(commands: std::sync::mpsc::Receiver<InputCommand>, stop: Arc<AtomicBool
     Ok(())
 }
 
+fn sleep_until_precise(target: Instant) {
+    let now = Instant::now();
+    if target <= now {
+        return;
+    }
+    let remaining = target - now;
+    // Sleep coarsely until 1.2 ms before the deadline, then refine with brief yields
+    // so Linux timer slack does not drag 60 fps pacing down to ~57 fps.
+    let spin_margin = Duration::from_micros(1200);
+    if remaining > spin_margin {
+        std::thread::sleep(remaining - spin_margin);
+    }
+    while Instant::now() < target {
+        std::hint::spin_loop();
+    }
+}
+
 fn capture(
     request: StreamRequest,
     tx: mpsc::Sender<Output>,
@@ -247,90 +487,129 @@ fn capture(
     stop: Arc<AtomicBool>,
     input: Option<std::sync::mpsc::SyncSender<InputCommand>>,
 ) -> Result<()> {
-    let display = x11::Display::open()?;
+    let initial_display = x11::Display::open()?;
+    let initial_selected = initial_display.select(&request.selection)?;
+    ensure!(
+        !initial_selected.is_empty() || matches!(request.selection, Selection::App(_)),
+        "selected window or monitor does not exist"
+    );
+    drop(initial_display);
+
+    // Poll X11 window/monitor metadata on a background thread so XQueryTree/XGetWindowProperty
+    // round-trips never stall the 60 fps video capture loop.
+    let (source_tx, source_rx) = std::sync::mpsc::sync_channel::<Result<Vec<Source>>>(4);
+    let (refresh_tx, refresh_rx) = std::sync::mpsc::sync_channel::<()>(2);
+    let watch_selection = request.selection.clone();
+    let watch_stop = stop.clone();
+    let watch_initial = initial_selected.clone();
+    std::thread::Builder::new()
+        .name("source-watch".into())
+        .spawn(move || {
+            let Ok(display) = x11::Display::open() else {
+                return;
+            };
+            let mut last = watch_initial;
+            while !watch_stop.load(Ordering::Relaxed) {
+                let _ = refresh_rx.recv_timeout(Duration::from_millis(250));
+                if watch_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match display.select(&watch_selection) {
+                    Ok(selected) if selected != last => {
+                        last = selected.clone();
+                        if source_tx.send(Ok(selected)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => (),
+                    Err(e) => {
+                        let _ = source_tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        })?;
+
     let mut tracks: HashMap<u64, Track> = HashMap::new();
-    let mut sequences: HashMap<u64, u64> = HashMap::new();
+    let mut sequences: HashMap<u64, Arc<AtomicU64>> = HashMap::new();
     let mut sources = Vec::new();
     let mut initialized = false;
+    let mut pending_sources: Option<Vec<Source>> = Some(initial_selected);
     let mut bitrate = request.bitrate;
     let mut measured = Instant::now();
-    let mut refresh = Instant::now() - Duration::from_secs(1);
+    let mut cursor = crate::cursor::CursorTracker::open().ok();
     let period = Duration::from_secs_f64(1.0 / request.fps as f64);
+    let mut next_frame = Instant::now();
+
     while !stop.load(Ordering::Relaxed) {
-        let start = Instant::now();
-        if refresh.elapsed() >= Duration::from_millis(250) {
-            let selected = display.select(&request.selection)?;
-            ensure!(
-                initialized
-                    || !selected.is_empty()
-                    || matches!(request.selection, Selection::App(_)),
-                "selected window or monitor does not exist"
-            );
-            if !initialized || selected != sources {
-                initialized = true;
-                if let Some(input) = &input {
-                    input.send(InputCommand::Sources(selected.clone()))?;
-                }
-                tx.blocking_send(Output::Control(ServerMessage::Sources(selected.clone())))?;
-                let ids: HashSet<_> = selected.iter().map(|s| s.id).collect();
-                tracks.retain(|id, _| ids.contains(id));
-                for source in &selected {
-                    if tracks.get(&source.id).is_some_and(|t| {
-                        t.source.width != source.width || t.source.height != source.height
-                    }) {
-                        tracks.remove(&source.id);
-                    }
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        tracks.entry(source.id)
-                    {
-                        let encoder = Encoder::new(
-                            source.width,
-                            source.height,
-                            request.fps,
-                            bitrate,
-                            &request.encoder,
-                            request.qp,
-                        )?;
-                        let capture = x11::Capture::new(source, encoder.gpu_conversion())?;
-                        eprintln!(
-                            "Source ready: {} 0x{:x} {:?}, {}x{}; encoder={}; capture={}",
-                            source.kind,
-                            source.id,
-                            source.title,
-                            source.width & !1,
-                            source.height & !1,
-                            encoder.name,
-                            capture.name()
-                        );
-                        tx.blocking_send(Output::Control(ServerMessage::Encoder {
-                            source: source.id,
-                            name: encoder.name.clone(),
-                            capture: capture.name().into(),
-                            qp: encoder.qp,
-                            adaptive_bitrate: request.adaptive_bitrate,
-                            fec: request.fec,
-                        }))?;
-                        entry.insert(Track {
-                            source: source.clone(),
-                            capture,
-                            encoder,
-                            key: true,
-                            capture_failures: 0,
-                            capture_time: Default::default(),
-                            encode_time: Default::default(),
-                            producer_drops: 0,
-                        });
-                    }
-                }
-                sources = selected;
+        while let Ok(update) = source_rx.try_recv() {
+            pending_sources = Some(update?);
+        }
+        if let Some(selected) = pending_sources.take()
+            && (!initialized || selected != sources)
+        {
+            initialized = true;
+            if let Some(input) = &input {
+                input.send(InputCommand::Sources(selected.clone()))?;
             }
-            refresh = Instant::now();
+            tx.blocking_send(Output::Control(ServerMessage::Sources(selected.clone())))?;
+            let ids: HashSet<_> = selected.iter().map(|s| s.id).collect();
+            tracks.retain(|id, _| ids.contains(id));
+            for source in &selected {
+                if tracks.get(&source.id).is_some_and(|t| {
+                    t.source.width != source.width || t.source.height != source.height
+                }) {
+                    tracks.remove(&source.id);
+                }
+                if let std::collections::hash_map::Entry::Vacant(entry) = tracks.entry(source.id) {
+                    let seq = sequences.entry(source.id).or_default().clone();
+                    let track = Track::spawn(
+                        source.clone(),
+                        request.fps,
+                        bitrate,
+                        &request.encoder,
+                        request.qp,
+                        EncodeOptions {
+                            bit10: request.bit10 || request.hdr,
+                            hdr: request.hdr,
+                            yuv444: request.yuv444,
+                            intra_refresh: request.intra_refresh,
+                        },
+                        &request.capture,
+                        seq,
+                        tx.clone(),
+                    )?;
+                    eprintln!(
+                        "Source ready: {} 0x{:x} {:?}, {}x{}; encoder={}; capture={}",
+                        source.kind,
+                        source.id,
+                        source.title,
+                        source.width & !1,
+                        source.height & !1,
+                        track.encoder_name,
+                        track.capture.name()
+                    );
+                    tx.blocking_send(Output::Control(ServerMessage::Encoder {
+                        source: source.id,
+                        name: track.encoder_name.clone(),
+                        capture: track.capture.name().into(),
+                        qp: track.qp,
+                        adaptive_bitrate: request.adaptive_bitrate,
+                        fec: request.fec,
+                    }))?;
+                    entry.insert(track);
+                }
+            }
+            sources = selected;
+            if let Some(c) = &mut cursor {
+                c.reset();
+            }
         }
         for command in commands.try_iter() {
             match command {
                 CaptureCommand::Keyframe(id) => {
-                    if let Some(t) = tracks.get_mut(&id) {
-                        t.key = true;
+                    if let Some(t) = tracks.get(&id) {
+                        t.key.store(true, Ordering::Release);
                     }
                 }
                 CaptureCommand::Bitrate(next) => {
@@ -338,34 +617,48 @@ fn capture(
                         continue;
                     }
                     bitrate = next;
-                    for track in tracks.values_mut() {
-                        let encoder = Encoder::new(
-                            track.source.width,
-                            track.source.height,
+                    let track_sources: Vec<Source> =
+                        tracks.values().map(|t| t.source.clone()).collect();
+                    // Drop old tracks first so their encode threads stop and release GPU resources.
+                    tracks.clear();
+                    for source in track_sources {
+                        let seq = sequences.entry(source.id).or_default().clone();
+                        let track = Track::spawn(
+                            source.clone(),
                             request.fps,
                             bitrate,
                             &request.encoder,
                             None,
+                            EncodeOptions {
+                                bit10: request.bit10 || request.hdr,
+                                hdr: request.hdr,
+                                yuv444: request.yuv444,
+                                intra_refresh: request.intra_refresh,
+                            },
+                            &request.capture,
+                            seq,
+                            tx.clone(),
                         )?;
-                        track.capture = x11::Capture::new(&track.source, encoder.gpu_conversion())?;
-                        track.encoder = encoder;
-                        track.key = true;
                         tx.blocking_send(Output::Control(ServerMessage::Encoder {
-                            source: track.source.id,
-                            name: track.encoder.name.clone(),
+                            source: source.id,
+                            name: track.encoder_name.clone(),
                             capture: track.capture.name().into(),
                             qp: None,
                             adaptive_bitrate: true,
                             fec: request.fec,
                         }))?;
+                        tracks.insert(source.id, track);
                     }
                 }
             }
         }
         for (id, track) in &mut tracks {
+            if let Some(err) = track.metrics.lock().unwrap().error.take() {
+                anyhow::bail!("encode {id}: {err}");
+            }
             let previous_capture = track.capture.name();
             let capture_start = Instant::now();
-            let mut frame = match track.capture.frame() {
+            let captured = match track.capture.frame() {
                 Ok(f) => f,
                 Err(e) => {
                     track.capture_failures += 1;
@@ -377,85 +670,111 @@ fn capture(
                     if std::env::var_os("IROH_VIEW_TRACE").is_some() {
                         eprintln!("capture {id}: {e:#}");
                     }
-                    refresh = Instant::now() - Duration::from_secs(1);
+                    let _ = refresh_tx.try_send(());
                     continue;
                 }
             };
             track.capture_failures = 0;
             track.capture_time.record(capture_start.elapsed());
-            let encode_start = Instant::now();
-            if frame.format() == ffmpeg_next::format::Pixel::DRM_PRIME {
-                frame = match track.encoder.prepare_capture(&frame) {
-                    Ok(gpu) => gpu,
+            let prep_start = Instant::now();
+            let prepared = match captured {
+                x11::CapturedFrame::Gpu(gpu) => match track.preparer.prepare_gpu(gpu) {
+                    Ok(p) => p,
                     Err(e) => {
                         track.capture.disable_gpu(&e);
-                        track.capture.frame()?
+                        match track.capture.frame()? {
+                            x11::CapturedFrame::Cpu(cpu) => track.preparer.prepare_cpu(cpu)?,
+                            x11::CapturedFrame::Gpu(g) => track.preparer.prepare_gpu(g)?,
+                        }
                     }
-                };
-            }
+                },
+                x11::CapturedFrame::Cpu(cpu) => track.preparer.prepare_cpu(cpu)?,
+            };
+            let prepare_elapsed = prep_start.elapsed();
             if previous_capture != track.capture.name() {
                 tx.blocking_send(Output::Control(ServerMessage::Encoder {
                     source: *id,
-                    name: track.encoder.name.clone(),
+                    name: track.encoder_name.clone(),
                     capture: track.capture.name().into(),
-                    qp: track.encoder.qp,
+                    qp: track.qp,
                     adaptive_bitrate: request.adaptive_bitrate,
                     fec: request.fec,
                 }))?;
             }
-            let packets = track.encoder.encode(frame, track.key)?;
-            track.encode_time.record(encode_start.elapsed());
-            if std::env::var_os("IROH_VIEW_TRACE").is_some()
-                && sequences.get(id).copied().unwrap_or(0) < 3
+            if let Some(encode_tx) = &track.encode_tx
+                && encode_tx
+                    .send(EncodeJob {
+                        prepared,
+                        capture_start,
+                        prepare_elapsed,
+                    })
+                    .is_err()
             {
-                eprintln!("encoded {id}: {} packets", packets.len());
+                let err = track
+                    .metrics
+                    .lock()
+                    .unwrap()
+                    .error
+                    .take()
+                    .unwrap_or_else(|| "encode worker exited".into());
+                anyhow::bail!("encode {id}: {err}");
             }
-            track.key = false;
-            for (key, data) in packets {
-                let sequence = sequences.entry(*id).or_default();
-                *sequence += 1;
-                let frame = MediaFrame {
-                    source: *id,
-                    sequence: *sequence,
-                    key,
-                    data,
-                };
-                if tx.try_send(Output::Frame(frame, capture_start)).is_err() {
-                    track.key = true;
-                    track.producer_drops += 1;
-                }
+        }
+        if let Some(c) = &mut cursor
+            && let Ok(update) = c.poll(&sources)
+        {
+            if let Some(shape) = update.shape {
+                let _ = tx.try_send(Output::Control(ServerMessage::CursorShape {
+                    width: shape.width,
+                    height: shape.height,
+                    xhot: shape.xhot,
+                    yhot: shape.yhot,
+                    rgba: shape.rgba,
+                }));
+            }
+            if let Some((x, y, visible)) = update.pos {
+                let _ = tx.try_send(Output::Control(ServerMessage::CursorPos { x, y, visible }));
             }
         }
         if request.profile && measured.elapsed() >= Duration::from_secs(1) {
             let metrics = tracks
                 .iter()
-                .map(|(id, t)| crate::metrics::HostTiming {
-                    source: *id,
-                    congestion: String::new(),
-                    gpu_conversion: t.encoder.gpu_conversion(),
-                    qp: t.encoder.qp,
-                    low_power: t.encoder.low_power,
-                    bitrate_kbps: t.encoder.qp.is_none().then_some(t.encoder.bitrate),
-                    capture_backend: t.capture.name().into(),
-                    capture: t.capture_time.summary(),
-                    encode: t.encode_time.summary(),
-                    producer_drops: t.producer_drops,
-                    color_convert: t.encoder.color_convert.summary(),
-                    hw_upload: t.encoder.hw_upload.summary(),
-                    hw_import: t.encoder.hw_import.summary(),
-                    encode_submit: t.encoder.submit.summary(),
-                    encode_receive: t.encoder.receive.summary(),
-                    capture_to_send: Default::default(),
-                    datagram_enqueue: Default::default(),
-                    expired_frames: 0,
-                    send_timeouts: 0,
-                    dependent_drops: 0,
+                .map(|(id, t)| {
+                    let m = t.metrics.lock().unwrap();
+                    crate::metrics::HostTiming {
+                        source: *id,
+                        congestion: String::new(),
+                        gpu_conversion: t.preparer.gpu_conversion(),
+                        qp: t.qp,
+                        low_power: t.low_power,
+                        bitrate_kbps: t.qp.is_none().then_some(t.bitrate),
+                        capture_backend: t.capture.name().into(),
+                        capture: t.capture_time.summary(),
+                        encode: m.encode_time.summary(),
+                        producer_drops: m.producer_drops,
+                        color_convert: m.color_convert.summary(),
+                        hw_upload: m.hw_upload.summary(),
+                        hw_import: m.hw_import.summary(),
+                        encode_submit: m.submit.summary(),
+                        encode_receive: m.receive.summary(),
+                        capture_to_send: Default::default(),
+                        datagram_enqueue: Default::default(),
+                        expired_frames: 0,
+                        send_timeouts: 0,
+                        dependent_drops: 0,
+                    }
                 })
                 .collect();
             let _ = tx.try_send(Output::Control(ServerMessage::Performance(metrics)));
             measured = Instant::now();
         }
-        std::thread::sleep(period.saturating_sub(start.elapsed()));
+        next_frame += period;
+        let now = Instant::now();
+        if next_frame + period < now {
+            next_frame = now;
+        } else if next_frame > now {
+            sleep_until_precise(next_frame);
+        }
     }
     Ok(())
 }
@@ -504,6 +823,7 @@ async fn serve(conn: Connection) -> Result<()> {
         .unwrap_or("unknown");
     let adaptive = request.adaptive_bitrate;
     let requested_bitrate = request.bitrate;
+    let request_fps = request.fps;
     let audio_requested = request.audio;
     let fec = request.fec;
     let stop = Arc::new(AtomicBool::new(false));
@@ -628,12 +948,21 @@ async fn serve(conn: Connection) -> Result<()> {
                             ServerMessage::Sources(sources) => {
                                 active_tracks = sources.len();
                                 if sources.is_empty() {
-                                    eprintln!("Viewer {client}: waiting for a matching mapped source; no video to send yet.");
+                                    eprintln!(
+                                        "Viewer {client}: waiting for a matching mapped source; no video to send yet."
+                                    );
                                 }
                                 delivery.retain(|id, _| *id == 0 || sources.iter().any(|s| s.id == *id));
                             }
-                            ServerMessage::Encoder { source, name, capture, .. } => {
-                                eprintln!("Viewer {client}: source 0x{source:x} uses {name}; capture={capture}");
+                            ServerMessage::Encoder {
+                                source,
+                                name,
+                                capture,
+                                ..
+                            } => {
+                                eprintln!(
+                                    "Viewer {client}: source 0x{source:x} uses {name}; capture={capture}"
+                                );
                             }
                             ServerMessage::Error(error) => {
                                 eprintln!("Viewer {client}: stream error: {error}");
@@ -650,6 +979,7 @@ async fn serve(conn: Connection) -> Result<()> {
                                     }
                                 }
                             }
+                            ServerMessage::CursorShape { .. } | ServerMessage::CursorPos { .. } => (),
                         }
                         write_message(&mut send, &message).await?;
                     }
@@ -664,9 +994,48 @@ async fn serve(conn: Connection) -> Result<()> {
                         };
                         let mtu = conn.max_datagram_size().context("peer does not support datagrams")?;
                         let packets = if frame.source == 0 || fec == 0 { fragments(&frame, mtu)? } else { fragments_with_fec(&frame, mtu, fec)? };
+                        let total_bytes: usize = packets.iter().map(|p| p.len()).sum();
                         let mut complete = true;
                         let mut backpressure = false;
-                        for packet in packets {
+                        // Fast path: enqueue the entire frame in one QUIC lock hold + driver wakeup
+                        // when send buffer space covers the whole batch. For oversized frames
+                        // (> 64 KB, e.g. 4K IDR keyframes) on non-loopback links (RTT >= 2 ms),
+                        // split into ~32 KB micro-bursts to prevent Wi-Fi/router tail drops.
+                        let path_rtt = conn
+                            .paths()
+                            .iter()
+                            .find(|p| p.is_selected())
+                            .map(|p| p.rtt())
+                            .unwrap_or_default();
+                        let mut sent = 0usize;
+                        if let Some((chunk_pkts, gap)) =
+                            burst_pacing_plan(total_bytes, packets.len(), request_fps, path_rtt)
+                        {
+                            let mut chunks = packets.chunks(chunk_pkts).peekable();
+                            while let Some(chunk) = chunks.next() {
+                                let now_c = Instant::now();
+                                if now_c >= deadline {
+                                    break;
+                                }
+                                let chunk_bytes: usize = chunk.iter().map(|p| p.len()).sum();
+                                if conn.datagram_send_buffer_space() < chunk_bytes {
+                                    break;
+                                }
+                                let n = conn.send_many_datagrams(chunk)?;
+                                sent += n;
+                                if n < chunk.len() {
+                                    break;
+                                }
+                                if chunks.peek().is_some() && now_c + gap < deadline {
+                                    tokio::time::sleep(gap).await;
+                                }
+                            }
+                        } else if Instant::now() < deadline
+                            && conn.datagram_send_buffer_space() >= total_bytes
+                        {
+                            sent = conn.send_many_datagrams(&packets)?;
+                        }
+                        for packet in packets.into_iter().skip(sent) {
                             // Count time already spent capturing, encoding, and waiting in the queue.
                             if Instant::now() >= deadline {
                                 complete = false;
@@ -683,9 +1052,14 @@ async fn serve(conn: Connection) -> Result<()> {
                             if !state.started {
                                 state.started = true;
                                 if frame.source == 0 {
-                                    eprintln!("Viewer {client}: audio started; first Opus packet submitted to Iroh.");
+                                    eprintln!(
+                                        "Viewer {client}: audio started; first Opus packet submitted to Iroh."
+                                    );
                                 } else {
-                                    eprintln!("Viewer {client}: video started for source 0x{:x}; first encoded frame submitted to Iroh. Viewer display is not confirmed by this message.", frame.source);
+                                    eprintln!(
+                                        "Viewer {client}: video started for source 0x{:x}; first encoded frame submitted to Iroh.",
+                                        frame.source
+                                    );
                                 }
                             }
                         } else {
@@ -702,7 +1076,6 @@ async fn serve(conn: Connection) -> Result<()> {
         }
     }
     drop(reader);
-    eprintln!("Viewer {client}: stream ended.");
     conn.close(0u32.into(), b"stream ended");
     Ok(())
 }
@@ -752,5 +1125,22 @@ mod tests {
         assert!(state.deadline(&frame, captured, now).is_none());
         assert!(!state.request_recovery(0, now));
         assert!(state.deadline(&frame, now, now).is_some());
+    }
+
+    #[test]
+    fn burst_pacing_only_paces_large_frames_on_non_loopback_links() {
+        // Normal P-frame or loopback RTT: zero pacing delay.
+        assert!(burst_pacing_plan(40_000, 35, 60, Duration::from_millis(20)).is_none());
+        assert!(burst_pacing_plan(250_000, 210, 60, Duration::from_micros(200)).is_none());
+        // 250 KB 4K IDR on a 15 ms WAN link: splits into ~32 KB micro-bursts within ~5.5 ms total.
+        let (chunk_pkts, gap) =
+            burst_pacing_plan(250_000, 210, 60, Duration::from_millis(15)).unwrap();
+        assert!(chunk_pkts >= 20 && chunk_pkts <= 32, "chunk_pkts={chunk_pkts}");
+        let chunks = 210usize.div_ceil(chunk_pkts);
+        let total_spread = gap * (chunks as u32 - 1);
+        assert!(
+            total_spread <= Duration::from_millis(6),
+            "spread too wide: {total_spread:?}"
+        );
     }
 }

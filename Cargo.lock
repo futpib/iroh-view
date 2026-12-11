@@ -1613,7 +1613,6 @@ dependencies = [
  "iroh",
  "khronos-egl",
  "libc",
- "libloading",
  "libpulse-binding",
  "libpulse-simple-binding",
  "noq-proto",

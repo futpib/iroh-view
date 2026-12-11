@@ -51,6 +51,16 @@ pub struct StreamRequest {
     pub encoder: String,
     pub audio: bool,
     pub input: bool,
+    #[serde(default)]
+    pub bit10: bool,
+    #[serde(default)]
+    pub hdr: bool,
+    #[serde(default)]
+    pub yuv444: bool,
+    #[serde(default)]
+    pub intra_refresh: bool,
+    #[serde(default)]
+    pub capture: String,
 }
 
 impl StreamRequest {
@@ -70,8 +80,30 @@ impl StreamRequest {
         );
         ensure!(self.fec <= 50, "FEC must be 0..50 percent");
         ensure!(
-            ["auto", "h264_nvenc", "h264_vaapi", "h264_qsv", "libx264"]
-                .contains(&self.encoder.as_str()),
+            !(self.yuv444 && (self.bit10 || self.hdr)),
+            "10-bit/HDR cannot be combined with YUV 4:4:4 yet"
+        );
+        ensure!(
+            ["", "auto", "x11", "kms", "pipewire"].contains(&self.capture.as_str()),
+            "unsupported capture backend"
+        );
+        ensure!(
+            [
+                "auto",
+                "hevc",
+                "av1",
+                "h264_nvenc",
+                "hevc_nvenc",
+                "av1_nvenc",
+                "h264_vaapi",
+                "hevc_vaapi",
+                "av1_vaapi",
+                "h264_qsv",
+                "hevc_qsv",
+                "av1_qsv",
+                "libx264",
+            ]
+            .contains(&self.encoder.as_str()),
             "unsupported encoder"
         );
         Ok(())
@@ -133,6 +165,18 @@ pub enum ServerMessage {
         adaptive_bitrate: bool,
         #[serde(default)]
         fec: u8,
+    },
+    CursorShape {
+        width: u16,
+        height: u16,
+        xhot: u16,
+        yhot: u16,
+        rgba: Vec<u8>,
+    },
+    CursorPos {
+        x: i32,
+        y: i32,
+        visible: bool,
     },
     Error(String),
 }
@@ -199,25 +243,29 @@ pub fn fragments_with_fec(frame: &MediaFrame, mtu: usize, fec: u8) -> Result<Vec
     } else {
         reed_solomon_simd::encode(count, recovery_count, data.chunks(chunk))?
     };
-    Ok(data
+    let magic = if fec == 0 { b"IV01" } else { b"IV02" };
+    let total_packets = count + recovery.len();
+    let total_bytes = total_packets * HEADER + data.len() + recovery.len() * chunk;
+    let mut slab = BytesMut::with_capacity(total_bytes);
+    let mut out = Vec::with_capacity(total_packets);
+    for (i, payload) in data
         .chunks(chunk)
         .chain(recovery.iter().map(Vec::as_slice))
         .enumerate()
-        .map(|(i, payload)| {
-            let mut b = BytesMut::with_capacity(HEADER + payload.len());
-            b.put_slice(if fec == 0 { b"IV01" } else { b"IV02" });
-            b.put_u64(frame.source);
-            b.put_u64(frame.sequence);
-            b.put_u32(frame.data.len() as u32);
-            b.put_u16(i as u16);
-            b.put_u16(count as u16);
-            b.put_u16(chunk as u16);
-            b.put_u8(u8::from(frame.key));
-            b.put_u8(fec);
-            b.put_slice(payload);
-            b.freeze()
-        })
-        .collect())
+    {
+        slab.put_slice(magic);
+        slab.put_u64(frame.source);
+        slab.put_u64(frame.sequence);
+        slab.put_u32(frame.data.len() as u32);
+        slab.put_u16(i as u16);
+        slab.put_u16(count as u16);
+        slab.put_u16(chunk as u16);
+        slab.put_u8(u8::from(frame.key));
+        slab.put_u8(fec);
+        slab.put_slice(payload);
+        out.push(slab.split().freeze());
+    }
+    Ok(out)
 }
 
 struct Pending {
@@ -226,6 +274,9 @@ struct Pending {
     data: Vec<u8>,
     seen: Vec<bool>,
     received: usize,
+    max_index: usize,
+    in_order_steps: usize,
+    loss_signaled: bool,
     chunk: usize,
     started: Instant,
     size: usize,
@@ -243,13 +294,21 @@ impl Pending {
 pub struct Reassembler {
     pending: HashMap<u64, Pending>,
     completed: HashMap<u64, u64>,
+    unrecoverable_loss: Option<u64>,
     pub recovered_frames: u64,
+    pub early_loss_signals: u64,
 }
 
 impl Reassembler {
     pub fn retain_sources(&mut self, sources: &[u64]) {
         self.pending.retain(|id, _| sources.contains(id));
         self.completed.retain(|id, _| sources.contains(id));
+    }
+
+    /// Returns a video source ID if the last `push()` detected unrecoverable packet loss early
+    /// (either an abandoned incomplete prior frame or mid-frame loss exceeding FEC capacity).
+    pub fn take_loss_signal(&mut self) -> Option<u64> {
+        self.unrecoverable_loss.take()
     }
     pub fn push(&mut self, data: &[u8]) -> Result<Option<MediaFrame>> {
         ensure!(
@@ -297,17 +356,24 @@ impl Reassembler {
         {
             return Ok(None);
         }
-        self.pending
-            .retain(|_, p| p.started.elapsed() < Duration::from_millis(250));
-        if let Some(p) = self.pending.get(&source) {
-            if sequence < p.sequence {
-                return Ok(None);
-            }
-            if sequence > p.sequence {
+        let new_frame = match self.pending.get(&source) {
+            Some(p) if sequence < p.sequence => return Ok(None),
+            Some(p) if sequence > p.sequence => {
+                if source != 0 && !p.loss_signaled && !key {
+                    self.unrecoverable_loss = Some(source);
+                    self.early_loss_signals += 1;
+                }
                 self.pending.remove(&source);
+                true
             }
-        }
-        if !self.pending.contains_key(&source) {
+            Some(_) => false,
+            None => true,
+        };
+        if new_frame {
+            // Expire abandoned frames only at frame boundaries instead of every datagram.
+            let now = Instant::now();
+            self.pending
+                .retain(|_, p| now.saturating_duration_since(p.started) < Duration::from_millis(250));
             ensure!(
                 self.pending.len() < MAX_SOURCES + 1,
                 "too many media tracks"
@@ -326,8 +392,11 @@ impl Reassembler {
                     data: vec![0; capacity],
                     seen: vec![false; count + recovery_count],
                     received: 0,
+                    max_index: 0,
+                    in_order_steps: 0,
+                    loss_signaled: false,
                     chunk,
-                    started: Instant::now(),
+                    started: now,
                     size,
                     fec,
                     recovery: vec![None; recovery_count],
@@ -350,9 +419,25 @@ impl Reassembler {
                 p.recovery[index - count] = Some(Bytes::copy_from_slice(&data[HEADER..]));
             }
             p.seen[index] = true;
+            if p.received > 0 && index > p.max_index {
+                p.in_order_steps += 1;
+            }
+            p.max_index = p.max_index.max(index);
             p.received += 1;
         }
         if p.received != count {
+            // Speculative mid-frame loss detection (Moonlight-style): if packets arrive mostly
+            // in order and we have already skipped more shards than FEC parity + small reorder
+            // slack, signal unrecoverable loss immediately instead of waiting for the next frame.
+            const REORDER_SLACK: usize = 4;
+            if source != 0 && !p.loss_signaled && p.in_order_steps >= 4 {
+                let missing_below_max = (p.max_index + 1).saturating_sub(p.received);
+                if missing_below_max > recovery_count + REORDER_SLACK {
+                    p.loss_signaled = true;
+                    self.unrecoverable_loss = Some(source);
+                    self.early_loss_signals += 1;
+                }
+            }
             return Ok(None);
         }
         let mut p = self.pending.remove(&source).unwrap();
@@ -517,6 +602,65 @@ mod tests {
     }
 
     #[test]
+    fn hevc_encoders_and_4k_fec_frames_validate_and_recover() {
+        for encoder in [
+            "auto",
+            "hevc",
+            "av1",
+            "h264_vaapi",
+            "hevc_vaapi",
+            "av1_vaapi",
+            "h264_qsv",
+            "hevc_qsv",
+            "av1_qsv",
+            "h264_nvenc",
+            "hevc_nvenc",
+            "av1_nvenc",
+            "libx264",
+        ] {
+            let req = StreamRequest {
+                profile: true,
+                selection: Selection::Layout,
+                fps: 60,
+                bitrate: 50_000,
+                adaptive_bitrate: false,
+                fec: 20,
+                qp: None,
+                encoder: encoder.into(),
+                audio: false,
+                input: false,
+                bit10: false,
+                hdr: false,
+                yuv444: false,
+                intra_refresh: false,
+                capture: String::new(),
+            };
+            req.validate().unwrap();
+        }
+        // Simulate a 250 KB 4K keyframe with 20% FEC and 10% packet loss.
+        let frame = MediaFrame {
+            source: 1,
+            sequence: 1,
+            key: true,
+            data: (0..250_000).map(|i| ((i * 31) ^ (i >> 5)) as u8).collect(),
+        };
+        let packets = fragments_with_fec(&frame, 1200, 20).unwrap();
+        let mut reassembler = Reassembler::default();
+        let mut recovered = None;
+        for (i, p) in packets.iter().enumerate() {
+            if i % 10 == 0 {
+                continue;
+            }
+            if let Some(done) = reassembler.push(p).unwrap() {
+                recovered = Some(done);
+            }
+        }
+        let recovered = recovered.expect("4K FEC recovery failed");
+        assert_eq!(recovered.data, frame.data);
+        assert_eq!(reassembler.recovered_frames, 1);
+    }
+
+    #[test]
     fn fec_rejects_inconsistent_headers_and_unbounded_recovery() {
         let frame = MediaFrame {
             source: 1,
@@ -534,5 +678,49 @@ mod tests {
         assert!(Reassembler::default().push(&bad).is_err());
         bad[31] = 0;
         assert!(Reassembler::default().push(&bad).is_err());
+    }
+
+    #[test]
+    fn speculative_early_loss_fires_mid_frame_and_on_abandoned_frame() {
+        // Case A: Mid-frame loss exceeding FEC + reorder slack on an in-order 4K frame.
+        let frame = MediaFrame {
+            source: 42,
+            sequence: 1,
+            key: false,
+            data: vec![7; 60_000],
+        };
+        let packets = fragments_with_fec(&frame, 1200, 10).unwrap();
+        let mut r = Reassembler::default();
+        // Deliver first 5 packets in order, drop next 15 (exceeds 10% FEC + slack), then deliver #20.
+        for p in &packets[0..5] {
+            assert!(r.push(p).unwrap().is_none());
+            assert_eq!(r.take_loss_signal(), None);
+        }
+        assert!(r.push(&packets[20]).unwrap().is_none());
+        assert_eq!(r.take_loss_signal(), Some(42));
+        // Only signals once per unrecoverable frame.
+        assert!(r.push(&packets[21]).unwrap().is_none());
+        assert_eq!(r.take_loss_signal(), None);
+
+        // Case B: Abandoned incomplete frame followed by a newer non-keyframe immediately signals loss.
+        let f2 = MediaFrame {
+            source: 42,
+            sequence: 2,
+            key: false,
+            data: vec![8; 6_000],
+        };
+        let f3 = MediaFrame {
+            source: 42,
+            sequence: 3,
+            key: false,
+            data: vec![9; 6_000],
+        };
+        let mut r2 = Reassembler::default();
+        let p2 = fragments(&f2, 1200).unwrap();
+        let p3 = fragments(&f3, 1200).unwrap();
+        r2.push(&p2[0]).unwrap();
+        assert_eq!(r2.take_loss_signal(), None);
+        r2.push(&p3[0]).unwrap();
+        assert_eq!(r2.take_loss_signal(), Some(42));
     }
 }

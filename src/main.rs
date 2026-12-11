@@ -1,16 +1,21 @@
 mod audio;
-mod capture_cuda;
+#[cfg(test)]
+mod bench_gpu;
 mod capture_gpu;
 mod codec;
 mod connection;
-mod cuda_gl;
+mod cuda;
+mod cursor;
 mod desktop;
+mod drm_kms;
 mod graphics;
 mod host;
 mod metrics;
 mod protocol;
 mod rate;
+mod vaapi;
 mod viewer;
+mod wayland;
 mod x11;
 
 use anyhow::{Context, Result};
@@ -68,11 +73,27 @@ enum Command {
         /// Add video recovery shards as a percentage of data shards (0..50).
         #[arg(long, default_value_t = 0)]
         fec: u8,
-        /// Use a fixed H264 quantizer (0..51; lower means higher quality) without a bitrate cap.
+        /// Use a fixed H264/HEVC quantizer (0..51; lower means higher quality) without a bitrate cap.
         #[arg(long, conflicts_with = "bitrate")]
         qp: Option<u8>,
+        /// Video encoder: auto, hevc, av1, h264_vaapi, hevc_vaapi, av1_vaapi, h264_qsv, hevc_qsv, av1_qsv, h264_nvenc, hevc_nvenc, av1_nvenc, or libx264.
         #[arg(long, default_value = "auto")]
         encoder: String,
+        /// Encode and present 10-bit P010 video (HEVC/AV1).
+        #[arg(long = "10bit", alias = "bit10")]
+        bit10: bool,
+        /// Signal HDR10 (BT.2020 PQ, implies --10bit) with SDR tone-mapping on SDR displays.
+        #[arg(long)]
+        hdr: bool,
+        /// Encode and present full-chroma YUV 4:4:4 video for crisp text.
+        #[arg(long, conflicts_with_all = ["bit10", "hdr"])]
+        yuv444: bool,
+        /// Enable periodic intra-refresh (NVENC) to avoid IDR bitrate spikes.
+        #[arg(long)]
+        intra_refresh: bool,
+        /// Capture backend: auto, x11, kms, or pipewire.
+        #[arg(long, default_value = "auto")]
+        capture: String,
         #[arg(long)]
         audio: bool,
         /// Forward keyboard and pointer input. Disabled by default for local mirroring.
@@ -108,6 +129,7 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    vaapi::configure_process_env();
     let command = Cli::parse().command;
     if matches!(command, Command::Host { .. }) {
         desktop::prepare_host()?;
@@ -147,6 +169,11 @@ async fn run(command: Command) -> Result<()> {
             fec,
             qp,
             encoder,
+            bit10,
+            hdr,
+            yuv444,
+            intra_refresh,
+            capture,
             audio,
             input,
             duration,
@@ -179,6 +206,11 @@ async fn run(command: Command) -> Result<()> {
                 encoder,
                 audio,
                 input,
+                bit10: bit10 || hdr,
+                hdr,
+                yuv444,
+                intra_refresh,
+                capture,
             };
             request.validate()?;
             let peer = connection::connect(&target).await?;

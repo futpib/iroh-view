@@ -474,3 +474,49 @@ The running kernel is Manjaro `6.12.112-1-MANJARO`; `i915.enable_guc` is at its 
 An optional further experiment is to create `/etc/modprobe.d/iroh-view-huc.conf` containing `options i915 enable_guc=2`, preserve the current `/boot/initramfs-6.12-x86_64.img`, rebuild only the `linux612` preset, and verify that the new configuration and required firmware are present in the image. This needs a later reboot to load the setting. After reboot, check HuC authentication, repeat the low-power CBR hardware-codec probe, and run the full native 4K/adaptive-CBR/FEC suite plus a matched bitrate benchmark. Enabling firmware alone would not establish performance or stability. QSV now supplies a faster capped-bitrate path independently of this proposal.
 
 This host-wide configuration change and reboot have not been performed. They are outside the isolated checkout work. Rollback would remove the new configuration and restore the saved initramfs, or rebuild it without the option, before rebooting. The running desktop driver will not be unloaded as a shortcut.
+
+## Multi-vendor 4K60 pipeline & feature parity (Intel, AMD, NVIDIA), 2026-12-11
+
+Building on upstream's Intel QSV software rate-control (`h264_qsv` ExtBRC), audio underrun recovery (`prebuf=3840`), and host diagnostic logging, the capture, color conversion, encoding, transport, decoding, and presentation stack was upgraded for 4K60 across Intel, AMD, and NVIDIA while keeping zero build-time C dependencies for optional system libraries (`dlopen` for `libcuda.so.1`, `libva.so.2`, `libdrm.so.2`, `libXfixes.so.3`, `libpipewire-0.3.so.0`):
+
+- **Zero-copy NVIDIA host & client (`src/cuda.rs`, `src/codec.rs`, `src/viewer.rs`)**:
+  - Replaces X11-bound RGBA CUDA capture with a process-shared headless NVIDIA EGL device (`EGL_NV_device_cuda`, `OnceLock`), importing DRI3 DMA-BUFs once per capture slot, converting BGRA→NV12 / 10-bit P010 (including BT.2020 PQ HDR10) / 3-plane YUV 4:4:4 in GLSL, and copying D2D via `cuMemcpy2DAsync` directly into FFmpeg CUDA frames (`~0.28 ms` at 4K). CPU/hybrid MIT-SHM captures reuse a persistent buffer and still convert on the NVIDIA GPU.
+  - Viewer decoding matches the OpenGL renderer vendor (`DecodePreference::from_renderer`), selecting CUDA/NVDEC (`AV_CUDA_USE_PRIMARY_CONTEXT`, `extra_hw_frames=5`) on NVIDIA and copying decoded NV12, P010, or 3-plane YUV 4:4:4 planes D2D via `cuGraphicsGLRegisterImage` + `cuMemcpy2DAsync` into a 3-slot GL texture ring (`~0.22–0.27 ms` at 4K).
+- **Vendor-aware Intel & AMD VAAPI + QSV (`src/vaapi.rs`, `src/codec.rs`)**:
+  - Dynamically probes `/dev/dri/renderD*` via `libva` (skipping `nvidia-vaapi-driver` on hybrid machines) and classifies Intel vs AMD.
+  - **Intel**: prefers `VAEntrypointEncSliceLP` (`low_power=1`) with `VBR` + single-frame VBV, falling back to `h264_qsv` / `hevc_qsv` / `av1_qsv` (with `extbrc=1` and `VAAPI → QSV` surface mapping) before normal-engine VAAPI when HuC is absent.
+  - **AMD**: sets `AMD_DEBUG=lowlatencyenc` at startup and uses `CBR` + 1-second VBV for H.264/HEVC (and `VBR` + 1-frame VBV for AV1) on VCN.
+  - Caches mapped `DRM_PRIME → VAAPI` surfaces per capture slot (`0.00 ms` import), uses infinite GOP (`gop=32767`, `idr_interval=INT_MAX`, `sei=0`), enables 4-slice H.264 at ≥ 1080p when supported, and supports HEVC, AV1 (including FFmpeg's native hwaccel-capable `av1` decoder), 10-bit P010 / HDR10, YUV 4:4:4, and NVENC `--intra-refresh` (`dpb_size=1`, `b_ref_mode=disabled`, `ldkfs=1`).
+- **Overlapped host pipeline, tuned Iroh transport & WAN resilience (`src/host.rs`, `src/connection.rs`, `src/protocol.rs`, `src/viewer.rs`)**:
+  - Moves 250 ms X11 source discovery onto a background thread, uses drift-free `next_frame += period` pacing, and overlaps `Preparer` (GPU import + conversion) with `Encoder` across a 1-slot `sync_channel(1)`.
+  - Expands Iroh QUIC datagram buffers to 2 MB send / 8 MB receive with 5 ms initial RTT, single-allocation frame fragmentation, batched `send_many_datagrams` submission (`0.02 ms` mean at 4K 50 Mbit/s), and ~32 KB micro-burst pacing for oversized (> 64 KB) non-loopback frames (`RTT >= 2 ms`).
+  - Adds speculative mid-frame & abandoned-frame early loss detection in `Reassembler` and congestion-safe viewer IDR backoff (`100 → 200 → 350 → 500 ms`).
+  - Decouples decoding and VAAPI `export_frame` (`vaSyncSurface`) onto a dedicated decode thread with `poll(x11_fds, eventfd)` wakeup, 3-slot presentation ring (zero GPU-busy drops), HDR10 BT.2020 PQ→SDR tone-mapping, and planar YUV upload fallback.
+- **Hardware cursor, KMS/DRM capture & atomic async scanout, and Wayland PipeWire capture (`src/cursor.rs`, `src/drm_kms.rs`, `src/wayland.rs`)**:
+  - Streams XFixes cursor shape changes and coordinates into a premultiplied alpha OpenGL overlay.
+  - Adds direct DRM/KMS CRTC capture (`--capture kms`), direct KMS/DRM atomic async scanout (`IROH_VIEW_RENDERER=drm`, `DRM_MODE_PAGE_FLIP_ASYNC`), and Wayland ScreenCast portal (`zbus`) + PipeWire zero-copy DMA-BUF capture (`--capture pipewire`).
+
+### 4K60 end-to-end GPU + Iroh measurements (AMD Radeon Vega + NVIDIA RTX 3060)
+
+Measured in release mode (`cargo test --release --bin iroh-view -- --ignored --nocapture --test-threads=1`) on Linux x86-64 (Ryzen 7 5800H, AMD Radeon Vega `/dev/dri/renderD128` Mesa 26.2.4, NVIDIA GeForce RTX 3060 Mobile driver 615.71.09, FFmpeg 9). Each run rendered a 3840×2160 scrolling pattern on the host GPU, exported real DMA-BUFs, encoded at 60 fps, transmitted over real loopback Iroh QUIC datagrams, hardware-decoded on the client GPU, and presented zero-copy into a 3840×2160 OpenGL target with pixel verification.
+
+| # | Host → Client | Encoder / Mode | Decoded fps | Host mean (p50) | Iroh enqueue | Decode mean | Zero-copy present | E2E cap→present p50 (p95) |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | NVIDIA → NVIDIA | `hevc_nvenc` 50M CBR | 59.81 | 6.41 ms (6.30) | 0.02 ms | 3.13 ms | 0.22 ms | 10.03 ms (10.53) |
+| 2 | NVIDIA → NVIDIA | `hevc_nvenc` 50M + FEC 20% | 59.82 | 6.45 ms (6.33) | 0.08 ms | 3.14 ms | 0.23 ms | 10.13 ms (10.78) |
+| 3 | NVIDIA → NVIDIA | `hevc_nvenc` **10-bit P010 HDR10 (BT.2020 PQ)** 50M | 59.71 | 7.38 ms (6.76) | 0.02 ms | 3.44 ms | 0.25 ms | 10.55 ms (14.05) |
+| 4 | NVIDIA → NVIDIA | `hevc_nvenc` **YUV 4:4:4 (`rext`)** 50M | 59.75 | 9.24 ms (9.04) | 0.02 ms | 5.01 ms | 0.27 ms | 14.36 ms (16.83) |
+| 5 | NVIDIA → NVIDIA | `hevc_nvenc` **periodic `--intra-refresh`** 50M | 59.75 | 6.67 ms (6.26) | 0.02 ms | 3.30 ms | 0.21 ms | 9.87 ms (13.06) |
+| 6 | NVIDIA → NVIDIA | `h264_nvenc` 50M CBR | 59.82 | 8.06 ms (8.06) | 0.02 ms | 6.45 ms | 0.23 ms | 15.15 ms (16.00) |
+| 7 | NVIDIA → NVIDIA | `h264_nvenc` QP 28 | 59.82 | 7.15 ms (7.05) | 0.01 ms | 6.34 ms | 0.23 ms | 13.80 ms (14.63) |
+| 8 | AMD → NVIDIA | `h264_vaapi` 50M CBR | 60.00 | 12.51 ms (12.38) | 0.03 ms | 6.49 ms | 0.30 ms | 19.62 ms (23.22) |
+| 9 | AMD → NVIDIA | `hevc_vaapi` 50M CBR | 60.00 | 13.60 ms (13.62) | 0.02 ms | 3.27 ms | 0.31 ms | 17.64 ms (19.54) |
+| 10 | AMD → NVIDIA | `hevc_vaapi` **10-bit P010** 50M | 59.96 | 14.13 ms (14.03) | 0.03 ms | 3.43 ms | 0.32 ms | 18.15 ms (21.26) |
+| 11 | NVIDIA → AMD | `hevc_nvenc` 50M CBR | 59.83 | 6.41 ms (6.31) | 0.02 ms | 10.97 ms | 0.23 ms | 18.17 ms (18.80) |
+| 12 | NVIDIA → AMD | `hevc_nvenc` **10-bit P010** 50M (`R16`/`GR32`) | 59.70 | 9.79 ms (9.62) | 0.02 ms | 10.94 ms | 0.22 ms | 21.45 ms (22.05) |
+| 13 | AMD → AMD | `h264_vaapi` 50M CBR | 60.00 | 13.30 ms (13.10) | 0.02 ms | 5.09 ms | 0.21 ms | 18.99 ms (21.04) |
+| 14 | NVIDIA | **4K AV1 CUDA decode** + CUDA-GL interop (120 frames) | **285.7** | — | — | 3.18 ms | 0.31 ms | — |
+
+- **Hybrid CPU-BGRA fallback** (`Preparer` || `Encoder` + `CudaGlConverter::convert_bgra` at 4K 50 Mbit/s): **83.0 fps** (`h264_nvenc`) and **101.1 fps** (`hevc_nvenc`).
+- **4K60 WAN loss recovery** (180 animated 4K60 HEVC frames, 30 Mbit/s, 20% FEC, 2% steady random loss + 40% burst on frame #120; 227/10,257 datagrams dropped): **179/180 frames decoded**, **96 frames transparently repaired by FEC**, and **1 immediate speculative early loss signal** recovering frame #121 cleanly.
+- Physical Intel iHD/QSV 4K testing, Ada/RDNA3/Arc hardware AV1 encode testing, and two-machine physical scanout / input-to-photon latency measurements remain to be run on those respective systems.

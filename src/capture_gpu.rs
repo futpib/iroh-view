@@ -1,6 +1,13 @@
 use anyhow::{Context, Result, ensure};
 use ffmpeg_next::{ffi, format::Pixel, frame::Video};
-use std::{os::fd::AsRawFd, sync::Arc};
+use std::{
+    fs,
+    os::fd::AsRawFd,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -12,7 +19,11 @@ use x11rb::{
     utils::RawFdContainer,
 };
 
+static NEXT_SLOT_ID: AtomicU64 = AtomicU64::new(1);
+
 struct Slot {
+    id: u64,
+    in_use: AtomicBool,
     connection: Arc<RustConnection>,
     pixmap: u32,
     gc: u32,
@@ -30,6 +41,8 @@ impl Slot {
         depth: u8,
     ) -> Result<Self> {
         let mut slot = Self {
+            id: NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed),
+            in_use: AtomicBool::new(false),
             connection,
             pixmap: 0,
             gc: 0,
@@ -110,13 +123,31 @@ impl Drop for Slot {
     }
 }
 
-struct Lease {
+/// Keeps the backing DRI3 pixmap and DMA-BUF FD alive while cached hardware surfaces exist.
+struct DescriptorHolder {
     descriptor: ffi::AVDRMFrameDescriptor,
     _slot: Arc<Slot>,
 }
 
-unsafe extern "C" fn free_lease(opaque: *mut libc::c_void, _: *mut u8) {
-    unsafe { drop(Box::from_raw(opaque.cast::<Lease>())) };
+unsafe extern "C" fn free_holder(opaque: *mut libc::c_void, _: *mut u8) {
+    unsafe { drop(Box::from_raw(opaque.cast::<DescriptorHolder>())) };
+}
+
+/// Marks a capture slot busy until the encoder/converter finishes reading this snapshot.
+pub struct SlotLease {
+    slot: Arc<Slot>,
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        self.slot.in_use.store(false, Ordering::Release);
+    }
+}
+
+pub struct GpuFrame {
+    pub frame: Video,
+    pub slot_id: u64,
+    pub lease: Option<SlotLease>,
 }
 
 pub struct Capture {
@@ -154,7 +185,7 @@ impl Capture {
         let width = (width & !1).try_into()?;
         let height = (height & !1).try_into()?;
         let mut slots = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             slots.push(Arc::new(Slot::new(
                 connection.clone(),
                 drawable,
@@ -172,13 +203,18 @@ impl Capture {
             height,
         })
     }
-    pub fn frame(&self) -> Result<Video> {
-        // A slot remains leased until the GPU consumer has finished reading this snapshot.
+
+    pub fn frame(&self) -> Result<GpuFrame> {
         let slot = self
             .slots
             .iter()
-            .find(|s| Arc::strong_count(s) == 1)
+            .find(|s| {
+                s.in_use
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            })
             .context("GPU capture slots still in use")?;
+        let lease = SlotLease { slot: slot.clone() };
         let c = &slot.connection;
         let copy = c.copy_area(
             self.drawable,
@@ -200,12 +236,12 @@ impl Capture {
         reset.check()?;
         trigger.check()?;
         wait.check()?;
-        let mut lease = Box::new(Lease {
+        let mut holder = Box::new(DescriptorHolder {
             descriptor: slot.descriptor,
             _slot: slot.clone(),
         });
-        let data = (&mut lease.descriptor as *mut ffi::AVDRMFrameDescriptor).cast();
-        let opaque = Box::into_raw(lease);
+        let data = (&mut holder.descriptor as *mut ffi::AVDRMFrameDescriptor).cast();
+        let opaque = Box::into_raw(holder);
         let mut frame = Video::empty();
         frame.set_format(Pixel::DRM_PRIME);
         frame.set_width(u32::from(self.width));
@@ -214,7 +250,7 @@ impl Capture {
             let buffer = ffi::av_buffer_create(
                 data,
                 std::mem::size_of::<ffi::AVDRMFrameDescriptor>(),
-                Some(free_lease),
+                Some(free_holder),
                 opaque.cast(),
                 ffi::AV_BUFFER_FLAG_READONLY,
             );
@@ -225,6 +261,27 @@ impl Capture {
             (*frame.as_mut_ptr()).buf[0] = buffer;
             (*frame.as_mut_ptr()).data[0] = data;
         }
-        Ok(frame)
+        Ok(GpuFrame {
+            frame,
+            slot_id: slot.id,
+            lease: Some(lease),
+        })
     }
+}
+
+/// Inspect the PCI vendor ID of the GPU backing the active X11 display via DRI3 (if available).
+/// Returns e.g. `Some(0x10de)` for NVIDIA, `Some(0x8086)` for Intel, `Some(0x1002)` for AMD.
+pub fn x11_drm_vendor() -> Option<u16> {
+    let (connection, screen_num) = x11rb::connect(None).ok()?;
+    let root = connection.setup().roots.get(screen_num)?.root;
+    let reply = connection.dri3_open(root, 0).ok()?.reply().ok()?;
+    let fd = reply.device_fd.as_raw_fd();
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return None;
+    }
+    let major = libc::major(stat.st_rdev);
+    let minor = libc::minor(stat.st_rdev);
+    let vendor = fs::read_to_string(format!("/sys/dev/char/{major}:{minor}/device/vendor")).ok()?;
+    u16::from_str_radix(vendor.trim().trim_start_matches("0x"), 16).ok()
 }

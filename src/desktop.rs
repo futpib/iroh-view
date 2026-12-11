@@ -266,6 +266,12 @@ fn verify_candidates(
 }
 
 pub fn prepare_host() -> Result<()> {
+    if matches!(
+        std::env::var("IROH_VIEW_CAPTURE").as_deref(),
+        Ok("pipewire") | Ok("kms")
+    ) {
+        return Ok(());
+    }
     let executable = std::env::current_exe()?;
     let explicit = std::env::var("DISPLAY")
         .ok()

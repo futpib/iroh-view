@@ -438,7 +438,7 @@ fn run_4k_benchmark_with_opts(
                 };
                 decode_samples_w.lock().unwrap().record(t0.elapsed());
                 decoded_count_w.fetch_add(1, Ordering::Relaxed);
-                *decoder_label_w.lock().unwrap() = decoder.name.clone();
+                *decoder_label_w.lock().unwrap() = decoder.name.to_owned();
                 if decoded_tx.send((frame.sequence, decoded, dma)).is_err() {
                     break;
                 }

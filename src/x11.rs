@@ -1117,6 +1117,103 @@ pub enum CapturedFrame {
     Cpu(ffmpeg_next::frame::Video),
 }
 
+/// Event-driven X11 `XDamage` tracker for skipping capture/encode of static frames.
+pub struct X11DamageTracker {
+    conn: x11rb::rust_connection::RustConnection,
+    damage: u32,
+    /// Optional root-space clip rectangle `(x, y, w, h)` for monitor/layout capture so damage
+    /// on an unrelated monitor does not wake capture.
+    region: Option<(i32, i32, u32, u32)>,
+}
+
+impl X11DamageTracker {
+    pub fn open(
+        display_name: Option<&str>,
+        drawable: Option<u32>,
+        region: Option<(i32, i32, u32, u32)>,
+    ) -> Result<Self> {
+        use anyhow::Context as _;
+        use x11rb::{
+            connection::Connection,
+            protocol::damage::{self, ConnectionExt as _, ReportLevel},
+        };
+        let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(display_name)
+            .context("connect X11 for XDamage")?;
+        damage::query_version(&conn, 1, 1)?
+            .reply()
+            .context("XDamage extension unavailable")?;
+        let target = drawable.unwrap_or_else(|| conn.setup().roots[screen_num].root);
+        let damage = conn.generate_id()?;
+        let level = if region.is_some() {
+            ReportLevel::BOUNDING_BOX
+        } else {
+            ReportLevel::NON_EMPTY
+        };
+        conn.damage_create(damage, target, level)?.check()?;
+        conn.flush()?;
+        Ok(Self {
+            conn,
+            damage,
+            region,
+        })
+    }
+
+    /// Drain queued `DamageNotify` events, subtract/re-arm the damage object, and return
+    /// whether any damaged area overlapped this source.
+    pub fn take_dirty(&mut self) -> bool {
+        use x11rb::{
+            connection::Connection,
+            protocol::{Event, damage::ConnectionExt as _},
+        };
+        let mut saw_event = false;
+        let mut dirty = false;
+        loop {
+            match self.conn.poll_for_event() {
+                Ok(Some(Event::DamageNotify(ev))) if ev.damage == self.damage => {
+                    saw_event = true;
+                    if let Some((rx, ry, rw, rh)) = self.region {
+                        let ax0 = i64::from(ev.area.x);
+                        let ay0 = i64::from(ev.area.y);
+                        let aw = i64::from(ev.area.width);
+                        let ah = i64::from(ev.area.height);
+                        if aw == 0 || ah == 0 {
+                            dirty = true;
+                        } else {
+                            let ax1 = ax0 + aw;
+                            let ay1 = ay0 + ah;
+                            let rx0 = i64::from(rx);
+                            let ry0 = i64::from(ry);
+                            let rx1 = rx0 + i64::from(rw);
+                            let ry1 = ry0 + i64::from(rh);
+                            if ax0 < rx1 && ax1 > rx0 && ay0 < ry1 && ay1 > ry0 {
+                                dirty = true;
+                            }
+                        }
+                    } else {
+                        dirty = true;
+                    }
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => return true,
+            }
+        }
+        if saw_event {
+            let _ = self.conn.damage_subtract(self.damage, 0u32, 0u32);
+            let _ = self.conn.flush();
+        }
+        dirty
+    }
+}
+
+impl Drop for X11DamageTracker {
+    fn drop(&mut self) {
+        use x11rb::{connection::Connection, protocol::damage::ConnectionExt as _};
+        let _ = self.conn.damage_destroy(self.damage);
+        let _ = self.conn.flush();
+    }
+}
+
 pub struct Capture {
     display: Display,
     source: Source,
@@ -1128,6 +1225,7 @@ pub struct Capture {
     gpu: Option<crate::capture_gpu::Capture>,
     cpu_buffer: Option<ffmpeg_next::frame::Video>,
     mirror_guard: Option<crate::mirror_guard::X11MirrorGuard>,
+    damage: Option<X11DamageTracker>,
     ui_scale: u32,
 }
 
@@ -1243,6 +1341,16 @@ impl Capture {
             } else {
                 None
             };
+            let damage = if std::env::var("IROH_VIEW_IDLE_SKIP").as_deref() != Ok("0") {
+                let (drawable, region) = if composite {
+                    (Some(source.id as u32), None)
+                } else {
+                    (None, Some((source.x, source.y, source.width, source.height)))
+                };
+                X11DamageTracker::open(None, drawable, region).ok()
+            } else {
+                None
+            };
             Ok(Self {
                 display,
                 source: source.clone(),
@@ -1254,9 +1362,13 @@ impl Capture {
                 gpu,
                 cpu_buffer: None,
                 mirror_guard,
+                damage,
                 ui_scale,
             })
         }
+    }
+    pub fn take_damage(&mut self) -> Option<bool> {
+        self.damage.as_mut().map(X11DamageTracker::take_dirty)
     }
     pub fn frame(&mut self) -> Result<CapturedFrame> {
         let empty = crate::mirror_guard::MaskRegions::default();
@@ -3248,5 +3360,50 @@ mod tests {
             (display.x.XFreeCursor)(display.raw, hidden_cursor);
             (display.x.XSync)(display.raw, 0);
         }
+    }
+
+    #[test]
+    fn xdamage_tracker_detects_draws_skips_static_and_filters_other_monitor() {
+        init().unwrap();
+        let Some(xvfb) = spawn_xvfb() else {
+            eprintln!("Xvfb not available; skipping live XDamage test");
+            return;
+        };
+        let display = Display::open_named(Some(&xvfb.display)).unwrap();
+        // Track only the left half of the 640x480 Xvfb screen (0..320).
+        let mut left_tracker =
+            X11DamageTracker::open(Some(&xvfb.display), None, Some((0, 0, 320, 480))).unwrap();
+        // Drain any initial damage from attaching.
+        let _ = left_tracker.take_dirty();
+        assert!(
+            !left_tracker.take_dirty(),
+            "static screen with no draws must report no damage"
+        );
+
+        // Draw inside the RIGHT half (x=400..500): left-half monitor tracker must stay idle.
+        let right_win = create_test_window(&display, 400, 40, 100, 100, "RightMon");
+        unsafe {
+            (display.x.XClearWindow)(display.raw, right_win);
+            (display.x.XSync)(display.raw, 0);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !left_tracker.take_dirty(),
+            "damage on another monitor region must not wake left monitor capture"
+        );
+
+        // Draw inside the LEFT half (x=40..140): left-half monitor tracker must report dirty.
+        let left_win = create_test_window(&display, 40, 40, 100, 100, "LeftMon");
+        unsafe {
+            (display.x.XClearWindow)(display.raw, left_win);
+            (display.x.XSync)(display.raw, 0);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            left_tracker.take_dirty(),
+            "draw inside tracked monitor region must report dirty"
+        );
+        // Immediately after take_dirty() subtracts damage, a static poll returns false again.
+        assert!(!left_tracker.take_dirty());
     }
 }

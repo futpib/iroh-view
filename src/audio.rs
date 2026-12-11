@@ -42,6 +42,8 @@ pub struct Capture {
     stream: Simple,
     encoder: opus::Encoder,
     sequence: u64,
+    bytes: [u8; 1920],
+    pcm: [i16; 960],
 }
 impl Capture {
     pub fn new() -> Result<Self> {
@@ -53,18 +55,16 @@ impl Capture {
                 opus::Application::LowDelay,
             )?,
             sequence: 0,
+            bytes: [0u8; 1920],
+            pcm: [0i16; 960],
         })
     }
     pub fn frame(&mut self) -> Result<MediaFrame> {
-        let mut bytes = [0u8; 1920];
-        self.stream.read(&mut bytes)?;
-        let pcm: Vec<i16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|x| i16::from_ne_bytes([x[0], x[1]]))
-            .collect();
-        let data = self.encoder.encode_vec(&pcm, 1200)?;
+        self.stream.read(&mut self.bytes)?;
+        for (dst, chunk) in self.pcm.iter_mut().zip(self.bytes.chunks_exact(2)) {
+            *dst = i16::from_ne_bytes([chunk[0], chunk[1]]);
+        }
+        let data = self.encoder.encode_vec(&self.pcm, 1200)?;
         self.sequence += 1;
         Ok(MediaFrame {
             source: 0,
@@ -77,19 +77,27 @@ impl Capture {
 pub struct Playback {
     stream: Simple,
     decoder: opus::Decoder,
+    pcm: [i16; 1920],
 }
 impl Playback {
     pub fn new() -> Result<Self> {
         Ok(Self {
             stream: stream(Direction::Playback)?,
             decoder: opus::Decoder::new(48000, opus::Channels::Stereo)?,
+            pcm: [0i16; 1920],
         })
     }
     pub fn play(&mut self, frame: &MediaFrame) -> Result<()> {
-        let mut pcm = [0i16; 1920];
-        let n = self.decoder.decode(&frame.data, &mut pcm, false)?;
-        let bytes: Vec<u8> = pcm[..n * 2].iter().flat_map(|s| s.to_ne_bytes()).collect();
-        self.stream.write(&bytes)?;
+        let n = self.decoder.decode(&frame.data, &mut self.pcm, false)?;
+        let sample_count = (n * 2).min(self.pcm.len());
+        // SAFETY: `i16` has no padding bits and `Format::S16NE` matches native endianness.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                self.pcm.as_ptr().cast::<u8>(),
+                sample_count * std::mem::size_of::<i16>(),
+            )
+        };
+        self.stream.write(bytes)?;
         Ok(())
     }
 }

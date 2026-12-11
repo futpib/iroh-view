@@ -7,6 +7,7 @@ pub struct Controller {
     baseline: Duration,
     quiet: u32,
     cooldown: u32,
+    inflated_ticks: u32,
     previous_rtt: Duration,
 }
 
@@ -18,6 +19,7 @@ impl Controller {
             baseline: rtt,
             quiet: 0,
             cooldown: 0,
+            inflated_ticks: 0,
             previous_rtt: rtt,
         }
     }
@@ -26,6 +28,7 @@ impl Controller {
         self.baseline = rtt;
         self.quiet = 0;
         self.cooldown = 0;
+        self.inflated_ticks = 0;
         self.previous_rtt = rtt;
     }
 
@@ -48,6 +51,7 @@ impl Controller {
         }
         if tracks == 0 {
             self.quiet = 0;
+            self.inflated_ticks = 0;
             return None;
         }
         if self.cooldown > 0 {
@@ -56,11 +60,25 @@ impl Controller {
                 return None;
             }
         }
+        // When the stream is app-limited (e.g. XDamage skipping static frames), low transmitted
+        // bitrate is NOT link congestion; avoid collapsing bitrate on unrelated RTT spikes.
+        let app_limited = !backpressure && transmitted_kbps < self.current / 2;
         let inflation = rtt.saturating_sub(self.baseline);
-        let congested = backpressure
-            || (!draining && inflation > Duration::from_millis(20).max(self.baseline / 2));
+        let moderate_inflation =
+            !app_limited && !draining && inflation > Duration::from_millis(25).max(self.baseline / 2);
+        let severe_inflation =
+            !app_limited && !draining && inflation > Duration::from_millis(100).max(self.baseline * 2);
+        if moderate_inflation {
+            self.inflated_ticks = self.inflated_ticks.saturating_add(1);
+        } else {
+            self.inflated_ticks = 0;
+        }
+        // Single-tick moderate RTT blips (e.g. Wi-Fi beacon/power-save 20-40 ms) without
+        // backpressure wait for a second consecutive tick before triggering an encoder reset.
+        let congested = backpressure || severe_inflation || self.inflated_ticks >= 2;
         let next = if congested {
             self.quiet = 0;
+            self.inflated_ticks = 0;
             let available = (transmitted_kbps.saturating_sub(if audio { 128 } else { 0 }) as u64
                 * 85
                 / 100
@@ -71,15 +89,25 @@ impl Controller {
                 75
             };
             (self.current * cut / 100).min(available).max(100)
+        } else if moderate_inflation {
+            // Single-tick RTT blip: do not cut yet, and do not count as a quiet recovery tick.
+            return None;
         } else {
             self.quiet += 1;
             if self.quiet < 5 {
                 return None;
             }
             self.quiet = 0;
-            self.current
+            let mut stepped = self
+                .current
                 .saturating_add((self.current / 10).max(100))
-                .min(self.maximum)
+                .min(self.maximum);
+            // Snap within 5% of maximum so recovery never triggers an extra encoder recreate
+            // for a tiny tail delta (e.g. 11979 -> 12000 kbps).
+            if self.maximum.saturating_sub(stepped) <= self.maximum / 20 {
+                stepped = self.maximum;
+            }
+            stepped
         };
         if next == self.current {
             return None;
@@ -393,6 +421,52 @@ mod tests {
             );
         }
         assert_eq!(controller.current, 6000);
+    }
+
+    #[test]
+    fn isolated_wifi_rtt_blip_does_not_oscillate_and_recovery_snaps_to_max() {
+        let mut controller = Controller::new(12000, Duration::from_millis(3));
+        // Single 35 ms Wi-Fi beacon/power-save blip with no backpressure must NOT cut bitrate.
+        assert_eq!(
+            controller.sample(Duration::from_millis(35), 12000, false, 1, true),
+            None
+        );
+        // Next tick back at 3 ms resets blip counter.
+        assert_eq!(
+            controller.sample(Duration::from_millis(3), 12000, false, 1, true),
+            None
+        );
+        assert_eq!(controller.current, 12000);
+
+        // Two consecutive sustained inflated ticks DO cut bitrate cleanly.
+        assert_eq!(
+            controller.sample(Duration::from_millis(40), 12000, false, 1, true),
+            None
+        );
+        assert_eq!(
+            controller.sample(Duration::from_millis(45), 12000, false, 1, true),
+            Some(9000)
+        );
+        // Recovery from 9000 -> 9900 -> 10890 -> 12000 (snaps directly instead of 11979 -> 12000).
+        let mut steps = Vec::new();
+        for _ in 0..30 {
+            if let Some(rate) = controller.sample(Duration::from_millis(3), 12000, false, 1, true) {
+                steps.push(rate);
+            }
+        }
+        assert_eq!(steps, vec![9900, 10890, 12000]);
+
+        // App-limited idle stream (static screen skipping frames -> low transmitted_kbps)
+        // must not collapse bitrate on unrelated RTT spikes without backpressure.
+        assert_eq!(
+            controller.sample(Duration::from_millis(200), 150, false, 1, true),
+            None
+        );
+        assert_eq!(
+            controller.sample(Duration::from_millis(220), 150, false, 1, true),
+            None
+        );
+        assert_eq!(controller.current, 12000);
     }
 
     #[test]

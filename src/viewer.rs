@@ -314,6 +314,8 @@ struct Canvas {
     vao: glow::VertexArray,
     textures: HashMap<u64, Texture>,
     sources: Vec<Source>,
+    cached_bounds: (f32, f32, f32, f32),
+    gpu_import_enabled: bool,
     cursor_tex: glow::Texture,
     cursor_shape: Option<(u16, u16, u16, u16)>,
     cursor_pos: Option<(i32, i32)>,
@@ -426,6 +428,12 @@ void main() {
                 rect: gl.get_uniform_location(program, "rect"),
             };
             let vao = gl.create_vertex_array().map_err(anyhow::Error::msg)?;
+            gl.clear_color(0.08, 0.085, 0.11, 1.0);
+            gl.use_program(Some(program));
+            gl.bind_vertex_array(Some(vao));
+            gl.uniform_1_i32(uniforms.image.as_ref(), 0);
+            gl.uniform_1_i32(uniforms.chroma.as_ref(), 1);
+            gl.uniform_1_i32(uniforms.chroma_v.as_ref(), 2);
             let cursor_tex = gl.create_texture().map_err(anyhow::Error::msg)?;
             gl.bind_texture(glow::TEXTURE_2D, Some(cursor_tex));
             for param in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
@@ -448,6 +456,7 @@ void main() {
             let dpi_scale = crate::x11::Display::env_scale_override()
                 .or(scale_override)
                 .unwrap_or_else(|| window.display.window_dpi_scale(window.window));
+            let gpu_import_enabled = std::env::var("IROH_VIEW_GPU_IMPORT").as_deref() != Ok("0");
             Ok(Self {
                 window,
                 program,
@@ -455,6 +464,8 @@ void main() {
                 vao,
                 textures: HashMap::new(),
                 sources: Vec::new(),
+                cached_bounds: (0.0, 0.0, 1.0, 1.0),
+                gpu_import_enabled,
                 cursor_tex,
                 cursor_shape: None,
                 cursor_pos: None,
@@ -521,8 +532,11 @@ void main() {
         frame: frame::Video,
         pre_exported_dma: Option<frame::Video>,
         export_vaapi_flag: &AtomicBool,
+        ensure_current: bool,
     ) -> Result<Upload> {
-        self.window.make_current();
+        if ensure_current {
+            self.window.make_current();
+        }
         let gl = &self.window.gl;
         if let std::collections::hash_map::Entry::Vacant(entry) = self.textures.entry(source) {
             let slots = [
@@ -575,7 +589,7 @@ void main() {
             return Ok(Upload::Busy);
         };
 
-        let gpu_import_enabled = std::env::var("IROH_VIEW_GPU_IMPORT").as_deref() != Ok("0");
+        let gpu_import_enabled = self.gpu_import_enabled;
         let (matrix, offset, is_hdr) = color_params(&frame);
         let w = frame.width();
         let h = frame.height();
@@ -902,6 +916,10 @@ void main() {
     }
 
     fn bounds(&self) -> (f32, f32, f32, f32) {
+        self.cached_bounds
+    }
+
+    fn recompute_bounds(&mut self) {
         let x = self.sources.iter().map(|s| s.x).min().unwrap_or(0) as f32;
         let y = self.sources.iter().map(|s| s.y).min().unwrap_or(0) as f32;
         let right = self
@@ -916,7 +934,7 @@ void main() {
             .map(|s| i64::from(s.y) + i64::from(s.height))
             .max()
             .unwrap_or(1) as f32;
-        (x, y, (right - x).max(1.0), (bottom - y).max(1.0))
+        self.cached_bounds = (x, y, (right - x).max(1.0), (bottom - y).max(1.0));
     }
 
     fn viewport(&self) -> (f32, f32, f32) {
@@ -953,8 +971,11 @@ void main() {
         modal_overlay: Option<OverlaySpec>,
         top_banner: Option<OverlaySpec>,
         hotkeys: &HotkeyConfig,
+        ensure_current: bool,
     ) {
-        self.window.make_current();
+        if ensure_current {
+            self.window.make_current();
+        }
         let has_any_frame = self
             .sources
             .iter()
@@ -992,17 +1013,18 @@ void main() {
             .is_some_and(OverlaySpec::is_opaque_full);
         let (bx, by, _, _) = self.bounds();
         let (left, top, scale) = self.viewport();
+        let full_video_cover = !opaque_overlay
+            && self.sources.len() == 1
+            && has_any_frame
+            && left <= 0.5
+            && top <= 0.5;
         let mut clear_hand = false;
         unsafe {
             let gl = &self.window.gl;
             gl.viewport(0, 0, self.window.width as i32, self.window.height as i32);
-            gl.clear_color(0.08, 0.085, 0.11, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-            gl.use_program(Some(self.program));
-            gl.bind_vertex_array(Some(self.vao));
-            gl.uniform_1_i32(self.uniforms.image.as_ref(), 0);
-            gl.uniform_1_i32(self.uniforms.chroma.as_ref(), 1);
-            gl.uniform_1_i32(self.uniforms.chroma_v.as_ref(), 2);
+            if !opaque_overlay && !full_video_cover {
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
             if !opaque_overlay {
                 for source in &self.sources {
                     if let Some(texture) = self.textures.get_mut(&source.id)
@@ -1289,14 +1311,24 @@ void main() {
         }
     }
 
-    fn set_cursor_shape(&mut self, width: u16, height: u16, xhot: u16, yhot: u16, rgba: &[u8]) {
+    fn set_cursor_shape(
+        &mut self,
+        width: u16,
+        height: u16,
+        xhot: u16,
+        yhot: u16,
+        rgba: &[u8],
+        ensure_current: bool,
+    ) {
         if width == 0
             || height == 0
             || rgba.len() != usize::from(width) * usize::from(height) * 4
         {
             return;
         }
-        self.window.make_current();
+        if ensure_current {
+            self.window.make_current();
+        }
         unsafe {
             let gl = &self.window.gl;
             gl.bind_texture(glow::TEXTURE_2D, Some(self.cursor_tex));
@@ -1383,6 +1415,7 @@ void main() {
             keep
         });
         self.sources = sources;
+        self.recompute_bounds();
         self.dirty = true;
     }
 }
@@ -1421,7 +1454,7 @@ enum DecodeEvent {
 struct DecodedEntry {
     frame: frame::Video,
     dma: Option<frame::Video>,
-    decoder_name: String,
+    decoder_name: &'static str,
     width: u32,
     height: u32,
 }
@@ -1434,7 +1467,7 @@ struct DecodeShared {
     recovery_requests: u64,
     decode_ms_total: f64,
     decode_samples: crate::metrics::Samples,
-    decoder_name: String,
+    decoder_name: &'static str,
     decoded_sizes: HashMap<u64, [u32; 2]>,
     last_frame: Option<Instant>,
     error: Option<String>,
@@ -1480,8 +1513,10 @@ fn decode_pref(raw: u8) -> DecodePreference {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_worker(
     rx: std::sync::mpsc::Receiver<DecodeEvent>,
+    recycle_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
     shared: Arc<Mutex<DecodeShared>>,
     pref_atomic: Arc<AtomicU8>,
     export_vaapi_flag: Arc<AtomicBool>,
@@ -1526,6 +1561,7 @@ fn decode_worker(
             }
             DecodeEvent::Frame(frame) => {
                 if !active_sources.contains(&frame.source) {
+                    let _ = recycle_tx.try_send(frame.data);
                     continue;
                 }
                 let wanted_codec = source_codecs
@@ -1572,11 +1608,14 @@ fn decode_worker(
                         let mut s = shared.lock().unwrap();
                         s.recovery_requests += 1;
                     }
+                    let _ = recycle_tx.try_send(frame.data);
                     continue;
                 }
                 let decode_start = Instant::now();
                 let payload_len = frame.data.len() as u64;
-                let decoded = match track.decoder.decode(&frame.data) {
+                let decode_res = track.decoder.decode(&frame.data);
+                let _ = recycle_tx.try_send(frame.data);
+                let decoded = match decode_res {
                     Ok(f) => f,
                     Err(_) => {
                         track.waiting = true;
@@ -1608,7 +1647,7 @@ fn decode_worker(
                 s.video_bytes += payload_len;
                 s.decode_ms_total += elapsed.as_secs_f64() * 1000.0;
                 s.decode_samples.record(elapsed);
-                s.decoder_name = track.decoder.name.clone();
+                s.decoder_name = track.decoder.name;
                 if let Some(decoded) = decoded {
                     track.consecutive_idr_requests = 0;
                     let (w, h) = (decoded.width(), decoded.height());
@@ -1622,7 +1661,7 @@ fn decode_worker(
                         DecodedEntry {
                             frame: decoded,
                             dma,
-                            decoder_name: track.decoder.name.clone(),
+                            decoder_name: track.decoder.name,
                             width: w,
                             height: h,
                         },
@@ -1655,6 +1694,7 @@ pub async fn run(
     let (control_tx, control_rx) = std::sync::mpsc::sync_channel(32);
     let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeEvent>(32);
     let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<MediaFrame>(8);
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
     let (command_tx, mut command_rx) = mpsc::channel(256);
     let (source_tx, mut source_rx) = tokio::sync::watch::channel(Vec::<u64>::new());
     let conn = peer.conn.clone();
@@ -1673,12 +1713,25 @@ pub async fn run(
         let commands = command_tx.clone();
         let wake = wake.clone();
         let stop = stop.clone();
+        let recycle = recycle_tx.clone();
         std::thread::Builder::new()
             .name("video-decode".into())
-            .spawn(move || decode_worker(decode_rx, shared, pref, export_flag, commands, wake, stop))?
+            .spawn(move || {
+                decode_worker(
+                    decode_rx,
+                    recycle,
+                    shared,
+                    pref,
+                    export_flag,
+                    commands,
+                    wake,
+                    stop,
+                )
+            })?
     };
 
     let audio_thread = if request.audio {
+        let audio_recycle = recycle_tx.clone();
         Some(
             std::thread::Builder::new()
                 .name("audio-playback".into())
@@ -1693,7 +1746,9 @@ pub async fn run(
                         }
                     };
                     while let Ok(frame) = audio_rx.recv() {
-                        if let Err(e) = playback.play(&frame) {
+                        let res = playback.play(&frame);
+                        let _ = audio_recycle.try_send(frame.data);
+                        if let Err(e) = res {
                             eprintln!("Audio playback stopped ({e:#}); continuing with video only");
                             break;
                         }
@@ -1705,6 +1760,7 @@ pub async fn run(
         drop(audio_rx);
         None
     };
+    drop(recycle_tx);
 
     let control_decode_tx = decode_tx.clone();
     let control_wake = wake.clone();
@@ -1744,6 +1800,7 @@ pub async fn run(
     });
 
     let audio_enabled = request.audio;
+    let trace_enabled = std::env::var_os("IROH_VIEW_TRACE").is_some();
     let network = tokio::spawn(async move {
         let mut reassembler = Reassembler::default();
         let mut ids = Vec::new();
@@ -1756,6 +1813,9 @@ pub async fn run(
                 }
                 packet = conn.read_datagram() => {
                     let Ok(packet) = packet else { break };
+                    while let Ok(buf) = recycle_rx.try_recv() {
+                        reassembler.recycle_buffer(buf);
+                    }
                     if packet.len() < HEADER { continue; }
                     let id = u64::from_be_bytes(packet[4..12].try_into().unwrap());
                     if !ids.contains(&id) { continue; }
@@ -1765,13 +1825,27 @@ pub async fn run(
                             if frame.source == 0 {
                                 network_audio_packets.fetch_add(1, Ordering::Relaxed);
                                 if audio_enabled {
-                                    let _ = audio_tx.try_send(frame);
+                                    if let Err(
+                                        std::sync::mpsc::TrySendError::Full(dropped)
+                                        | std::sync::mpsc::TrySendError::Disconnected(dropped),
+                                    ) = audio_tx.try_send(frame)
+                                    {
+                                        reassembler.recycle_buffer(dropped.data);
+                                    }
+                                } else {
+                                    reassembler.recycle_buffer(frame.data);
                                 }
-                            } else {
-                                let _ = decode_tx.try_send(DecodeEvent::Frame(frame));
+                            } else if let Err(
+                                std::sync::mpsc::TrySendError::Full(DecodeEvent::Frame(dropped))
+                                | std::sync::mpsc::TrySendError::Disconnected(DecodeEvent::Frame(
+                                    dropped,
+                                )),
+                            ) = decode_tx.try_send(DecodeEvent::Frame(frame))
+                            {
+                                reassembler.recycle_buffer(dropped.data);
                             }
                         }
-                        Err(e) if std::env::var_os("IROH_VIEW_TRACE").is_some() => {
+                        Err(e) if trace_enabled => {
                             eprintln!("reassembly: {e:#}");
                         }
                         _ => (),
@@ -1902,6 +1976,24 @@ fn ui(
     let mut grab_desired = initial_grab && input_allowed && hotkey_config.is_enabled();
     let mut grab_canvas: Option<u64> = None;
     let mut active_canvas_id: Option<u64> = None;
+    let mut current_gl_canvas: Option<u64> = None;
+    let configure_canvas_renderer = |canvas: &Canvas,
+                                     stats_renderer: &mut String,
+                                     pref_atomic: &AtomicU8,
+                                     export_flag: &AtomicBool| {
+        *stats_renderer = unsafe {
+            format!(
+                "{} ({})",
+                canvas.window.gl.get_parameter_string(glow::RENDERER),
+                canvas.window.gl.get_parameter_string(glow::VENDOR),
+            )
+        };
+        let pref = DecodePreference::from_renderer(stats_renderer);
+        pref_atomic.store(encode_pref(pref), Ordering::Release);
+        if canvas.window.egl.is_some() && canvas.gpu_import_enabled {
+            export_flag.store(true, Ordering::Release);
+        }
+    };
     let mut hotkey_state = HotkeyState::new(hotkey_config);
     let mut modal = ModalOverlay::None;
     let mut hold_cheatsheet_was_active = false;
@@ -1944,17 +2036,18 @@ fn ui(
                         if !matches!(host_status, StreamStatus::Active) {
                             last_frame = Instant::now();
                             if drm_presenter.is_none() && canvases.is_empty() {
-                                let canvas = Canvas::new("IrohView", 1280, 720, scale_override)?;
+                                let mut canvas = Canvas::new("IrohView", 1280, 720, scale_override)?;
+                                canvas.set_cursor_mode(input_active, request.local_isolated_input);
                                 if fullscreen {
                                     canvas.window.set_fullscreen(true);
                                 }
-                                stats.renderer = unsafe {
-                                    format!(
-                                        "{} ({})",
-                                        canvas.window.gl.get_parameter_string(glow::RENDERER),
-                                        canvas.window.gl.get_parameter_string(glow::VENDOR),
-                                    )
-                                };
+                                configure_canvas_renderer(
+                                    &canvas,
+                                    &mut stats.renderer,
+                                    &decode_pref_atomic,
+                                    &export_vaapi_flag,
+                                );
+                                current_gl_canvas = Some(0);
                                 canvases.insert(0, canvas);
                             }
                         }
@@ -1970,8 +2063,10 @@ fn ui(
                     yhot,
                     rgba,
                 } => {
-                    for canvas in canvases.values_mut() {
-                        canvas.set_cursor_shape(width, height, xhot, yhot, &rgba);
+                    for (&cid, canvas) in canvases.iter_mut() {
+                        let need_current = current_gl_canvas != Some(cid);
+                        canvas.set_cursor_shape(width, height, xhot, yhot, &rgba, need_current);
+                        current_gl_canvas = Some(cid);
                     }
                     last_cursor_shape = Some((width, height, xhot, yhot, rgba));
                 }
@@ -2020,6 +2115,9 @@ fn ui(
                         } else {
                             canvases.retain(|id, _| selected.iter().any(|s| s.id == *id));
                         }
+                        if current_gl_canvas.is_some_and(|id| !canvases.contains_key(&id)) {
+                            current_gl_canvas = None;
+                        }
                     }
                     if selected.is_empty() {
                         last_frame = Instant::now();
@@ -2032,13 +2130,13 @@ fn ui(
                             if fullscreen {
                                 canvas.window.set_fullscreen(true);
                             }
-                            stats.renderer = unsafe {
-                                format!(
-                                    "{} ({})",
-                                    canvas.window.gl.get_parameter_string(glow::RENDERER),
-                                    canvas.window.gl.get_parameter_string(glow::VENDOR),
-                                )
-                            };
+                            configure_canvas_renderer(
+                                &canvas,
+                                &mut stats.renderer,
+                                &decode_pref_atomic,
+                                &export_vaapi_flag,
+                            );
+                            current_gl_canvas = Some(0);
                             entry.insert(canvas);
                         }
                     }
@@ -2062,25 +2160,18 @@ fn ui(
                                 canvas.window.set_fullscreen(true);
                             }
                             if let Some((cw, ch, xhot, yhot, ref rgba)) = last_cursor_shape {
-                                canvas.set_cursor_shape(cw, ch, xhot, yhot, rgba);
+                                canvas.set_cursor_shape(cw, ch, xhot, yhot, rgba, false);
                             }
                             if let Some((cx, cy, vis)) = last_cursor_pos {
                                 canvas.set_cursor_pos(cx, cy, vis);
                             }
-                            stats.renderer = unsafe {
-                                format!(
-                                    "{} ({})",
-                                    canvas.window.gl.get_parameter_string(glow::RENDERER),
-                                    canvas.window.gl.get_parameter_string(glow::VENDOR),
-                                )
-                            };
-                            let pref = DecodePreference::from_renderer(&stats.renderer);
-                            decode_pref_atomic.store(encode_pref(pref), Ordering::Release);
-                            if canvas.window.egl.is_some()
-                                && std::env::var("IROH_VIEW_GPU_IMPORT").as_deref() != Ok("0")
-                            {
-                                export_vaapi_flag.store(true, Ordering::Release);
-                            }
+                            configure_canvas_renderer(
+                                &canvas,
+                                &mut stats.renderer,
+                                &decode_pref_atomic,
+                                &export_vaapi_flag,
+                            );
+                            current_gl_canvas = Some(id);
                             entry.insert(canvas);
                         }
                     }
@@ -2581,7 +2672,10 @@ fn ui(
             s.latest.drain().collect()
         };
         for (source_id, entry) in ready {
-            stats.decoder = entry.decoder_name;
+            if stats.decoder != entry.decoder_name {
+                stats.decoder.clear();
+                stats.decoder.push_str(entry.decoder_name);
+            }
             stats
                 .decoded_sizes
                 .insert(source_id, [entry.width, entry.height]);
@@ -2610,8 +2704,15 @@ fn ui(
             let canvas_id = if separate { source_id } else { 0 };
             if let Some(canvas) = canvases.get_mut(&canvas_id) {
                 let upload_start = Instant::now();
-                let uploaded =
-                    canvas.upload(source_id, entry.frame, entry.dma, &export_vaapi_flag)?;
+                let need_current = current_gl_canvas != Some(canvas_id);
+                let uploaded = canvas.upload(
+                    source_id,
+                    entry.frame,
+                    entry.dma,
+                    &export_vaapi_flag,
+                    need_current,
+                )?;
+                current_gl_canvas = Some(canvas_id);
                 match uploaded {
                     Upload::Gpu => stats.gpu_frames += 1,
                     Upload::Copy => stats.copied_frames += 1,
@@ -2710,17 +2811,20 @@ fn ui(
         } else {
             None
         };
-        for canvas in canvases.values_mut() {
+        for (&cid, canvas) in canvases.iter_mut() {
             canvas.set_cursor_mode(input_active, request.local_isolated_input);
             if canvas.dirty {
                 let present_start = Instant::now();
+                let need_current = current_gl_canvas != Some(cid);
                 canvas.draw(
                     &host_status,
                     stalled_secs,
                     modal_overlay.clone(),
                     top_banner.clone(),
                     &hotkey_state.config,
+                    need_current,
                 );
+                current_gl_canvas = Some(cid);
                 present_time.record(present_start.elapsed());
                 stats.rendered += 1;
             }
@@ -2733,26 +2837,40 @@ fn ui(
             "no video received for 30 seconds"
         );
 
-        // 5. Block cleanly on X11 FDs + wakeup eventfd (zero 1 ms busy-polling).
+        // 5. Block cleanly on X11 FDs + wakeup eventfd until the next real timer deadline
+        // (1 Hz idle watchdog; decoded frames and X11 input wake poll() immediately).
         let already_pending = canvases
             .values()
             .any(|c| unsafe { (c.window.display.x.XPending)(c.window.display.raw) > 0 });
         if already_pending {
             continue;
         }
-        let mut timeout_ms = if let Some(limit) = duration {
-            let limit_dur = Duration::from_secs(limit);
-            let remaining = limit_dur.saturating_sub(start.elapsed());
+        let mut timeout = Duration::from_secs(1);
+        if let Some(limit) = duration {
+            let remaining = Duration::from_secs(limit).saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 break;
             }
-            remaining.as_millis().min(25) as i32
-        } else {
-            25
-        };
-        if let Some(hold_rem) = hotkey_state.next_hold_deadline() {
-            timeout_ms = timeout_ms.min(hold_rem.as_millis().max(1) as i32);
+            timeout = timeout.min(remaining);
         }
+        if let Some(hold_rem) = hotkey_state.next_hold_deadline() {
+            timeout = timeout.min(hold_rem);
+        }
+        if let Some((_, _, _, at)) = &toast {
+            timeout = timeout.min(TOAST_DURATION.saturating_sub(at.elapsed()));
+        }
+        if post_connect_banner_active
+            && let Some(first) = first_frame_at
+        {
+            timeout = timeout.min(POST_CONNECT_CHEATSHEET_DURATION.saturating_sub(first.elapsed()));
+        }
+        if !sources.is_empty() && matches!(host_status, StreamStatus::Active) {
+            let since_frame = last_frame.elapsed();
+            if since_frame < Duration::from_secs(2) {
+                timeout = timeout.min(Duration::from_secs(2) - since_frame);
+            }
+        }
+        let timeout_ms = timeout.as_millis().clamp(1, 1000) as i32;
         pollfds.clear();
         pollfds.push(libc::pollfd {
             fd: wake.raw(),
@@ -2793,7 +2911,7 @@ fn ui(
         stats.decode_ms_total = s.decode_ms_total;
         stats.decode_timing = s.decode_samples.summary();
         if !s.decoder_name.is_empty() {
-            stats.decoder = s.decoder_name.clone();
+            stats.decoder = s.decoder_name.to_owned();
         }
         for (&id, &size) in &s.decoded_sizes {
             stats.decoded_sizes.insert(id, size);

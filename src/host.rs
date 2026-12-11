@@ -492,6 +492,13 @@ impl CaptureBackend {
             Self::PipeWire(pw) => pw.name(),
         }
     }
+
+    fn take_damage(&mut self) -> Option<bool> {
+        match self {
+            Self::X11(c) => c.take_damage(),
+            Self::Kms { .. } | Self::PipeWire(_) => None,
+        }
+    }
 }
 
 struct Track {
@@ -508,6 +515,8 @@ struct Track {
     metrics: Arc<Mutex<TrackMetrics>>,
     capture_failures: u32,
     capture_time: crate::metrics::Samples,
+    warmup_frames: u8,
+    last_captured_at: Instant,
 }
 
 impl Track {
@@ -613,6 +622,8 @@ impl Track {
             metrics,
             capture_failures: 0,
             capture_time: Default::default(),
+            warmup_frames: 5,
+            last_captured_at: Instant::now() - Duration::from_secs(10),
         })
     }
 }
@@ -838,6 +849,8 @@ fn capture(
     let mut current_intra_refresh = request.intra_refresh;
     load.lock().unwrap().initial_tier = Some(current_quality);
     let mirror_guard = crate::mirror_guard::is_enabled(request.mirror_guard);
+    let idle_skip_enabled = std::env::var("IROH_VIEW_IDLE_SKIP").as_deref() != Ok("0");
+    let trace_enabled = std::env::var_os("IROH_VIEW_TRACE").is_some();
     let mut measured = Instant::now();
     let mut load_measured = Instant::now();
     let mut cumulative_producer_drops = 0u64;
@@ -1028,6 +1041,18 @@ fn capture(
             if let Some(err) = track.metrics.lock().unwrap().error.take() {
                 anyhow::bail!("encode {id}: {err}");
             }
+            // Always drain & subtract XDamage before capturing so any draw during capture
+            // immediately re-arms the next frame; skip unchanged static frames except for
+            // warmup, requested keyframes, and ~1 Hz keepalive heartbeats (well under the
+            // viewer's 2 s stall detector).
+            let damaged = track.capture.take_damage().unwrap_or(true);
+            let force_capture = !idle_skip_enabled
+                || track.warmup_frames > 0
+                || track.key.load(Ordering::Acquire)
+                || track.last_captured_at.elapsed() >= Duration::from_millis(900);
+            if !force_capture && !damaged {
+                continue;
+            }
             let previous_capture = track.capture.name();
             let capture_start = Instant::now();
             let (captured, kms_paused_transition) = match track.capture.frame() {
@@ -1048,13 +1073,15 @@ fn capture(
                             let _ = tx.try_send(Output::Control(ServerMessage::Status(status)));
                         }
                     }
-                    if std::env::var_os("IROH_VIEW_TRACE").is_some() {
+                    if trace_enabled {
                         eprintln!("capture {id}: {e:#}");
                     }
                     let _ = refresh_tx.try_send(WatchCommand::Refresh);
                     continue;
                 }
             };
+            track.warmup_frames = track.warmup_frames.saturating_sub(1);
+            track.last_captured_at = capture_start;
             if let Some(paused) = kms_paused_transition {
                 let status = if paused {
                     StreamStatus::MirrorGuardPaused

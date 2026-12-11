@@ -349,11 +349,65 @@ pub struct Reassembler {
     pending: HashMap<u64, Pending>,
     completed: HashMap<u64, u64>,
     unrecoverable_loss: Option<u64>,
+    data_pool: Vec<Vec<u8>>,
+    seen_pool: Vec<Vec<bool>>,
+    recovery_pool: Vec<Vec<Option<Bytes>>>,
     pub recovered_frames: u64,
     pub early_loss_signals: u64,
 }
 
 impl Reassembler {
+    /// Return a spent `MediaFrame.data` buffer for reuse so steady-state video/audio reassembly
+    /// avoids per-frame heap allocations, `mmap`/`munmap` churn, and page faults.
+    pub fn recycle_buffer(&mut self, mut buf: Vec<u8>) {
+        if self.data_pool.len() < 6 && buf.capacity() <= 2 * 1024 * 1024 {
+            buf.clear();
+            self.data_pool.push(buf);
+        }
+    }
+
+    fn recycle_pending(&mut self, mut p: Pending) {
+        self.recycle_buffer(p.data);
+        if self.seen_pool.len() < 6 {
+            p.seen.clear();
+            self.seen_pool.push(p.seen);
+        }
+        if self.recovery_pool.len() < 6 {
+            p.recovery.clear();
+            self.recovery_pool.push(p.recovery);
+        }
+    }
+
+    fn take_data_buf(&mut self, capacity: usize, need_zero_tail: bool) -> Vec<u8> {
+        let mut buf = self.data_pool.pop().unwrap_or_default();
+        if buf.capacity() < capacity {
+            buf.reserve(capacity - buf.capacity());
+        }
+        if need_zero_tail {
+            buf.clear();
+            buf.resize(capacity, 0);
+        } else {
+            // For non-FEC frames (`fec == 0`), `seen` guarantees every byte in `0..size` is
+            // written before the frame is returned, so we only zero-fill when growing `len`.
+            buf.resize(capacity, 0);
+        }
+        buf
+    }
+
+    fn take_seen_buf(&mut self, len: usize) -> Vec<bool> {
+        let mut buf = self.seen_pool.pop().unwrap_or_default();
+        buf.clear();
+        buf.resize(len, false);
+        buf
+    }
+
+    fn take_recovery_buf(&mut self, len: usize) -> Vec<Option<Bytes>> {
+        let mut buf = self.recovery_pool.pop().unwrap_or_default();
+        buf.clear();
+        buf.resize(len, None);
+        buf
+    }
+
     pub fn retain_sources(&mut self, sources: &[u64]) {
         self.pending.retain(|id, _| sources.contains(id));
         self.completed.retain(|id, _| sources.contains(id));
@@ -417,7 +471,9 @@ impl Reassembler {
                     self.unrecoverable_loss = Some(source);
                     self.early_loss_signals += 1;
                 }
-                self.pending.remove(&source);
+                if let Some(abandoned) = self.pending.remove(&source) {
+                    self.recycle_pending(abandoned);
+                }
                 true
             }
             Some(_) => false,
@@ -438,13 +494,16 @@ impl Reassembler {
                 allocated + capacity + recovery_count * chunk <= 32 * 1024 * 1024,
                 "reassembly budget exceeded"
             );
+            let buf = self.take_data_buf(capacity, fec > 0);
+            let seen = self.take_seen_buf(count + recovery_count);
+            let recovery = self.take_recovery_buf(recovery_count);
             self.pending.insert(
                 source,
                 Pending {
                     sequence,
                     key,
-                    data: vec![0; capacity],
-                    seen: vec![false; count + recovery_count],
+                    data: buf,
+                    seen,
                     received: 0,
                     max_index: 0,
                     in_order_steps: 0,
@@ -453,7 +512,7 @@ impl Reassembler {
                     started: now,
                     size,
                     fec,
-                    recovery: vec![None; recovery_count],
+                    recovery,
                 },
             );
         }
@@ -511,6 +570,15 @@ impl Reassembler {
             self.recovered_frames += 1;
         }
         p.data.truncate(size);
+        let completed_data = p.data;
+        if self.seen_pool.len() < 6 {
+            p.seen.clear();
+            self.seen_pool.push(p.seen);
+        }
+        if self.recovery_pool.len() < 6 {
+            p.recovery.clear();
+            self.recovery_pool.push(p.recovery);
+        }
         ensure!(
             self.completed.contains_key(&source) || self.completed.len() < MAX_SOURCES + 1,
             "too many media tracks"
@@ -520,7 +588,7 @@ impl Reassembler {
             source,
             sequence,
             key,
-            data: p.data,
+            data: completed_data,
         }))
     }
 }

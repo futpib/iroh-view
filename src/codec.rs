@@ -1368,10 +1368,25 @@ unsafe extern "C" fn decode_format(
     }
 }
 
+fn static_decoder_name(codec: VideoCodec, format: Pixel) -> &'static str {
+    match (codec, format) {
+        (VideoCodec::H264, Pixel::VAAPI) => "H264 VAAPI",
+        (VideoCodec::H264, Pixel::CUDA) => "H264 CUDA",
+        (VideoCodec::H264, _) => "H264 software",
+        (VideoCodec::Hevc, Pixel::VAAPI) => "HEVC VAAPI",
+        (VideoCodec::Hevc, Pixel::CUDA) => "HEVC CUDA",
+        (VideoCodec::Hevc, _) => "HEVC software",
+        (VideoCodec::Av1, Pixel::VAAPI) => "AV1 VAAPI",
+        (VideoCodec::Av1, Pixel::CUDA) => "AV1 CUDA",
+        (VideoCodec::Av1, _) => "AV1 software",
+    }
+}
+
 pub struct Decoder {
-    pub name: String,
+    pub name: &'static str,
     pub codec: VideoCodec,
     decoder: ff::decoder::Video,
+    packet: ff::Packet,
     #[cfg(test)]
     rgba_scaler: Option<Scaler>,
     #[cfg(test)]
@@ -1467,9 +1482,10 @@ impl Decoder {
             }
         }
         Ok(Self {
-            name: format!("{} software", video_codec.label()),
+            name: static_decoder_name(video_codec, Pixel::None),
             codec: video_codec,
             decoder: context.decoder().video()?,
+            packet: ff::Packet::empty(),
             #[cfg(test)]
             rgba_scaler: None,
             #[cfg(test)]
@@ -1478,17 +1494,41 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, bytes: &[u8]) -> Result<Option<frame::Video>> {
-        self.decoder.send_packet(&ff::Packet::copy(bytes))?;
+        use ff::packet::Mut as _;
+        // Reuse the AVPacket's refcounted AVBuffer when writable and large enough to eliminate
+        // 60 Hz av_malloc/av_free churn on steady-state video frames.
+        let needed = bytes.len() + ff::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
+        unsafe {
+            let pkt = self.packet.as_mut_ptr();
+            let reusable = !(*pkt).buf.is_null()
+                && ff::ffi::av_buffer_is_writable((*pkt).buf) != 0
+                && (*(*pkt).buf).size >= needed;
+            if reusable {
+                let dst = (*(*pkt).buf).data;
+                ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                ptr::write_bytes(
+                    dst.add(bytes.len()),
+                    0,
+                    ff::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize,
+                );
+                (*pkt).data = dst;
+                (*pkt).size = bytes.len() as i32;
+                (*pkt).pts = ff::ffi::AV_NOPTS_VALUE;
+                (*pkt).dts = ff::ffi::AV_NOPTS_VALUE;
+                (*pkt).flags = 0;
+            } else {
+                ff::ffi::av_packet_unref(pkt);
+                av_result(ff::ffi::av_new_packet(pkt, bytes.len() as i32))?;
+                ptr::copy_nonoverlapping(bytes.as_ptr(), (*pkt).data, bytes.len());
+            }
+        }
+        self.decoder.send_packet(&self.packet)?;
         let mut latest = None;
         loop {
             let mut frame = frame::Video::empty();
             match self.decoder.receive_frame(&mut frame) {
                 Ok(()) => {
-                    self.name = match frame.format() {
-                        Pixel::VAAPI => format!("{} VAAPI", self.codec.label()),
-                        Pixel::CUDA => format!("{} CUDA", self.codec.label()),
-                        _ => format!("{} software", self.codec.label()),
-                    };
+                    self.name = static_decoder_name(self.codec, frame.format());
                     ensure!(
                         u64::from(frame.width()) * u64::from(frame.height()) <= 33_177_600,
                         "decoded frame too large"

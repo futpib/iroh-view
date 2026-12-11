@@ -244,7 +244,14 @@ fn main() -> Result<()> {
     }
     ffmpeg_next::init()?;
     ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Error);
-    tokio::runtime::Runtime::new()?.block_on(run(command, cfg))
+    let mut rt = tokio::runtime::Builder::new_multi_thread();
+    rt.enable_all();
+    // Viewer/sources offload video decode, audio, and UI/GL onto dedicated OS threads; capping
+    // Tokio workers to 2 avoids idle worker/migration overhead on thin dual-core laptops.
+    if matches!(command, Command::View { .. } | Command::Sources { .. }) {
+        rt.worker_threads(2);
+    }
+    rt.build()?.block_on(run(command, cfg))
 }
 
 fn run_config_command(

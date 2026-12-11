@@ -10,6 +10,7 @@ mod desktop;
 mod drm_kms;
 mod graphics;
 mod host;
+mod hotkeys;
 mod metrics;
 mod mirror_guard;
 mod overlay;
@@ -102,8 +103,12 @@ enum Command {
         /// Quality preset: auto (default; adapts preset, bitrate, FEC, and intra-refresh to CPU/GPU load and network), fast, balanced, or high.
         #[arg(long, default_value = "auto")]
         quality: String,
-        #[arg(long)]
+        /// Stream host desktop audio (enabled by default for remote hosts; disabled on local/loopback targets to avoid feedback loops).
+        #[arg(long, conflicts_with = "no_audio")]
         audio: bool,
+        /// Disable host desktop audio streaming.
+        #[arg(long, conflicts_with = "audio")]
+        no_audio: bool,
         /// Forward keyboard and pointer input (enabled by default for remote connections and local --window/--app/--pick; opt-in for local --screen/--layout).
         #[arg(long, conflicts_with = "no_input")]
         input: bool,
@@ -113,6 +118,18 @@ enum Command {
         /// Disable the hall-of-mirrors guard that masks local IrohView windows during screen/layout capture.
         #[arg(long)]
         no_mirror_guard: bool,
+        /// Start the viewer window in fullscreen mode.
+        #[arg(long)]
+        fullscreen: bool,
+        /// Viewer hotkey style: moonlight (default: Ctrl+Alt+Shift), looking-glass (escape key), both, or none.
+        #[arg(long)]
+        hotkey_style: Option<String>,
+        /// Modifier chord for Moonlight-style hotkeys (default: ctrl+alt+shift; e.g. ctrl+alt, super+shift, or none).
+        #[arg(long)]
+        hotkey_chord: Option<String>,
+        /// Single escape key for Looking Glass-style hotkeys (e.g. ScrollLock, F12, RightCtrl, RightAlt, Pause, or none).
+        #[arg(long)]
+        escape_key: Option<String>,
         /// Exit after this many seconds for repeatable measurements.
         #[arg(long)]
         duration: Option<u64>,
@@ -197,9 +214,14 @@ async fn run(command: Command) -> Result<()> {
             capture,
             quality,
             audio,
+            no_audio,
             input,
             no_input,
             no_mirror_guard,
+            fullscreen,
+            hotkey_style,
+            hotkey_chord,
+            escape_key,
             duration,
             stats,
         } => {
@@ -227,6 +249,13 @@ async fn run(command: Command) -> Result<()> {
             };
             let (effective_input, local_isolated_input) =
                 resolve_input_mode(&target.destination, &selection, input, no_input);
+            let local_host = local_hostname();
+            let effective_audio = resolve_audio_mode(
+                &target.destination,
+                local_host.as_deref(),
+                audio,
+                no_audio,
+            );
             let request = StreamRequest {
                 profile: true,
                 selection,
@@ -236,7 +265,7 @@ async fn run(command: Command) -> Result<()> {
                 fec,
                 qp,
                 encoder,
-                audio,
+                audio: effective_audio,
                 input: effective_input,
                 local_isolated_input,
                 bit10: bit10 || hdr,
@@ -248,8 +277,24 @@ async fn run(command: Command) -> Result<()> {
                 mirror_guard: !no_mirror_guard,
             };
             request.validate()?;
+            let hotkeys = hotkeys::HotkeyConfig::resolve(
+                hotkey_style.as_deref(),
+                hotkey_chord.as_deref(),
+                escape_key.as_deref(),
+            )?;
             let peer = connection::connect(&target).await?;
-            viewer::run(peer, request, separate, duration, stats).await
+            viewer::run(
+                peer,
+                request,
+                viewer::ViewerOptions {
+                    separate,
+                    fullscreen,
+                    hotkeys,
+                    duration,
+                    stats_path: stats,
+                },
+            )
+            .await
         }
         Command::Fixture {
             parent,
@@ -278,6 +323,72 @@ fn resolve_input_mode(
     };
     let isolated = enabled && is_local;
     (enabled, isolated)
+}
+
+fn local_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    std::str::from_utf8(&buf[..end])
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_ssh_host(destination: &str) -> Option<&str> {
+    let rest = destination.strip_prefix("ssh:")?;
+    let host_part = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    if let Some(bracketed) = host_part.strip_prefix('[') {
+        return bracketed.split(']').next();
+    }
+    Some(host_part.split(':').next().unwrap_or(host_part))
+}
+
+fn is_same_machine_destination(destination: &str, local_hostname: Option<&str>) -> bool {
+    if destination == "local" {
+        return true;
+    }
+    let Some(host) = extract_ssh_host(destination) else {
+        return false;
+    };
+    let host = host.trim().trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost")
+        || host.eq_ignore_ascii_case("localhost.localdomain")
+        || host == "::1"
+        || host == "0.0.0.0"
+        || host.starts_with("127.")
+    {
+        return true;
+    }
+    if let Some(local) = local_hostname {
+        let local = local.trim().trim_end_matches('.');
+        if !local.is_empty() {
+            let local_short = local.split('.').next().unwrap_or(local);
+            let host_short = host.split('.').next().unwrap_or(host);
+            if host.eq_ignore_ascii_case(local) || host_short.eq_ignore_ascii_case(local_short) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_audio_mode(
+    destination: &str,
+    local_hostname: Option<&str>,
+    audio_flag: bool,
+    no_audio_flag: bool,
+) -> bool {
+    if audio_flag {
+        true
+    } else if no_audio_flag {
+        false
+    } else {
+        !is_same_machine_destination(destination, local_hostname)
+    }
 }
 
 #[cfg(test)]
@@ -360,5 +471,33 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(["iroh-view", "view", "--pick", "--window", "0x10"]).is_err());
         assert!(Cli::try_parse_from(["iroh-view", "view", "--input", "--no-input"]).is_err());
+        assert!(Cli::try_parse_from(["iroh-view", "view", "--audio", "--no-audio"]).is_err());
+        let parsed =
+            Cli::try_parse_from(["iroh-view", "view", "ssh:alice@remote", "--no-audio"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::View {
+                audio: false,
+                no_audio: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn audio_defaults_enable_on_remote_hosts_and_avoid_same_machine_loops() {
+        let local = Some("futpib-desktop");
+        assert!(!resolve_audio_mode("local", local, false, false));
+        assert!(resolve_audio_mode("local", local, true, false));
+        assert!(!resolve_audio_mode("ssh:futpib@localhost", local, false, false));
+        assert!(!resolve_audio_mode("ssh:futpib@127.0.0.1", local, false, false));
+        assert!(!resolve_audio_mode("ssh:futpib@[::1]:2222", local, false, false));
+        assert!(!resolve_audio_mode("ssh:futpib@futpib-desktop", local, false, false));
+        assert!(!resolve_audio_mode("ssh:futpib@futpib-desktop.local", local, false, false));
+        assert!(resolve_audio_mode("ssh:futpib@futpib-desktop", local, true, false));
+        assert!(resolve_audio_mode("ssh:futpib@other-box", local, false, false));
+        assert!(!resolve_audio_mode("ssh:futpib@other-box", local, false, true));
+        assert!(resolve_audio_mode("iroh-node-id-target", local, false, false));
+        assert!(!resolve_audio_mode("iroh-node-id-target", local, false, true));
     }
 }

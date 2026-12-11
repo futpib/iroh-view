@@ -70,6 +70,17 @@ During `--screen` and `--layout` capture, a hall-of-mirrors guard is enabled by 
 
 Instead of showing an unexplained black screen, the viewer renders interactive status cards for non-video states: minimized/hidden windows (including windows on inactive workspaces, with **Restore** and **Maximize** buttons plus auto-resume on restore), closed windows (**Close Viewer**), applications with no visible windows or all windows minimized (**Restore App**, **Maximize**, **Refresh**), disconnected monitors (**Refresh**), X11 screen lockers (**Wake Screen** without bypassing locks) and DPMS monitor sleep (**Wake Display** via X11 DPMS + screensaver reset), initial connection before the first frame, transient capture retries (**Retry Now**), and stalled video streams (**Retry Now**). Host-side card actions work even in read-only (`--no-input`) sessions and are strictly scoped to the viewer's subscribed selection.
 
+Live display switching and viewer hotkeys work over the existing Iroh connection without reconnecting (pass `--fullscreen` to start fullscreen, or `--screen 1` / `--screen primary` as shorthands). Hotkeys default to **Moonlight/Sunshine style** (`Ctrl+Alt+Shift` chord) and can also use **Looking Glass style** (`--hotkey-style looking-glass`, `--hotkey-style both`, `--hotkey-chord <mods>`, `--escape-key ScrollLock|F12|RightCtrl|...`, or `IROH_VIEW_HOTKEY_STYLE` / `IROH_VIEW_HOTKEY_CHORD` / `IROH_VIEW_ESCAPE_KEY`):
+- `Ctrl+Alt+Shift+F1..F12` or `1..9` (Looking Glass: `<Esc>+1..9`/`F1..F12`) — switch host monitor live
+- `Ctrl+Alt+Shift+0` / `A` (`<Esc>+0`) — switch to full multi-monitor layout
+- `Ctrl+Alt+Shift+Tab` / `[` / `]` — cycle connected monitors
+- `Ctrl+Alt+Shift+M` (`<Esc>+M`) — open the interactive spatial Display Switcher overlay
+- `Ctrl+Alt+Shift+Click` (in layout view) — zoom directly into the clicked monitor
+- `Ctrl+Alt+Shift+X` / `F` (`<Esc>+F`) — toggle fullscreen
+- `Ctrl+Alt+Shift+Z` (tap `<Esc>` / `<Esc>+I`) — pause/resume input forwarding live
+- `Ctrl+Alt+Shift+H` (hold `<Esc>`) — toggle the hotkey cheatsheet overlay (also shown while connecting and for ~1 s after the first remote frame)
+- `Ctrl+Alt+Shift+Q` (`<Esc>+Q`) — quit viewer
+
 Input has a separate worker and is dispatched directly from the reliable control reader. Slow capture, encoding, and media sends do not hold keyboard and pointer events behind video work. Its queue is bounded, and disconnecting releases held inputs.
 
 Separate viewers redraw independently when their pixels, geometry, or exposure change. The viewer yields to window/input events after at most 32 complete media frames or once a batch has spent 4 ms processing. A single decode or GPU operation can exceed that budget; this is not a hard input-latency bound.
@@ -122,7 +133,7 @@ For a fast LAN, `--qp 28` selects fixed H.264 quantization instead of a bitrate 
 
 Latest 60-second 4K individual-window checks with iroh-ssh, audio, input, adaptive bitrate, and FEC 20 reached 59.11 fps on NVIDIA and 41.06 fps on Intel QSV. These include the audio underrun fix and independent recorded-tone quality checks. They are same-machine capture/decode/render results using private PulseAudio sinks; the Intel window result is distinct from the faster desktop-layout result. See [the latest measurements](performance.md#audio-underrun-recovery-and-final-4k-checkpoint), including audio setup and measurement limits.
 
-Use `IROH_VIEW_AUDIO_SOURCE=some_sink.monitor` on the host to select an audio source. Standard PulseAudio environment settings such as `PULSE_SINK` select viewer playback. Audio is off by default, including for local mirrors where feedback would otherwise be possible.
+Use `IROH_VIEW_AUDIO_SOURCE=some_sink.monitor` on the host to select an audio source. Standard PulseAudio environment settings such as `PULSE_SINK` select viewer playback. Audio is **enabled by default for remote hosts** (with `--no-audio` to opt out, and graceful video-only fallback if PulseAudio/PipeWire is unavailable) and **disabled by default for local, loopback, and same-hostname targets** to prevent audio feedback loops (override with `--audio`).
 
 VAAPI also tries its low-power engine for bitrate-controlled encoding, retaining the normal engine if the driver rejects that mode. Intel low-power bitrate control requires suitable HuC firmware support; this machine currently reports HuC disabled and supports only fixed quantization on that engine. A bitrate request remains bitrate-controlled when falling back; it is never silently changed to uncapped fixed quantization.
 

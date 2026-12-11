@@ -4,7 +4,10 @@
 //! bitmap font directly into RGBA (for OpenGL viewer overlays) or BGRA (for X11 MIT-SHM, DRI3
 //! GPU badge pixmaps, and DRM KMS placeholders).
 
-use crate::protocol::{HostAction, StreamStatus};
+use crate::{
+    hotkeys::HotkeyConfig,
+    protocol::{HostAction, Selection, Source, StreamStatus},
+};
 
 /// Accent theme for a status card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,11 +38,17 @@ pub enum Icon {
     Signal,
 }
 
-/// Action triggered when clicking a button on a viewer status card.
+/// Action triggered when clicking a button on a viewer overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CardAction {
     Host(HostAction),
     CloseViewer,
+    SwitchSelection(Selection),
+    ToggleFullscreen,
+    ToggleInput,
+    ToggleSwitcher,
+    ToggleCheatsheet,
+    CloseOverlay,
 }
 
 /// Interactive button rendered inside a viewer status card.
@@ -75,6 +84,7 @@ pub struct StatusCard {
     pub subtitle: String,
     pub hint: String,
     pub buttons: Vec<CardButton>,
+    pub footer_lines: Vec<String>,
 }
 
 impl StatusCard {
@@ -86,10 +96,15 @@ impl StatusCard {
             subtitle: "KMS scanout paused while viewer overlaps this display".into(),
             hint: "Move viewer to another monitor or pass --no-mirror-guard".into(),
             buttons: Vec::new(),
+            footer_lines: Vec::new(),
         }
     }
 
-    pub fn connecting(target_label: Option<&str>) -> Self {
+    pub fn connecting(target_label: Option<&str>, hotkeys: Option<&HotkeyConfig>) -> Self {
+        let footer_lines = hotkeys
+            .filter(|h| h.is_enabled())
+            .map(|h| h.compact_cheatsheet_lines())
+            .unwrap_or_default();
         Self {
             icon: Icon::Signal,
             accent: Accent::Blue,
@@ -100,6 +115,7 @@ impl StatusCard {
             },
             hint: "Streaming will begin automatically".into(),
             buttons: Vec::new(),
+            footer_lines,
         }
     }
 
@@ -115,6 +131,7 @@ impl StatusCard {
                 action: CardAction::Host(HostAction::RefreshSources),
                 primary: true,
             }],
+            footer_lines: Vec::new(),
         }
     }
 
@@ -149,6 +166,7 @@ impl StatusCard {
                         primary: false,
                     },
                 ],
+                footer_lines: Vec::new(),
             }),
             StreamStatus::WindowClosed { id } => Some(Self {
                 icon: Icon::WindowClosed,
@@ -161,6 +179,7 @@ impl StatusCard {
                     action: CardAction::CloseViewer,
                     primary: false,
                 }],
+                footer_lines: Vec::new(),
             }),
             StreamStatus::AppMinimized { app } => Some(Self {
                 icon: Icon::WindowMinimized,
@@ -186,6 +205,7 @@ impl StatusCard {
                         primary: false,
                     },
                 ],
+                footer_lines: Vec::new(),
             }),
             StreamStatus::WaitingForApp { app } => Some(Self {
                 icon: Icon::Signal,
@@ -198,6 +218,7 @@ impl StatusCard {
                     action: CardAction::Host(HostAction::RefreshSources),
                     primary: false,
                 }],
+                footer_lines: Vec::new(),
             }),
             StreamStatus::ScreenUnavailable { name } => Some(Self {
                 icon: Icon::DisplayOff,
@@ -210,6 +231,7 @@ impl StatusCard {
                     action: CardAction::Host(HostAction::RefreshSources),
                     primary: false,
                 }],
+                footer_lines: Vec::new(),
             }),
             StreamStatus::ScreenLocked { locker } => Some(Self {
                 icon: Icon::Lock,
@@ -226,6 +248,7 @@ impl StatusCard {
                     action: CardAction::Host(HostAction::WakeDisplay),
                     primary: false,
                 }],
+                footer_lines: Vec::new(),
             }),
             StreamStatus::DisplayAsleep => Some(Self {
                 icon: Icon::DisplayOff,
@@ -238,6 +261,7 @@ impl StatusCard {
                     action: CardAction::Host(HostAction::WakeDisplay),
                     primary: true,
                 }],
+                footer_lines: Vec::new(),
             }),
             StreamStatus::CaptureRetrying { detail } => Some(Self {
                 icon: Icon::Signal,
@@ -254,6 +278,7 @@ impl StatusCard {
                     action: CardAction::Host(HostAction::RefreshSources),
                     primary: true,
                 }],
+                footer_lines: Vec::new(),
             }),
             StreamStatus::MirrorGuardPaused => Some(Self::mirror_guard_kms()),
         }
@@ -614,6 +639,19 @@ fn draw_centered_card(
     if show_buttons {
         content_h += px(10.0) + btn_h + px(6.0);
     }
+    let show_footer = !card.footer_lines.is_empty() && ch >= px(210.0);
+    let footer_wrapped: Vec<String> = if show_footer {
+        card.footer_lines
+            .iter()
+            .flat_map(|line| wrap_text(line, max_sub_chars))
+            .take(4)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !footer_wrapped.is_empty() {
+        content_h += px(16.0) + footer_wrapped.len() as i32 * line_h_sub + px(4.0);
+    }
     content_h += px(16.0); // bottom padding
 
     let card_h = content_h.min(ch - px(16.0)).max(44);
@@ -622,6 +660,7 @@ fn draw_centered_card(
         .map(|l| text_width(l, scale_title))
         .chain(sub_lines.iter().map(|l| text_width(l, scale_sub)))
         .chain(hint_lines.iter().map(|l| text_width(l, scale_sub)))
+        .chain(footer_wrapped.iter().map(|l| text_width(l, scale_sub)))
         .chain(std::iter::once(btn_row_w))
         .max()
         .unwrap_or(px(180.0));
@@ -764,8 +803,633 @@ fn draw_centered_card(
             });
             bx += bw + btn_gap;
         }
+        y = btn_y + btn_h;
+    }
+    if !footer_wrapped.is_empty() && y + px(16.0) + 8 * scale_sub <= card_y + card_h - px(8.0) {
+        let div_y = y + px(8.0);
+        canvas.fill_rect(
+            card_x + pad_x,
+            div_y,
+            card_w - pad_x * 2,
+            px(1.0),
+            CARD_BORDER,
+        );
+        let mut fy = div_y + px(8.0);
+        for line in &footer_wrapped {
+            if fy + 8 * scale_sub > card_y + card_h - px(6.0) {
+                break;
+            }
+            let tx = card_x + (card_w - text_width(line, scale_sub)) / 2;
+            draw_text(canvas, tx, fy, line, scale_sub, TEXT_SECONDARY);
+            fy += line_h_sub;
+        }
     }
     hits
+}
+
+/// Render a sleek DPI-aware floating pill banner at the top-center of the viewer window
+/// (transparent everywhere else), used for the brief post-first-frame hotkey cheatsheet HUD and
+/// monitor/mode switch toasts.
+pub fn render_top_banner_rgba(
+    width: u32,
+    height: u32,
+    title: &str,
+    lines: &[String],
+    accent: Accent,
+    dpi_scale: f32,
+) -> Vec<u8> {
+    let mut canvas = PixelBuf::new(width as usize, height as usize, false);
+    let cw = width as i32;
+    let ch = height as i32;
+    if cw < 120 || ch < 60 {
+        return canvas.data;
+    }
+
+    let scale = effective_card_scale(width, height, dpi_scale);
+    let fit_limit = ((cw as f32 / 560.0).min(ch as f32 / 320.0)).max(0.5);
+    let s = scale.min(fit_limit).clamp(1.0, 3.0);
+    let px = |base: f32| -> i32 { (base * s).round().max(1.0) as i32 };
+    let text_scale = s.round().clamp(1.0, 3.0) as i32;
+    let pad_x = px(18.0);
+    let pad_y = px(10.0);
+    let line_h = 8 * text_scale + px(5.0);
+    let border_t = px(1.5);
+    let accent_h = px(3.0);
+
+    let max_w = (cw - px(32.0)).clamp(120, px(760.0));
+    let max_chars = ((max_w - pad_x * 2) / (8 * text_scale)).max(14) as usize;
+    let wrapped: Vec<String> = lines
+        .iter()
+        .flat_map(|l| wrap_text(l, max_chars))
+        .take(3)
+        .collect();
+
+    let title_w = if title.is_empty() {
+        0
+    } else {
+        text_width(title, text_scale)
+    };
+    let max_line_px = wrapped
+        .iter()
+        .map(|l| text_width(l, text_scale))
+        .chain(std::iter::once(title_w))
+        .max()
+        .unwrap_or(px(160.0));
+    let pill_w = (max_line_px + pad_x * 2).clamp(px(180.0).min(max_w), max_w);
+    let mut pill_h = pad_y * 2 + accent_h + wrapped.len() as i32 * line_h;
+    if !title.is_empty() {
+        pill_h += line_h + px(2.0);
+    }
+    pill_h = pill_h.min(ch / 3).max(32);
+
+    let pill_x = (cw - pill_w) / 2;
+    let pill_y = px(16.0);
+    let accent_rgba = accent.rgba();
+
+    let shadow = px(3.0);
+    canvas.fill_rect(
+        pill_x + shadow,
+        pill_y + shadow,
+        pill_w,
+        pill_h,
+        [0x00, 0x00, 0x00, 0x80],
+    );
+    canvas.fill_rect(pill_x, pill_y, pill_w, pill_h, [0x16, 0x18, 0x22, 0xe8]);
+    canvas.stroke_rect(pill_x, pill_y, pill_w, pill_h, border_t, CARD_BORDER);
+    canvas.fill_rect(
+        pill_x + border_t,
+        pill_y + border_t,
+        pill_w - border_t * 2,
+        accent_h,
+        accent_rgba,
+    );
+
+    let mut y = pill_y + border_t + accent_h + pad_y - px(2.0);
+    if !title.is_empty() && y + 8 * text_scale <= pill_y + pill_h - px(4.0) {
+        let tx = pill_x + (pill_w - title_w) / 2;
+        draw_text(&mut canvas, tx, y, title, text_scale, TEXT_PRIMARY);
+        y += line_h + px(2.0);
+    }
+    for line in &wrapped {
+        if y + 8 * text_scale > pill_y + pill_h - px(4.0) {
+            break;
+        }
+        let tx = pill_x + (pill_w - text_width(line, text_scale)) / 2;
+        draw_text(&mut canvas, tx, y, line, text_scale, TEXT_SECONDARY);
+        y += line_h;
+    }
+    canvas.data
+}
+
+/// Render the full interactive DPI-aware Hotkey Cheatsheet modal over a dimmed translucent
+/// backdrop, returning `(rgba, interactive_button_hits)`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_cheatsheet_rgba(
+    width: u32,
+    height: u32,
+    config: &HotkeyConfig,
+    hold_mode: bool,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+    dpi_scale: f32,
+) -> (Vec<u8>, Vec<ButtonHit>) {
+    let mut canvas = PixelBuf::new(width as usize, height as usize, false);
+    canvas.fill_rect(0, 0, width as i32, height as i32, [0x09, 0x0a, 0x0f, 0xaa]);
+    let cw = width as i32;
+    let ch = height as i32;
+    if cw < 160 || ch < 120 {
+        return (canvas.data, Vec::new());
+    }
+
+    let scale = effective_card_scale(width, height, dpi_scale);
+    let fit_limit = ((cw as f32 / 660.0).min(ch as f32 / 440.0)).max(0.5);
+    let s = scale.min(fit_limit).clamp(1.0, 3.0);
+    let px = |base: f32| -> i32 { (base * s).round().max(1.0) as i32 };
+    let title_scale = (1.5 * s).round().clamp(1.0, 4.0) as i32;
+    let text_scale = s.round().clamp(1.0, 3.0) as i32;
+
+    let rows = config.cheatsheet_rows();
+    let pad_x = px(26.0);
+    let row_h = 8 * text_scale + px(10.0);
+    let border_t = px(2.0);
+    let accent_h = px(4.0);
+    let accent = Accent::Blue.rgba();
+
+    let max_left = rows
+        .iter()
+        .map(|(a, _)| text_width(a, text_scale))
+        .max()
+        .unwrap_or(px(140.0));
+    let max_right = rows
+        .iter()
+        .map(|(_, k)| text_width(k, text_scale))
+        .max()
+        .unwrap_or(px(180.0));
+    let col_gap = px(28.0);
+    let max_panel_w = (cw - px(32.0)).clamp(200.min(cw - 8), px(740.0));
+    let panel_w = (max_left + col_gap + max_right + pad_x * 2).clamp(px(360.0).min(max_panel_w), max_panel_w);
+
+    let btn_h = 8 * text_scale + px(14.0);
+    let show_buttons = !hold_mode && ch >= px(220.0);
+    let mut panel_h = px(22.0) + 8 * title_scale + px(8.0) + 8 * text_scale + px(16.0);
+    panel_h += rows.len() as i32 * row_h + px(10.0);
+    if show_buttons {
+        panel_h += btn_h + px(18.0);
+    } else {
+        panel_h += px(14.0);
+    }
+    panel_h = panel_h.min(ch - px(20.0)).max(100);
+
+    let panel_x = (cw - panel_w) / 2;
+    let panel_y = (ch - panel_h) / 2;
+
+    canvas.fill_rect(
+        panel_x + px(4.0),
+        panel_y + px(4.0),
+        panel_w,
+        panel_h,
+        [0x00, 0x00, 0x00, 0x99],
+    );
+    canvas.fill_rect(panel_x, panel_y, panel_w, panel_h, CARD_BG);
+    canvas.stroke_rect(panel_x, panel_y, panel_w, panel_h, border_t, CARD_BORDER);
+    canvas.fill_rect(
+        panel_x + border_t,
+        panel_y + border_t,
+        panel_w - border_t * 2,
+        accent_h,
+        accent,
+    );
+
+    let mut y = panel_y + px(18.0);
+    draw_text(&mut canvas, panel_x + pad_x, y, "HOTKEY CHEATSHEET", title_scale, TEXT_PRIMARY);
+    let mode_badge = format!("MODE: {}", config.style.label());
+    let badge_w = text_width(&mode_badge, text_scale);
+    if panel_w > pad_x * 2 + text_width("HOTKEY CHEATSHEET", title_scale) + badge_w + px(16.0) {
+        draw_text(
+            &mut canvas,
+            panel_x + panel_w - pad_x - badge_w,
+            y + (8 * title_scale - 8 * text_scale).max(0) / 2,
+            &mode_badge,
+            text_scale,
+            accent,
+        );
+    }
+    y += 8 * title_scale + px(8.0);
+    let sub = if hold_mode {
+        "Release escape key to hide  |  Press key while held to trigger"
+    } else {
+        "Press Esc to close  |  Configure with --hotkey-style / --escape-key"
+    };
+    draw_text(&mut canvas, panel_x + pad_x, y, sub, text_scale, TEXT_MUTED);
+    y += 8 * text_scale + px(10.0);
+    canvas.fill_rect(panel_x + pad_x, y, panel_w - pad_x * 2, px(1.0), CARD_BORDER);
+    y += px(10.0);
+
+    let bottom_limit = if show_buttons {
+        panel_y + panel_h - btn_h - px(18.0)
+    } else {
+        panel_y + panel_h - px(10.0)
+    };
+    for (idx, (label, keys)) in rows.iter().enumerate() {
+        if y + row_h > bottom_limit {
+            break;
+        }
+        if idx % 2 == 0 {
+            canvas.fill_rect(
+                panel_x + pad_x - px(6.0),
+                y - px(2.0),
+                panel_w - pad_x * 2 + px(12.0),
+                row_h - px(2.0),
+                [0x26, 0x29, 0x36, 0xc8],
+            );
+        }
+        let ty = y + (row_h - 8 * text_scale) / 2 - px(1.0);
+        draw_text(&mut canvas, panel_x + pad_x, ty, label, text_scale, TEXT_SECONDARY);
+        let kw = text_width(keys, text_scale);
+        let kx = (panel_x + panel_w - pad_x - kw).max(panel_x + pad_x + max_left + px(12.0));
+        draw_text(&mut canvas, kx, ty, keys, text_scale, TEXT_PRIMARY);
+        y += row_h;
+    }
+
+    let mut hits = Vec::new();
+    if show_buttons {
+        let buttons = [
+            CardButton {
+                label: "DISPLAY SWITCHER".into(),
+                action: CardAction::ToggleSwitcher,
+                primary: true,
+            },
+            CardButton {
+                label: "CLOSE (ESC)".into(),
+                action: CardAction::CloseOverlay,
+                primary: false,
+            },
+        ];
+        let btn_y = panel_y + panel_h - btn_h - px(14.0);
+        draw_button_row(
+            &mut canvas,
+            &buttons,
+            panel_x,
+            panel_w,
+            btn_y,
+            btn_h,
+            text_scale,
+            px(16.0),
+            px(12.0),
+            px(1.5),
+            accent,
+            hovered,
+            pressed,
+            &mut hits,
+        );
+    }
+    (canvas.data, hits)
+}
+
+/// Render the interactive DPI-aware spatial Display Switcher modal over a dimmed translucent
+/// backdrop, showing all host RandR monitors in their relative layout plus Full Layout,
+/// Fullscreen, Input, and Hotkeys controls.
+#[allow(clippy::too_many_arguments)]
+pub fn render_switcher_rgba(
+    width: u32,
+    height: u32,
+    monitors: &[Source],
+    active_selection: &Selection,
+    selected_idx: usize,
+    fullscreen: bool,
+    input_enabled: bool,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+    dpi_scale: f32,
+) -> (Vec<u8>, Vec<ButtonHit>) {
+    let mut canvas = PixelBuf::new(width as usize, height as usize, false);
+    canvas.fill_rect(0, 0, width as i32, height as i32, [0x09, 0x0a, 0x0f, 0xb0]);
+    let cw = width as i32;
+    let ch = height as i32;
+    if cw < 180 || ch < 140 {
+        return (canvas.data, Vec::new());
+    }
+
+    let scale = effective_card_scale(width, height, dpi_scale);
+    let fit_limit = ((cw as f32 / 720.0).min(ch as f32 / 440.0)).max(0.5);
+    let s = scale.min(fit_limit).clamp(1.0, 3.0);
+    let px = |base: f32| -> i32 { (base * s).round().max(1.0) as i32 };
+    let title_scale = (1.5 * s).round().clamp(1.0, 4.0) as i32;
+    let text_scale = s.round().clamp(1.0, 3.0) as i32;
+
+    let pad_x = px(26.0);
+    let border_t = px(2.0);
+    let accent_h = px(4.0);
+    let accent = Accent::Blue.rgba();
+    let btn_h = 8 * text_scale + px(14.0);
+
+    let panel_w = (cw - px(40.0)).clamp(220.min(cw - 8), px(760.0));
+    let map_h = px(180.0).min((ch - px(190.0)).max(px(80.0)));
+    let panel_h = (px(20.0) + 8 * title_scale + px(8.0) + 8 * text_scale + px(18.0) + map_h + px(20.0) + btn_h + px(18.0))
+        .min(ch - px(20.0))
+        .max(140);
+    let panel_x = (cw - panel_w) / 2;
+    let panel_y = (ch - panel_h) / 2;
+
+    canvas.fill_rect(
+        panel_x + px(4.0),
+        panel_y + px(4.0),
+        panel_w,
+        panel_h,
+        [0x00, 0x00, 0x00, 0x99],
+    );
+    canvas.fill_rect(panel_x, panel_y, panel_w, panel_h, CARD_BG);
+    canvas.stroke_rect(panel_x, panel_y, panel_w, panel_h, border_t, CARD_BORDER);
+    canvas.fill_rect(
+        panel_x + border_t,
+        panel_y + border_t,
+        panel_w - border_t * 2,
+        accent_h,
+        accent,
+    );
+
+    let mut y = panel_y + px(18.0);
+    draw_text(&mut canvas, panel_x + pad_x, y, "DISPLAY SWITCHER", title_scale, TEXT_PRIMARY);
+    let esc_hint = "[ESC] CLOSE";
+    let esc_w = text_width(esc_hint, text_scale);
+    draw_text(
+        &mut canvas,
+        panel_x + panel_w - pad_x - esc_w,
+        y + (8 * title_scale - 8 * text_scale).max(0) / 2,
+        esc_hint,
+        text_scale,
+        TEXT_MUTED,
+    );
+    y += 8 * title_scale + px(6.0);
+    draw_text(
+        &mut canvas,
+        panel_x + pad_x,
+        y,
+        "Click a display, press 1-9 / 0 (Full Layout), or arrows + Enter",
+        text_scale,
+        TEXT_MUTED,
+    );
+    y += 8 * text_scale + px(14.0);
+
+    // Spatial mini-map container
+    let map_x = panel_x + pad_x;
+    let map_w = panel_w - pad_x * 2;
+    let actual_map_h = (panel_y + panel_h - btn_h - px(32.0) - y).max(px(64.0));
+    canvas.fill_rect(map_x, y, map_w, actual_map_h, [0x14, 0x16, 0x1d, 0xff]);
+    canvas.stroke_rect(map_x, y, map_w, actual_map_h, px(1.0), CARD_BORDER);
+
+    let mut hits = Vec::new();
+    if monitors.is_empty() {
+        let msg = "No RandR monitors reported by host";
+        draw_text(
+            &mut canvas,
+            map_x + (map_w - text_width(msg, text_scale)) / 2,
+            y + (actual_map_h - 8 * text_scale) / 2,
+            msg,
+            text_scale,
+            TEXT_SECONDARY,
+        );
+    } else {
+        let min_x = monitors.iter().map(|m| m.x).min().unwrap_or(0) as f32;
+        let min_y = monitors.iter().map(|m| m.y).min().unwrap_or(0) as f32;
+        let max_x = monitors
+            .iter()
+            .map(|m| i64::from(m.x) + i64::from(m.width))
+            .max()
+            .unwrap_or(1) as f32;
+        let max_y = monitors
+            .iter()
+            .map(|m| i64::from(m.y) + i64::from(m.height))
+            .max()
+            .unwrap_or(1) as f32;
+        let total_w = (max_x - min_x).max(1.0);
+        let total_h = (max_y - min_y).max(1.0);
+        let inner_pad = px(14.0);
+        let avail_w = (map_w - inner_pad * 2).max(1) as f32;
+        let avail_h = (actual_map_h - inner_pad * 2).max(1) as f32;
+        let fit = (avail_w / total_w).min(avail_h / total_h);
+        let ox = map_x as f32 + (map_w as f32 - total_w * fit) / 2.0;
+        let oy = y as f32 + (actual_map_h as f32 - total_h * fit) / 2.0;
+        let tile_gap = px(3.0);
+
+        for (i, m) in monitors.iter().enumerate() {
+            let tx = (ox + (m.x as f32 - min_x) * fit).round() as i32 + tile_gap;
+            let ty = (oy + (m.y as f32 - min_y) * fit).round() as i32 + tile_gap;
+            let tw = ((m.width as f32 * fit).round() as i32 - tile_gap * 2).max(px(40.0));
+            let th = ((m.height as f32 * fit).round() as i32 - tile_gap * 2).max(px(32.0));
+
+            let hit_idx = hits.len();
+            let is_active = matches!(active_selection, Selection::Screen(name) if name == &m.title);
+            let is_selected = selected_idx == i;
+            let is_hovered = hovered == Some(hit_idx);
+            let is_pressed = pressed == Some(hit_idx);
+
+            let (fill, border) = if is_pressed {
+                (blend_rgb(CARD_BG, accent, 28, 100), accent)
+            } else if is_hovered {
+                (
+                    blend_rgb(CARD_BG, accent, 48, 100),
+                    blend_rgb(accent, TEXT_PRIMARY, 35, 100),
+                )
+            } else if is_active {
+                (blend_rgb(CARD_BG, accent, 30, 100), accent)
+            } else if is_selected {
+                ([0x2d, 0x31, 0x42, 0xff], blend_rgb(CARD_BORDER, accent, 60, 100))
+            } else {
+                ([0x23, 0x26, 0x33, 0xff], CARD_BORDER)
+            };
+
+            canvas.fill_rect(tx, ty, tw, th, fill);
+            canvas.stroke_rect(
+                tx,
+                ty,
+                tw,
+                th,
+                if is_active || is_selected || is_hovered {
+                    px(2.0)
+                } else {
+                    px(1.0)
+                },
+                border,
+            );
+
+            let line1 = format!("[{}] {}", i + 1, m.title);
+            let line2 = format!("{}x{}", m.width, m.height);
+            let line3 = if is_active { "ACTIVE" } else { "" };
+            let block_h = 8 * text_scale * (if is_active { 3 } else { 2 })
+                + px(6.0) * (if is_active { 2 } else { 1 });
+            let mut ly = ty + (th - block_h).max(px(6.0)) / 2;
+            let l1_w = text_width(&line1, text_scale);
+            if l1_w + px(8.0) <= tw {
+                draw_text(&mut canvas, tx + (tw - l1_w) / 2, ly, &line1, text_scale, TEXT_PRIMARY);
+            } else {
+                let short = format!("[{}]", i + 1);
+                draw_text(
+                    &mut canvas,
+                    tx + (tw - text_width(&short, text_scale)) / 2,
+                    ly,
+                    &short,
+                    text_scale,
+                    TEXT_PRIMARY,
+                );
+            }
+            ly += 8 * text_scale + px(6.0);
+            let l2_w = text_width(&line2, text_scale);
+            if l2_w + px(8.0) <= tw && ly + 8 * text_scale <= ty + th - px(4.0) {
+                draw_text(&mut canvas, tx + (tw - l2_w) / 2, ly, &line2, text_scale, TEXT_SECONDARY);
+                ly += 8 * text_scale + px(6.0);
+            }
+            if !line3.is_empty() && ly + 8 * text_scale <= ty + th - px(4.0) {
+                let l3_w = text_width(line3, text_scale);
+                if l3_w + px(8.0) <= tw {
+                    draw_text(&mut canvas, tx + (tw - l3_w) / 2, ly, line3, text_scale, accent);
+                }
+            }
+
+            hits.push(ButtonHit {
+                x: tx,
+                y: ty,
+                width: tw,
+                height: th,
+                action: CardAction::SwitchSelection(Selection::Screen(m.title.clone())),
+            });
+        }
+    }
+
+    // Bottom action row: Full Layout, Fullscreen, Input, Hotkeys
+    let is_layout = matches!(active_selection, Selection::Layout);
+    let layout_selected = selected_idx == monitors.len();
+    let buttons = [
+        CardButton {
+            label: if is_layout {
+                "[0] FULL LAYOUT *".into()
+            } else {
+                "[0] FULL LAYOUT".into()
+            },
+            action: CardAction::SwitchSelection(Selection::Layout),
+            primary: is_layout || layout_selected,
+        },
+        CardButton {
+            label: if fullscreen {
+                "[X] FULLSCREEN: ON".into()
+            } else {
+                "[X] FULLSCREEN: OFF".into()
+            },
+            action: CardAction::ToggleFullscreen,
+            primary: false,
+        },
+        CardButton {
+            label: if input_enabled {
+                "[Z] INPUT: ON".into()
+            } else {
+                "[Z] INPUT: OFF".into()
+            },
+            action: CardAction::ToggleInput,
+            primary: false,
+        },
+        CardButton {
+            label: "[H] HOTKEYS".into(),
+            action: CardAction::ToggleCheatsheet,
+            primary: false,
+        },
+    ];
+    let btn_y = panel_y + panel_h - btn_h - px(14.0);
+    draw_button_row(
+        &mut canvas,
+        &buttons,
+        panel_x,
+        panel_w,
+        btn_y,
+        btn_h,
+        text_scale,
+        px(12.0),
+        px(10.0),
+        px(1.5),
+        accent,
+        hovered,
+        pressed,
+        &mut hits,
+    );
+    (canvas.data, hits)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_button_row(
+    canvas: &mut PixelBuf,
+    buttons: &[CardButton],
+    panel_x: i32,
+    panel_w: i32,
+    btn_y: i32,
+    btn_h: i32,
+    text_scale: i32,
+    btn_pad_x: i32,
+    btn_gap: i32,
+    btn_border: i32,
+    accent: [u8; 4],
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+    hits: &mut Vec<ButtonHit>,
+) {
+    let raw_widths: Vec<i32> = buttons
+        .iter()
+        .map(|b| text_width(&b.label, text_scale) + btn_pad_x * 2)
+        .collect();
+    let total_raw: i32 =
+        raw_widths.iter().sum::<i32>() + btn_gap * (buttons.len().saturating_sub(1) as i32);
+    let avail_w = (panel_w - btn_pad_x * 2).max(80);
+    let total_w = total_raw.min(avail_w);
+    let mut bx = panel_x + (panel_w - total_w) / 2;
+
+    for (btn, &raw_w) in buttons.iter().zip(raw_widths.iter()) {
+        let hit_idx = hits.len();
+        let bw = if total_raw > avail_w && total_raw > 0 {
+            (raw_w * avail_w / total_raw).max(48)
+        } else {
+            raw_w
+        };
+        let is_pressed = pressed == Some(hit_idx);
+        let is_hovered = hovered == Some(hit_idx);
+        let (fill, border, fg) = if btn.primary {
+            let base_fill = blend_rgb(CARD_BG, accent, 35, 100);
+            if is_pressed {
+                (blend_rgb(CARD_BG, accent, 25, 100), accent, TEXT_PRIMARY)
+            } else if is_hovered {
+                (
+                    blend_rgb(CARD_BG, accent, 55, 100),
+                    blend_rgb(accent, TEXT_PRIMARY, 35, 100),
+                    TEXT_PRIMARY,
+                )
+            } else {
+                (base_fill, accent, TEXT_PRIMARY)
+            }
+        } else if is_pressed {
+            ([0x22, 0x25, 0x32, 0xff], CARD_BORDER, TEXT_SECONDARY)
+        } else if is_hovered {
+            (
+                [0x36, 0x3b, 0x4e, 0xff],
+                blend_rgb(CARD_BORDER, TEXT_PRIMARY, 30, 100),
+                TEXT_PRIMARY,
+            )
+        } else {
+            ([0x29, 0x2d, 0x3c, 0xff], CARD_BORDER, TEXT_PRIMARY)
+        };
+        canvas.fill_rect(bx, btn_y, bw, btn_h, fill);
+        canvas.stroke_rect(bx, btn_y, bw, btn_h, btn_border, border);
+        let label_w = text_width(&btn.label, text_scale);
+        if label_w + 4 <= bw {
+            let lx = bx + (bw - label_w) / 2;
+            let ly = btn_y + (btn_h - 8 * text_scale) / 2 + i32::from(is_pressed);
+            draw_text(canvas, lx, ly, &btn.label, text_scale, fg);
+        }
+        hits.push(ButtonHit {
+            x: bx,
+            y: btn_y,
+            width: bw,
+            height: btn_h,
+            action: btn.action.clone(),
+        });
+        bx += bw + btn_gap;
+    }
 }
 
 fn draw_icon(canvas: &mut PixelBuf, icon: Icon, x: i32, y: i32, size: i32, color: [u8; 4]) {
@@ -1271,5 +1935,83 @@ mod tests {
             render_card_rgba_interactive(800, 600, &closed_card, false, 1.0, None, None);
         assert_eq!(closed_hits.len(), 1);
         assert_eq!(closed_hits[0].action, CardAction::CloseViewer);
+    }
+
+    #[test]
+    fn switcher_cheatsheet_and_top_banner_render_cleanly_at_hidpi() {
+        let monitors = vec![
+            Source {
+                id: 1,
+                title: "DP-0".into(),
+                app: String::new(),
+                kind: "screen".into(),
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                parent: None,
+            },
+            Source {
+                id: 2,
+                title: "DP-2".into(),
+                app: String::new(),
+                kind: "screen".into(),
+                x: 3840,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                parent: None,
+            },
+        ];
+        let (sw_rgba, sw_hits) = render_switcher_rgba(
+            1920,
+            1080,
+            &monitors,
+            &Selection::Screen("DP-0".into()),
+            0,
+            false,
+            true,
+            None,
+            None,
+            2.0,
+        );
+        // 2 monitor tiles + 4 footer buttons = 6 interactive hit targets
+        assert_eq!(sw_hits.len(), 6);
+        assert_eq!(
+            sw_hits[0].action,
+            CardAction::SwitchSelection(Selection::Screen("DP-0".into()))
+        );
+        assert_eq!(
+            sw_hits[1].action,
+            CardAction::SwitchSelection(Selection::Screen("DP-2".into()))
+        );
+        assert_eq!(sw_hits[2].action, CardAction::SwitchSelection(Selection::Layout));
+        assert!(sw_hits[0].x + sw_hits[0].width <= sw_hits[1].x);
+        assert!(sw_rgba.chunks_exact(4).any(|p| p == TEXT_PRIMARY));
+
+        let cfg = HotkeyConfig::default();
+        let (cs_rgba, cs_hits) = render_cheatsheet_rgba(1920, 1080, &cfg, false, None, None, 2.0);
+        assert_eq!(cs_hits.len(), 2);
+        assert!(cs_rgba.chunks_exact(4).any(|p| p == TEXT_PRIMARY));
+
+        let banner = render_top_banner_rgba(
+            1920,
+            1080,
+            "HOTKEYS (MOONLIGHT)",
+            &cfg.compact_cheatsheet_lines(),
+            Accent::Blue,
+            2.0,
+        );
+        // Bottom-left pixel must stay completely transparent so live video shines through.
+        let bottom_left = (1079 * 1920) * 4;
+        assert_eq!(&banner[bottom_left..bottom_left + 4], &[0, 0, 0, 0]);
+        assert!(banner.chunks_exact(4).any(|p| p == TEXT_PRIMARY));
+
+        // Loading card embeds compact hotkey cheatsheet footer lines.
+        let loading = StatusCard::connecting(Some("DP-0"), Some(&cfg));
+        assert!(!loading.footer_lines.is_empty());
+        let (load_rgba, _) =
+            render_card_rgba_interactive(1280, 720, &loading, false, 1.0, None, None);
+        assert!(load_rgba.chunks_exact(4).any(|p| p == TEXT_PRIMARY));
     }
 }

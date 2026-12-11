@@ -636,6 +636,7 @@ enum InputCommand {
 enum CaptureCommand {
     Keyframe(u64),
     Action(HostAction),
+    Select(Selection),
     Reconfigure {
         bitrate: u32,
         quality: EncodeQuality,
@@ -646,6 +647,7 @@ enum CaptureCommand {
 enum WatchCommand {
     Refresh,
     Action(HostAction),
+    Select(Selection),
 }
 
 fn apply_host_action(display: &x11::Display, selection: &Selection, action: &HostAction) {
@@ -733,6 +735,7 @@ fn capture(
 ) -> Result<()> {
     let initial_display = x11::Display::open()?;
     let initial_selected = initial_display.select(&request.selection)?;
+    let initial_monitors = initial_display.monitors().unwrap_or_default();
     let initial_status =
         initial_display.inspect_selection_status(&request.selection, &initial_selected);
     ensure!(
@@ -746,12 +749,13 @@ fn capture(
     // Poll X11 window/monitor metadata and status on a background thread so XQueryTree/
     // XGetWindowProperty round-trips never stall the 60 fps video capture loop.
     let (source_tx, source_rx) =
-        std::sync::mpsc::sync_channel::<Result<(Vec<Source>, StreamStatus)>>(4);
+        std::sync::mpsc::sync_channel::<Result<(Vec<Source>, StreamStatus, Option<Vec<Source>>)>>(4);
     let (refresh_tx, refresh_rx) = std::sync::mpsc::sync_channel::<WatchCommand>(8);
-    let watch_selection = request.selection.clone();
+    let mut watch_selection = request.selection.clone();
     let watch_stop = stop.clone();
     let watch_initial = initial_selected.clone();
     let watch_initial_status = initial_status.clone();
+    let watch_initial_monitors = initial_monitors.clone();
     std::thread::Builder::new()
         .name("source-watch".into())
         .spawn(move || {
@@ -760,11 +764,15 @@ fn capture(
             };
             let mut last = watch_initial;
             let mut last_status = watch_initial_status;
+            let mut last_monitors = watch_initial_monitors;
             while !watch_stop.load(Ordering::Relaxed) {
                 match refresh_rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(WatchCommand::Action(action)) => {
                         apply_host_action(&display, &watch_selection, &action);
                         std::thread::sleep(Duration::from_millis(30));
+                    }
+                    Ok(WatchCommand::Select(next_selection)) => {
+                        watch_selection = next_selection;
                     }
                     Ok(WatchCommand::Refresh)
                     | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
@@ -773,13 +781,23 @@ fn capture(
                 if watch_stop.load(Ordering::Relaxed) {
                     break;
                 }
+                let monitors = display.monitors().unwrap_or_default();
+                let monitors_update = if monitors != last_monitors {
+                    last_monitors = monitors.clone();
+                    Some(monitors)
+                } else {
+                    None
+                };
                 match display.select(&watch_selection) {
                     Ok(selected) => {
                         let status = display.inspect_selection_status(&watch_selection, &selected);
-                        if selected != last || status != last_status {
+                        if selected != last || status != last_status || monitors_update.is_some() {
                             last = selected.clone();
                             last_status = status.clone();
-                            if source_tx.send(Ok((selected, status))).is_err() {
+                            if source_tx
+                                .send(Ok((selected, status, monitors_update)))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -798,15 +816,18 @@ fn capture(
     let mut initialized = false;
     let mut selection_status = initial_status.clone();
     let mut reported_status: Option<StreamStatus> = None;
-    let mut pending_update: Option<(Vec<Source>, StreamStatus)> =
-        Some((initial_selected, initial_status));
+    let mut pending_update: Option<(Vec<Source>, StreamStatus, Option<Vec<Source>>)> = Some((
+        initial_selected,
+        initial_status,
+        Some(initial_monitors),
+    ));
     let auto_quality = EncodeQuality::is_auto(&request.quality);
     let adapt_bitrate = request.qp.is_none() && (request.adaptive_bitrate || auto_quality);
     let mut bitrate = request.bitrate;
     let mut current_quality = if auto_quality {
         pending_update
             .as_ref()
-            .and_then(|(s, _)| s.first())
+            .and_then(|(s, _, _)| s.first())
             .map(|s| {
                 crate::rate::initial_auto_tier(s.width, s.height, request.fps, &request.encoder)
             })
@@ -826,9 +847,14 @@ fn capture(
 
     while !stop.load(Ordering::Relaxed) {
         while let Ok(update) = source_rx.try_recv() {
-            pending_update = Some(update?);
+            let (sel, st, mon) = update?;
+            let merged_mon = mon.or_else(|| pending_update.take().and_then(|(_, _, m)| m));
+            pending_update = Some((sel, st, merged_mon));
         }
-        if let Some((selected, next_status)) = pending_update.take() {
+        if let Some((selected, next_status, monitors_update)) = pending_update.take() {
+            if let Some(monitors) = monitors_update {
+                tx.blocking_send(Output::Control(ServerMessage::Monitors(monitors)))?;
+            }
             let sources_changed = !initialized || selected != sources;
             selection_status = next_status;
             if sources_changed {
@@ -924,6 +950,12 @@ fn capture(
                         }
                     }
                     let _ = refresh_tx.try_send(WatchCommand::Action(action));
+                }
+                CaptureCommand::Select(selection) => {
+                    if let Some(input) = &input {
+                        let _ = input.try_send(InputCommand::Event(Input::ReleaseAll));
+                    }
+                    let _ = refresh_tx.try_send(WatchCommand::Select(selection));
                 }
                 CaptureCommand::Reconfigure {
                     bitrate: next_bitrate,
@@ -1261,9 +1293,9 @@ async fn serve(conn: Connection) -> Result<()> {
                     Ok(())
                 })();
                 if let Err(e) = result {
-                    let _ = tx.blocking_send(Output::Control(ServerMessage::Error(format!(
-                        "audio: {e:#}"
-                    ))));
+                    eprintln!(
+                        "Viewer {client}: audio capture unavailable ({e:#}); continuing with video only"
+                    );
                 }
             })?;
     }
@@ -1412,6 +1444,10 @@ async fn serve(conn: Connection) -> Result<()> {
                         eprintln!("Viewer {client}: host action requested: {action:?}");
                         commands.try_send(CaptureCommand::Action(action)).context("capture command queue unavailable")?;
                     }
+                    ClientMessage::SetSelection(selection) => {
+                        eprintln!("Viewer {client}: switching selection live to {selection:?}");
+                        commands.try_send(CaptureCommand::Select(selection)).context("capture command queue unavailable")?;
+                    }
                     _ => (),
                 }
             }
@@ -1462,7 +1498,9 @@ async fn serve(conn: Connection) -> Result<()> {
                                     eprintln!("Viewer {client}: stream status: {status:?}");
                                 }
                             }
-                            ServerMessage::CursorShape { .. } | ServerMessage::CursorPos { .. } => (),
+                            ServerMessage::Monitors(_)
+                            | ServerMessage::CursorShape { .. }
+                            | ServerMessage::CursorPos { .. } => (),
                         }
                         write_message(&mut send, &message).await?;
                     }

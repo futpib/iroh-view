@@ -314,6 +314,17 @@ impl Display {
         }
         Ok(out)
     }
+    /// Return all connected RandR monitors sorted deterministically left-to-right, top-to-bottom.
+    pub fn monitors(&self) -> Result<Vec<Source>> {
+        let mut monitors: Vec<Source> = self
+            .sources()?
+            .into_iter()
+            .filter(|s| s.kind == "screen")
+            .collect();
+        monitors.sort_by(|a, b| (a.x, a.y, &a.title).cmp(&(b.x, b.y, &b.title)));
+        Ok(monitors)
+    }
+
     pub fn select(&self, selection: &Selection) -> Result<Vec<Source>> {
         let all = self.sources()?;
         let mut selected: Vec<Source> = all
@@ -326,6 +337,26 @@ impl Display {
             })
             .cloned()
             .collect();
+        if selected.is_empty()
+            && let Selection::Screen(name) = selection
+        {
+            let mut screens: Vec<Source> = all
+                .iter()
+                .filter(|s| s.kind == "screen")
+                .cloned()
+                .collect();
+            screens.sort_by(|a, b| (a.x, a.y, &a.title).cmp(&(b.x, b.y, &b.title)));
+            if name.eq_ignore_ascii_case("primary") {
+                if let Some(first) = screens.into_iter().next() {
+                    selected.push(first);
+                }
+            } else if let Ok(index) = name.parse::<usize>()
+                && index >= 1
+                && let Some(screen) = screens.get(index - 1)
+            {
+                selected.push(screen.clone());
+            }
+        }
         if matches!(selection, Selection::App(_)) {
             loop {
                 let old = selected.len();
@@ -2083,6 +2114,32 @@ impl GlWindow {
             } else {
                 (self.display.x.XUndefineCursor)(self.display.raw, self.window);
             }
+            (self.display.x.XFlush)(self.display.raw);
+        }
+    }
+    pub fn set_fullscreen(&self, fullscreen: bool) {
+        unsafe {
+            let state_atom = self.display.atom("_NET_WM_STATE");
+            let fs_atom = self.display.atom("_NET_WM_STATE_FULLSCREEN");
+            if state_atom == 0 || fs_atom == 0 {
+                return;
+            }
+            let mut event: xlib::XEvent = std::mem::zeroed();
+            event.client_message.type_ = xlib::ClientMessage;
+            event.client_message.window = self.window;
+            event.client_message.message_type = state_atom;
+            event.client_message.format = 32;
+            event.client_message.data.set_long(0, i64::from(fullscreen));
+            event.client_message.data.set_long(1, fs_atom as i64);
+            event.client_message.data.set_long(2, 0);
+            event.client_message.data.set_long(3, 1); // normal application source
+            (self.display.x.XSendEvent)(
+                self.display.raw,
+                self.display.root(),
+                0,
+                xlib::SubstructureRedirectMask | xlib::SubstructureNotifyMask,
+                &mut event,
+            );
             (self.display.x.XFlush)(self.display.raw);
         }
     }

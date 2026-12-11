@@ -27,7 +27,7 @@ pub struct Source {
     pub parent: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Selection {
     Window(u64),
     App(String),
@@ -152,6 +152,7 @@ pub enum HostAction {
 pub enum ClientMessage {
     List,
     Subscribe(StreamRequest),
+    SetSelection(Selection),
     Keyframe(u64),
     Input(Input),
     Action(HostAction),
@@ -206,6 +207,7 @@ pub enum StreamStatus {
 pub enum ServerMessage {
     Performance(Vec<crate::metrics::HostTiming>),
     Sources(Vec<Source>),
+    Monitors(Vec<Source>),
     Status(StreamStatus),
     Encoder {
         source: u64,

@@ -3,6 +3,8 @@ use crate::{
     codec::{DecodePreference, Decoder, VideoCodec},
     connection::Peer,
     cuda::{self, CudaGlRegistration, SurfaceFormat},
+    hotkeys::{HotkeyAction, HotkeyConfig, HotkeyState},
+    overlay::{Accent, CardAction},
     protocol::*,
     x11::GlWindow,
 };
@@ -28,6 +30,65 @@ use tokio::sync::mpsc;
 use x11_dl::xlib;
 
 const RING_SLOTS: usize = 3;
+const POST_CONNECT_CHEATSHEET_DURATION: Duration = Duration::from_millis(1200);
+const TOAST_DURATION: Duration = Duration::from_millis(1500);
+
+pub struct ViewerOptions {
+    pub separate: bool,
+    pub fullscreen: bool,
+    pub hotkeys: HotkeyConfig,
+    pub duration: Option<u64>,
+    pub stats_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModalOverlay {
+    None,
+    Switcher { selected: usize },
+    Cheatsheet,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OverlaySpec {
+    Switcher {
+        monitors: Vec<Source>,
+        active_selection: Selection,
+        selected_idx: usize,
+        fullscreen: bool,
+        input_enabled: bool,
+    },
+    Cheatsheet {
+        config: HotkeyConfig,
+        hold_mode: bool,
+    },
+    Card {
+        card: crate::overlay::StatusCard,
+        transparent: bool,
+    },
+    TopBanner {
+        title: String,
+        lines: Vec<String>,
+        accent: Accent,
+    },
+}
+
+impl OverlaySpec {
+    fn is_opaque_full(&self) -> bool {
+        matches!(self, Self::Card { transparent: false, .. })
+    }
+
+    fn blocks_remote_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Switcher { .. }
+                | Self::Cheatsheet { .. }
+                | Self::Card {
+                    transparent: false,
+                    ..
+                }
+        )
+    }
+}
 
 #[derive(Default, Serialize)]
 struct Stats {
@@ -256,15 +317,7 @@ struct Canvas {
     cursor_pos: Option<(i32, i32)>,
     cursor_visible: bool,
     overlay_tex: glow::Texture,
-    overlay_cache: Option<(
-        u32,
-        u32,
-        u32,
-        bool,
-        Option<usize>,
-        Option<usize>,
-        crate::overlay::StatusCard,
-    )>,
+    overlay_cache: Option<(u32, u32, u32, Option<usize>, Option<usize>, OverlaySpec)>,
     overlay_buttons: Vec<crate::overlay::ButtonHit>,
     overlay_hovered: Option<usize>,
     overlay_pressed: Option<usize>,
@@ -876,32 +929,53 @@ void main() {
             .map(|s| (s.id, (x - s.x as f32) as i32, (y - s.y as f32) as i32))
     }
 
-    fn draw(&mut self, host_status: &StreamStatus, stalled_secs: Option<u64>) {
+    fn draw(
+        &mut self,
+        host_status: &StreamStatus,
+        stalled_secs: Option<u64>,
+        modal_overlay: Option<OverlaySpec>,
+        top_banner: Option<OverlaySpec>,
+        hotkeys: &HotkeyConfig,
+    ) {
         self.window.make_current();
         let has_any_frame = self
             .sources
             .iter()
             .any(|s| self.textures.get(&s.id).is_some_and(|t| t.has_frame));
-        let overlay_spec = if let Some(card) = crate::overlay::StatusCard::from_status(host_status)
-        {
-            Some((card, false))
+        let overlay_spec = if let Some(modal) = modal_overlay {
+            Some(modal)
+        } else if let Some(card) = crate::overlay::StatusCard::from_status(host_status) {
+            Some(OverlaySpec::Card {
+                card,
+                transparent: false,
+            })
         } else if !has_any_frame {
             let card = if let Some(secs) = stalled_secs {
                 crate::overlay::StatusCard::stalled(secs)
             } else {
                 crate::overlay::StatusCard::connecting(
                     self.sources.first().map(|s| s.title.as_str()),
+                    Some(hotkeys),
                 )
             };
-            Some((card, false))
+            Some(OverlaySpec::Card {
+                card,
+                transparent: false,
+            })
+        } else if let Some(secs) = stalled_secs {
+            Some(OverlaySpec::Card {
+                card: crate::overlay::StatusCard::stalled(secs),
+                transparent: true,
+            })
         } else {
-            stalled_secs.map(|secs| (crate::overlay::StatusCard::stalled(secs), true))
+            top_banner
         };
         let opaque_overlay = overlay_spec
             .as_ref()
-            .is_some_and(|(_, transparent)| !*transparent);
+            .is_some_and(OverlaySpec::is_opaque_full);
         let (bx, by, _, _) = self.bounds();
         let (left, top, scale) = self.viewport();
+        let mut clear_hand = false;
         unsafe {
             let gl = &self.window.gl;
             gl.viewport(0, 0, self.window.width as i32, self.window.height as i32);
@@ -982,35 +1056,84 @@ void main() {
                     gl.disable(glow::BLEND);
                 }
             }
-            if let Some((card, transparent)) = overlay_spec {
+            if let Some(spec) = overlay_spec {
                 let ow = self.window.width.max(1);
                 let oh = self.window.height.max(1);
                 let dpi_key = (self.dpi_scale * 100.0).round() as u32;
+                let transparent = !spec.is_opaque_full();
+                let blocks_input = spec.blocks_remote_input();
                 let hovered = self.overlay_hovered;
                 let pressed = self.overlay_pressed;
                 let cache_hit = self.overlay_cache.as_ref().is_some_and(
-                    |(w, h, d, tr, hov, prs, c)| {
+                    |(w, h, d, hov, prs, prev)| {
                         *w == ow
                             && *h == oh
                             && *d == dpi_key
-                            && *tr == transparent
                             && *hov == hovered
                             && *prs == pressed
-                            && *c == card
+                            && *prev == spec
                     },
                 );
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.overlay_tex));
                 if !cache_hit {
-                    let (rgba, buttons) = crate::overlay::render_card_rgba_interactive(
-                        ow,
-                        oh,
-                        &card,
-                        transparent,
-                        self.dpi_scale,
-                        hovered,
-                        pressed,
-                    );
+                    let (rgba, buttons) = match &spec {
+                        OverlaySpec::Switcher {
+                            monitors,
+                            active_selection,
+                            selected_idx,
+                            fullscreen,
+                            input_enabled,
+                        } => crate::overlay::render_switcher_rgba(
+                            ow,
+                            oh,
+                            monitors,
+                            active_selection,
+                            *selected_idx,
+                            *fullscreen,
+                            *input_enabled,
+                            hovered,
+                            pressed,
+                            self.dpi_scale,
+                        ),
+                        OverlaySpec::Cheatsheet { config, hold_mode } => {
+                            crate::overlay::render_cheatsheet_rgba(
+                                ow,
+                                oh,
+                                config,
+                                *hold_mode,
+                                hovered,
+                                pressed,
+                                self.dpi_scale,
+                            )
+                        }
+                        OverlaySpec::Card { card, transparent } => {
+                            crate::overlay::render_card_rgba_interactive(
+                                ow,
+                                oh,
+                                card,
+                                *transparent,
+                                self.dpi_scale,
+                                hovered,
+                                pressed,
+                            )
+                        }
+                        OverlaySpec::TopBanner {
+                            title,
+                            lines,
+                            accent,
+                        } => (
+                            crate::overlay::render_top_banner_rgba(
+                                ow,
+                                oh,
+                                title,
+                                lines,
+                                *accent,
+                                self.dpi_scale,
+                            ),
+                            Vec::new(),
+                        ),
+                    };
                     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
                     gl.tex_image_2d(
                         glow::TEXTURE_2D,
@@ -1025,10 +1148,14 @@ void main() {
                     );
                     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
                     self.overlay_buttons = buttons;
-                    self.overlay_cache =
-                        Some((ow, oh, dpi_key, transparent, hovered, pressed, card));
+                    if self.overlay_buttons.is_empty() {
+                        self.overlay_hovered = None;
+                        self.overlay_pressed = None;
+                        clear_hand = true;
+                    }
+                    self.overlay_cache = Some((ow, oh, dpi_key, hovered, pressed, spec));
                 }
-                self.overlay_opaque = !transparent;
+                self.overlay_opaque = blocks_input;
                 if transparent {
                     gl.enable(glow::BLEND);
                     gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
@@ -1049,9 +1176,12 @@ void main() {
                     self.overlay_buttons.clear();
                     self.overlay_hovered = None;
                     self.overlay_pressed = None;
-                    self.window.set_pointer_hand(false);
+                    clear_hand = true;
                 }
             }
+        }
+        if clear_hand {
+            self.window.set_pointer_hand(false);
         }
         self.window.swap();
         self.dirty = false;
@@ -1462,10 +1592,15 @@ fn decode_worker(
 pub async fn run(
     mut peer: Peer,
     request: StreamRequest,
-    separate: bool,
-    duration: Option<u64>,
-    stats_path: Option<PathBuf>,
+    options: ViewerOptions,
 ) -> Result<()> {
+    let ViewerOptions {
+        separate,
+        fullscreen,
+        hotkeys,
+        duration,
+        stats_path,
+    } = options;
     write_message(&mut peer.send, &ClientMessage::Subscribe(request.clone())).await?;
     let wake = Arc::new(WakeFd::new()?);
     let stop = Arc::new(AtomicBool::new(false));
@@ -1500,9 +1635,20 @@ pub async fn run(
             std::thread::Builder::new()
                 .name("audio-playback".into())
                 .spawn(move || -> Result<()> {
-                    let mut playback = audio::Playback::new()?;
+                    let mut playback = match audio::Playback::new() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!(
+                                "Audio playback unavailable ({e:#}); continuing with video only"
+                            );
+                            return Ok(());
+                        }
+                    };
                     while let Ok(frame) = audio_rx.recv() {
-                        playback.play(&frame)?;
+                        if let Err(e) = playback.play(&frame) {
+                            eprintln!("Audio playback stopped ({e:#}); continuing with video only");
+                            break;
+                        }
                     }
                     Ok(())
                 })?,
@@ -1608,6 +1754,8 @@ pub async fn run(
             wake,
             &request,
             separate,
+            fullscreen,
+            hotkeys,
             duration,
         )
     });
@@ -1661,6 +1809,8 @@ fn ui(
     wake: Arc<WakeFd>,
     request: &StreamRequest,
     separate: bool,
+    initial_fullscreen: bool,
+    hotkey_config: HotkeyConfig,
     duration: Option<u64>,
 ) -> Result<Stats> {
     let mut stats = Stats {
@@ -1692,6 +1842,17 @@ fn ui(
     let mut last_cursor_shape: Option<(u16, u16, u16, u16, Vec<u8>)> = None;
     let mut last_cursor_pos: Option<(i32, i32, bool)> = None;
     let mut sources: Vec<Source> = Vec::new();
+    let mut monitors: Vec<Source> = Vec::new();
+    let mut active_selection = request.selection.clone();
+    let input_allowed = request.input;
+    let mut input_active = request.input;
+    let mut fullscreen = initial_fullscreen;
+    let mut hotkey_state = HotkeyState::new(hotkey_config);
+    let mut modal = ModalOverlay::None;
+    let mut hold_cheatsheet_was_active = false;
+    let mut first_frame_at: Option<Instant> = None;
+    let mut post_connect_banner_was_active = false;
+    let mut toast: Option<(String, String, Accent, Instant)> = None;
     let mut host_status = StreamStatus::Active;
     let mut last_stalled_secs: Option<u64> = None;
     let mut upload_time = crate::metrics::Samples::default();
@@ -1707,11 +1868,21 @@ fn ui(
         }
         wake.drain();
 
-        // 1. Control messages (source layout, status, encoder metadata, host profiling).
+        // 1. Control messages (source layout, monitors, status, encoder metadata, host profiling).
         for message in control.try_iter() {
             match message {
                 ServerMessage::Performance(timing) => stats.host_timing = timing,
                 ServerMessage::Error(e) => bail!(e),
+                ServerMessage::Monitors(next_monitors) => {
+                    if monitors != next_monitors {
+                        monitors = next_monitors;
+                        if matches!(modal, ModalOverlay::Switcher { .. }) {
+                            for canvas in canvases.values_mut() {
+                                canvas.dirty = true;
+                            }
+                        }
+                    }
+                }
                 ServerMessage::Status(status) => {
                     if host_status != status {
                         host_status = status;
@@ -1719,6 +1890,9 @@ fn ui(
                             last_frame = Instant::now();
                             if drm_presenter.is_none() && canvases.is_empty() {
                                 let canvas = Canvas::new("IrohView", 1280, 720)?;
+                                if fullscreen {
+                                    canvas.window.set_fullscreen(true);
+                                }
                                 stats.renderer = unsafe {
                                     format!(
                                         "{} ({})",
@@ -1799,6 +1973,9 @@ fn ui(
                                 canvases.entry(0)
                         {
                             let canvas = Canvas::new("IrohView", 1280, 720)?;
+                            if fullscreen {
+                                canvas.window.set_fullscreen(true);
+                            }
                             stats.renderer = unsafe {
                                 format!(
                                     "{} ({})",
@@ -1823,6 +2000,9 @@ fn ui(
                                 if separate { source.width } else { 1280 },
                                 if separate { source.height } else { 720 },
                             )?;
+                            if fullscreen {
+                                canvas.window.set_fullscreen(true);
+                            }
                             if let Some((cw, ch, xhot, yhot, ref rgba)) = last_cursor_shape {
                                 canvas.set_cursor_shape(cw, ch, xhot, yhot, rgba);
                             }
@@ -1847,6 +2027,13 @@ fn ui(
                         }
                     }
                     sources = selected;
+                    if let [single] = sources.as_slice() {
+                        if single.kind == "screen" {
+                            active_selection = Selection::Screen(single.title.clone());
+                        } else if single.kind == "layout" {
+                            active_selection = Selection::Layout;
+                        }
+                    }
                     for (id, canvas) in &mut canvases {
                         canvas.set_sources(
                             sources
@@ -1860,12 +2047,35 @@ fn ui(
             }
         }
 
-        // 2. Forward X11 input events first so keyboard/pointer never wait behind video presentation.
+        // 2. Process X11 viewer events, hotkeys, interactive overlays, and remote input forwarding.
+        let mut pending_actions: Vec<CardAction> = Vec::new();
         for canvas in canvases.values_mut() {
-            for mut event in canvas.window.events() {
+            let events = canvas.window.events();
+            let mut idx = 0;
+            while idx < events.len() {
+                let mut event = events[idx];
+                idx += 1;
                 let kind = event.get_type();
                 if kind == xlib::ClientMessage {
                     break 'ui;
+                }
+                // Filter X11 auto-repeat KeyRelease+KeyPress pairs on the configured escape key so
+                // holding the escape key for the cheatsheet never stutters.
+                if kind == xlib::KeyRelease
+                    && let Some(esc) = hotkey_state.config.escape_key
+                    && let Some(next) = events.get(idx)
+                    && next.get_type() == xlib::KeyPress
+                {
+                    let (same_key, is_esc) = unsafe {
+                        let same = event.key.keycode == next.key.keycode
+                            && event.key.time == next.key.time;
+                        let sym = (canvas.window.display.x.XLookupKeysym)(&mut event.key, 0);
+                        (same, sym == esc.keysym)
+                    };
+                    if same_key && is_esc {
+                        idx += 1;
+                        continue;
+                    }
                 }
                 if kind == xlib::Expose || kind == xlib::ConfigureNotify {
                     if kind == xlib::ConfigureNotify {
@@ -1873,20 +2083,138 @@ fn ui(
                     }
                     canvas.dirty = true;
                 }
+                if kind == xlib::FocusOut {
+                    hotkey_state.reset();
+                }
+
+                // 2a. Interactive overlay pointer events (status buttons, switcher tiles, cheatsheet).
                 let (consumed, action) = canvas.handle_overlay_pointer(&event);
                 if let Some(action) = action {
-                    match action {
-                        crate::overlay::CardAction::CloseViewer => break 'ui,
-                        crate::overlay::CardAction::Host(host_action) => {
-                            let _ = commands.try_send(ClientMessage::Action(host_action));
-                            last_frame = Instant::now();
-                        }
-                    }
+                    pending_actions.push(action);
                 }
                 if consumed {
                     continue;
                 }
-                if !request.input {
+
+                // 2b. Modal overlay keyboard navigation (Esc, 1-9, 0, arrows, Enter, etc.).
+                if !matches!(modal, ModalOverlay::None)
+                    && matches!(kind, xlib::KeyPress | xlib::KeyRelease)
+                {
+                    if kind == xlib::KeyPress {
+                        let keysym =
+                            unsafe { (canvas.window.display.x.XLookupKeysym)(&mut event.key, 0) };
+                        let state = unsafe { event.key.state };
+                        let total_slots = monitors.len() + 1;
+                        match keysym {
+                            0xff1b => pending_actions.push(CardAction::CloseOverlay), // Escape
+                            0xff0d | 0xff8d => {
+                                // Return / KP_Enter
+                                if let ModalOverlay::Switcher { selected } = modal {
+                                    if let Some(m) = monitors.get(selected) {
+                                        pending_actions.push(CardAction::SwitchSelection(
+                                            Selection::Screen(m.title.clone()),
+                                        ));
+                                    } else {
+                                        pending_actions
+                                            .push(CardAction::SwitchSelection(Selection::Layout));
+                                    }
+                                } else {
+                                    pending_actions.push(CardAction::CloseOverlay);
+                                }
+                            }
+                            0xff51 | 0xff52 | 0xfe20 => {
+                                // Left / Up / Shift+Tab
+                                if let ModalOverlay::Switcher { selected } = &mut modal
+                                    && total_slots > 0
+                                {
+                                    *selected = (*selected + total_slots - 1) % total_slots;
+                                    canvas.dirty = true;
+                                }
+                            }
+                            0xff53 | 0xff54 | 0xff09 => {
+                                // Right / Down / Tab
+                                if let ModalOverlay::Switcher { selected } = &mut modal
+                                    && total_slots > 0
+                                {
+                                    let back = keysym == 0xff09 && (state & xlib::ShiftMask) != 0;
+                                    *selected = if back {
+                                        (*selected + total_slots - 1) % total_slots
+                                    } else {
+                                        (*selected + 1) % total_slots
+                                    };
+                                    canvas.dirty = true;
+                                }
+                            }
+                            _ => {
+                                if let Some(hk) = crate::hotkeys::map_action_keysym(
+                                    keysym,
+                                    (state & xlib::ShiftMask) != 0,
+                                ) {
+                                    if let Some(ca) = hotkey_to_card_action(
+                                        hk,
+                                        &monitors,
+                                        &active_selection,
+                                        &mut toast,
+                                    ) {
+                                        pending_actions.push(ca);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // 2c. Global viewer hotkeys (Moonlight Ctrl+Alt+Shift and/or Looking Glass escape key).
+                if matches!(kind, xlib::KeyPress | xlib::KeyRelease) {
+                    let (keysym, keycode, state) = unsafe {
+                        (
+                            (canvas.window.display.x.XLookupKeysym)(&mut event.key, 0),
+                            event.key.keycode,
+                            event.key.state,
+                        )
+                    };
+                    let (hk_consumed, hk_action) =
+                        hotkey_state.handle_key(keysym, keycode, state, kind == xlib::KeyPress);
+                    if let Some(hk) = hk_action {
+                        if let Some(ca) =
+                            hotkey_to_card_action(hk, &monitors, &active_selection, &mut toast)
+                        {
+                            pending_actions.push(ca);
+                        } else {
+                            canvas.dirty = true;
+                        }
+                    }
+                    if hk_consumed {
+                        continue;
+                    }
+                }
+
+                // 2d. Chord+Click zoom into a monitor while viewing Full Layout.
+                if kind == xlib::ButtonPress
+                    && unsafe {
+                        event.button.button == 1 && hotkey_state.is_chord_click(event.button.state)
+                    }
+                    && matches!(active_selection, Selection::Layout)
+                    && !monitors.is_empty()
+                {
+                    let (bx, by) = unsafe { (event.button.x, event.button.y) };
+                    if let Some((_, rx, ry)) = canvas.hit(bx, by)
+                        && let Some(m) = monitors.iter().find(|m| {
+                            rx >= m.x
+                                && ry >= m.y
+                                && rx < m.x + m.width as i32
+                                && ry < m.y + m.height as i32
+                        })
+                    {
+                        pending_actions.push(CardAction::SwitchSelection(Selection::Screen(
+                            m.title.clone(),
+                        )));
+                        continue;
+                    }
+                }
+
+                if !input_active {
                     continue;
                 }
                 let input = unsafe {
@@ -1932,6 +2260,109 @@ fn ui(
                         "input channel unavailable"
                     );
                 }
+            }
+        }
+
+        // Apply any viewer/hotkey actions triggered in this event batch.
+        for action in pending_actions {
+            match action {
+                CardAction::CloseViewer => break 'ui,
+                CardAction::CloseOverlay => {
+                    modal = ModalOverlay::None;
+                }
+                CardAction::Host(host_action) => {
+                    let _ = commands.try_send(ClientMessage::Action(host_action));
+                    last_frame = Instant::now();
+                }
+                CardAction::SwitchSelection(selection) => {
+                    if input_active {
+                        let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
+                    }
+                    let _ = commands.try_send(ClientMessage::SetSelection(selection.clone()));
+                    active_selection = selection.clone();
+                    modal = ModalOverlay::None;
+                    last_frame = Instant::now();
+                    toast = Some(selection_toast(&selection, &monitors));
+                }
+                CardAction::ToggleSwitcher => {
+                    if matches!(modal, ModalOverlay::Switcher { .. }) {
+                        modal = ModalOverlay::None;
+                    } else {
+                        if input_active {
+                            let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
+                        }
+                        let initial = match &active_selection {
+                            Selection::Screen(name) => monitors
+                                .iter()
+                                .position(|m| m.title == *name)
+                                .unwrap_or(0),
+                            Selection::Layout => monitors.len(),
+                            _ => 0,
+                        };
+                        modal = ModalOverlay::Switcher { selected: initial };
+                    }
+                }
+                CardAction::ToggleCheatsheet => {
+                    if matches!(modal, ModalOverlay::Cheatsheet) {
+                        modal = ModalOverlay::None;
+                    } else {
+                        if input_active {
+                            let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
+                        }
+                        modal = ModalOverlay::Cheatsheet;
+                    }
+                }
+                CardAction::ToggleFullscreen => {
+                    fullscreen = !fullscreen;
+                    for canvas in canvases.values() {
+                        canvas.window.set_fullscreen(fullscreen);
+                    }
+                    toast = Some((
+                        if fullscreen {
+                            "FULLSCREEN: ON".into()
+                        } else {
+                            "FULLSCREEN: OFF".into()
+                        },
+                        String::new(),
+                        Accent::Blue,
+                        Instant::now(),
+                    ));
+                }
+                CardAction::ToggleInput => {
+                    if !input_allowed {
+                        toast = Some((
+                            "INPUT READ-ONLY".into(),
+                            "Started with --no-input (or local screen without --input)".into(),
+                            Accent::Amber,
+                            Instant::now(),
+                        ));
+                    } else {
+                        input_active = !input_active;
+                        if !input_active {
+                            let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
+                        }
+                        toast = Some((
+                            if input_active {
+                                "INPUT FORWARDING: ON".into()
+                            } else {
+                                "INPUT FORWARDING: PAUSED".into()
+                            },
+                            String::new(),
+                            if input_active {
+                                Accent::Blue
+                            } else {
+                                Accent::Amber
+                            },
+                            Instant::now(),
+                        ));
+                    }
+                }
+            }
+            for canvas in canvases.values_mut() {
+                canvas.overlay_hovered = None;
+                canvas.overlay_pressed = None;
+                canvas.window.set_pointer_hand(false);
+                canvas.dirty = true;
             }
         }
 
@@ -1984,13 +2415,43 @@ fn ui(
                     Upload::Busy => stats.presentation_drops += 1,
                 }
                 upload_time.record(upload_start.elapsed());
-                canvas.dirty |= !matches!(uploaded, Upload::Busy);
+                if !matches!(uploaded, Upload::Busy) {
+                    if first_frame_at.is_none() {
+                        first_frame_at = Some(Instant::now());
+                    }
+                    canvas.dirty = true;
+                }
             }
         }
 
-        // 4. Refresh stall indicator and present dirty canvases.
+        // 4. Refresh timed overlays (hold-cheatsheet, post-first-frame banner, toasts, stall) and present.
         if sources.is_empty() || !matches!(host_status, StreamStatus::Active) {
             last_frame = Instant::now();
+        }
+        let hold_cheatsheet_active = hotkey_state.hold_cheatsheet_active();
+        if hold_cheatsheet_active != hold_cheatsheet_was_active {
+            hold_cheatsheet_was_active = hold_cheatsheet_active;
+            for canvas in canvases.values_mut() {
+                canvas.dirty = true;
+            }
+        }
+        if toast
+            .as_ref()
+            .is_some_and(|(_, _, _, at)| at.elapsed() >= TOAST_DURATION)
+        {
+            toast = None;
+            for canvas in canvases.values_mut() {
+                canvas.dirty = true;
+            }
+        }
+        let post_connect_banner_active = hotkey_state.config.is_enabled()
+            && first_frame_at
+                .is_some_and(|t| t.elapsed() < POST_CONNECT_CHEATSHEET_DURATION);
+        if post_connect_banner_active != post_connect_banner_was_active {
+            post_connect_banner_was_active = post_connect_banner_active;
+            for canvas in canvases.values_mut() {
+                canvas.dirty = true;
+            }
         }
         let stalled_secs = if !sources.is_empty()
             && matches!(host_status, StreamStatus::Active)
@@ -2006,10 +2467,56 @@ fn ui(
                 canvas.dirty = true;
             }
         }
+        let modal_overlay = if hold_cheatsheet_active {
+            Some(OverlaySpec::Cheatsheet {
+                config: hotkey_state.config.clone(),
+                hold_mode: true,
+            })
+        } else {
+            match modal {
+                ModalOverlay::None => None,
+                ModalOverlay::Switcher { selected } => Some(OverlaySpec::Switcher {
+                    monitors: monitors.clone(),
+                    active_selection: active_selection.clone(),
+                    selected_idx: selected,
+                    fullscreen,
+                    input_enabled: input_active,
+                }),
+                ModalOverlay::Cheatsheet => Some(OverlaySpec::Cheatsheet {
+                    config: hotkey_state.config.clone(),
+                    hold_mode: false,
+                }),
+            }
+        };
+        let top_banner = if let Some((ref title, ref sub, accent, _)) = toast {
+            Some(OverlaySpec::TopBanner {
+                title: title.clone(),
+                lines: if sub.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![sub.clone()]
+                },
+                accent,
+            })
+        } else if post_connect_banner_active {
+            Some(OverlaySpec::TopBanner {
+                title: format!("HOTKEYS ({})", hotkey_state.config.style.label()),
+                lines: hotkey_state.config.compact_cheatsheet_lines(),
+                accent: Accent::Blue,
+            })
+        } else {
+            None
+        };
         for canvas in canvases.values_mut() {
             if canvas.dirty {
                 let present_start = Instant::now();
-                canvas.draw(&host_status, stalled_secs);
+                canvas.draw(
+                    &host_status,
+                    stalled_secs,
+                    modal_overlay.clone(),
+                    top_banner.clone(),
+                    &hotkey_state.config,
+                );
                 present_time.record(present_start.elapsed());
                 stats.rendered += 1;
             }
@@ -2029,7 +2536,7 @@ fn ui(
         if already_pending {
             continue;
         }
-        let timeout_ms = if let Some(limit) = duration {
+        let mut timeout_ms = if let Some(limit) = duration {
             let limit_dur = Duration::from_secs(limit);
             let remaining = limit_dur.saturating_sub(start.elapsed());
             if remaining.is_zero() {
@@ -2039,6 +2546,9 @@ fn ui(
         } else {
             25
         };
+        if let Some(hold_rem) = hotkey_state.next_hold_deadline() {
+            timeout_ms = timeout_ms.min(hold_rem.as_millis().max(1) as i32);
+        }
         pollfds.clear();
         pollfds.push(libc::pollfd {
             fd: wake.raw(),
@@ -2085,6 +2595,110 @@ fn ui(
     stats.present_timing = present_time.summary();
     stats.active_sources = sources.len();
     Ok(stats)
+}
+
+fn hotkey_to_card_action(
+    action: HotkeyAction,
+    monitors: &[Source],
+    active_selection: &Selection,
+    toast: &mut Option<(String, String, Accent, Instant)>,
+) -> Option<CardAction> {
+    match action {
+        HotkeyAction::SwitchMonitor(index) => {
+            if let Some(m) = monitors.get(index) {
+                Some(CardAction::SwitchSelection(Selection::Screen(
+                    m.title.clone(),
+                )))
+            } else {
+                *toast = Some((
+                    format!("MONITOR {} UNAVAILABLE", index + 1),
+                    format!("Host reports {} connected monitor(s)", monitors.len()),
+                    Accent::Amber,
+                    Instant::now(),
+                ));
+                None
+            }
+        }
+        HotkeyAction::SwitchLayout => Some(CardAction::SwitchSelection(Selection::Layout)),
+        HotkeyAction::CycleMonitor(delta) => {
+            if monitors.is_empty() {
+                *toast = Some((
+                    "NO MONITORS AVAILABLE".into(),
+                    "Host reported no RandR monitors".into(),
+                    Accent::Amber,
+                    Instant::now(),
+                ));
+                return None;
+            }
+            let current = match active_selection {
+                Selection::Screen(name) => monitors.iter().position(|m| m.title == *name),
+                _ => None,
+            };
+            let next = match current {
+                Some(idx) => {
+                    let len = monitors.len() as isize;
+                    ((idx as isize + delta as isize).rem_euclid(len)) as usize
+                }
+                None => {
+                    if delta < 0 {
+                        monitors.len() - 1
+                    } else {
+                        0
+                    }
+                }
+            };
+            Some(CardAction::SwitchSelection(Selection::Screen(
+                monitors[next].title.clone(),
+            )))
+        }
+        HotkeyAction::ToggleSwitcher => Some(CardAction::ToggleSwitcher),
+        HotkeyAction::ToggleCheatsheet => Some(CardAction::ToggleCheatsheet),
+        HotkeyAction::ToggleFullscreen => Some(CardAction::ToggleFullscreen),
+        HotkeyAction::ToggleInput => Some(CardAction::ToggleInput),
+        HotkeyAction::Quit => Some(CardAction::CloseViewer),
+    }
+}
+
+fn selection_toast(selection: &Selection, monitors: &[Source]) -> (String, String, Accent, Instant) {
+    match selection {
+        Selection::Screen(name) => {
+            if let Some((i, m)) = monitors.iter().enumerate().find(|(_, m)| m.title == *name) {
+                (
+                    format!("DISPLAY: {}  [{}/{}]", m.title, i + 1, monitors.len()),
+                    format!("{}x{} at ({}, {})", m.width, m.height, m.x, m.y),
+                    Accent::Blue,
+                    Instant::now(),
+                )
+            } else {
+                (
+                    format!("DISPLAY: {name}"),
+                    String::new(),
+                    Accent::Blue,
+                    Instant::now(),
+                )
+            }
+        }
+        Selection::Layout => {
+            let sub = if !monitors.is_empty() {
+                format!("All {} monitors", monitors.len())
+            } else {
+                "Full X11 desktop layout".into()
+            };
+            ("FULL LAYOUT".into(), sub, Accent::Blue, Instant::now())
+        }
+        Selection::Window(id) => (
+            format!("WINDOW 0x{id:x}"),
+            String::new(),
+            Accent::Blue,
+            Instant::now(),
+        ),
+        Selection::App(app) => (
+            format!("APP: {app}"),
+            String::new(),
+            Accent::Blue,
+            Instant::now(),
+        ),
+    }
 }
 
 #[cfg(test)]

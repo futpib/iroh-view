@@ -59,12 +59,31 @@ impl VideoCodec {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EncodeQuality {
+    Fast,
+    #[default]
+    Balanced,
+    High,
+}
+
+impl EncodeQuality {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "fast" => Self::Fast,
+            "high" => Self::High,
+            _ => Self::Balanced,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EncodeOptions {
     pub bit10: bool,
     pub hdr: bool,
     pub yuv444: bool,
     pub intra_refresh: bool,
+    pub quality: EncodeQuality,
 }
 
 impl EncodeOptions {
@@ -218,7 +237,7 @@ impl VaapiConverter {
             SurfaceFormat::P010 => "p010",
             SurfaceFormat::Yuv444p => "yuv444p",
         };
-        let out_matrix = if hdr { "bt2020nc" } else { "smpte170m" };
+        let out_matrix = if hdr { "bt2020nc" } else { "bt709" };
         let filter_desc =
             format!("scale_vaapi=format={out_fmt}:mode=fast:out_color_matrix={out_matrix}:out_range=limited");
         graph.output("in", 0)?.input("out", 0)?.parse(&filter_desc)?;
@@ -460,7 +479,7 @@ impl Preparer {
                 cuda_frame.set_color_space(if self.hdr {
                     ff::color::Space::BT2020NCL
                 } else {
-                    ff::color::Space::SMPTE170M
+                    ff::color::Space::BT709
                 });
                 cuda_frame.set_color_range(ff::color::Range::MPEG);
                 Ok(PreparedFrame {
@@ -546,7 +565,7 @@ impl Preparer {
             let t0 = std::time::Instant::now();
             let mut output = frame::Video::empty();
             scaler.run(&input, &mut output)?;
-            output.set_color_space(ff::color::Space::SMPTE170M);
+            output.set_color_space(ff::color::Space::BT709);
             output.set_color_range(ff::color::Range::MPEG);
             input = output;
             convert_dur = Some(t0.elapsed());
@@ -600,6 +619,35 @@ pub struct Encoder {
     pub receive: crate::metrics::Samples,
 }
 
+fn auto_candidates(
+    width: u32,
+    height: u32,
+    prefer_nvenc: bool,
+    opts: EncodeOptions,
+) -> Vec<&'static str> {
+    let w = width & !1;
+    let h = height & !1;
+    if opts.bit10 || opts.hdr || opts.yuv444 {
+        if prefer_nvenc {
+            vec!["hevc_nvenc", "hevc_vaapi", "av1_nvenc", "av1_vaapi"]
+        } else {
+            vec!["hevc_vaapi", "hevc_nvenc", "av1_vaapi", "av1_nvenc"]
+        }
+    } else if w > 4096 || h > 4096 {
+        // Hardware H.264 encoders/decoders (NVENC/VAAPI/QSV) max out at 4096x4096;
+        // HEVC/AV1 hardware codecs support up to 8192x8192 (e.g. dual-4K 7680x2160 layouts).
+        if prefer_nvenc {
+            vec!["hevc_nvenc", "av1_nvenc", "hevc_vaapi", "av1_vaapi", "libx264"]
+        } else {
+            vec!["hevc_vaapi", "av1_vaapi", "hevc_nvenc", "av1_nvenc", "libx264"]
+        }
+    } else if prefer_nvenc {
+        vec!["h264_nvenc", "h264_vaapi", "libx264"]
+    } else {
+        vec!["h264_vaapi", "h264_nvenc", "libx264"]
+    }
+}
+
 impl Encoder {
     #[cfg(test)]
     pub fn new(
@@ -633,19 +681,7 @@ impl Encoder {
         let prefer_nvenc = std::env::var("IROH_VIEW_PREFER_NVENC").as_deref() == Ok("1")
             || crate::capture_gpu::x11_drm_vendor() == Some(0x10de);
         let candidates: Vec<&str> = match choice {
-            "auto" => {
-                if opts.bit10 || opts.hdr || opts.yuv444 {
-                    if prefer_nvenc {
-                        vec!["hevc_nvenc", "hevc_vaapi", "av1_nvenc", "av1_vaapi"]
-                    } else {
-                        vec!["hevc_vaapi", "hevc_nvenc", "av1_vaapi", "av1_nvenc"]
-                    }
-                } else if prefer_nvenc {
-                    vec!["h264_nvenc", "h264_vaapi", "libx264"]
-                } else {
-                    vec!["h264_vaapi", "h264_nvenc", "libx264"]
-                }
-            }
+            "auto" => auto_candidates(width, height, prefer_nvenc, opts),
             "hevc" => {
                 if prefer_nvenc {
                     vec!["hevc_nvenc", "hevc_vaapi"]
@@ -846,19 +882,20 @@ impl Encoder {
             (*ctx).thread_count = 1;
             (*ctx).flags |= (ff::ffi::AV_CODEC_FLAG_LOW_DELAY
                 | ff::ffi::AV_CODEC_FLAG_CLOSED_GOP) as i32;
-            (*ctx).flags2 |= ff::ffi::AV_CODEC_FLAG2_FAST;
             if opts.hdr {
                 (*ctx).color_primaries = ff::ffi::AVColorPrimaries::AVCOL_PRI_BT2020;
                 (*ctx).color_trc = ff::ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084;
                 (*ctx).colorspace = ff::ffi::AVColorSpace::AVCOL_SPC_BT2020_NCL;
                 (*ctx).color_range = ff::ffi::AVColorRange::AVCOL_RANGE_MPEG;
             } else {
-                (*ctx).colorspace = ff::ffi::AVColorSpace::AVCOL_SPC_SMPTE170M;
+                (*ctx).color_primaries = ff::ffi::AVColorPrimaries::AVCOL_PRI_BT709;
+                (*ctx).color_trc = ff::ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+                (*ctx).colorspace = ff::ffi::AVColorSpace::AVCOL_SPC_BT709;
                 (*ctx).color_range = ff::ffi::AVColorRange::AVCOL_RANGE_MPEG;
             }
 
             if is_vaapi_encoder(name) || is_qsv_encoder(name) {
-                let (dev_path, vendor, rc_mode, max_slices) = vaapi_cfg.unwrap_or((
+                let (dev_path, vendor, rc_mode, _max_slices) = vaapi_cfg.unwrap_or((
                     None,
                     VaapiVendor::Other,
                     if qp.is_some() { "CQP" } else { "CBR" },
@@ -866,7 +903,12 @@ impl Encoder {
                 ));
                 if is_qsv_encoder(name) {
                     encoder.set_format(Pixel::QSV);
-                    options.set("preset", "veryfast");
+                    let qsv_preset = match opts.quality {
+                        EncodeQuality::Fast => "veryfast",
+                        EncodeQuality::Balanced => "veryfast",
+                        EncodeQuality::High => "fast",
+                    };
+                    options.set("preset", qsv_preset);
                     options.set("async_depth", "1");
                     options.set("low_power", "0");
                     options.set("extbrc", if qp.is_some() { "0" } else { "1" });
@@ -903,20 +945,17 @@ impl Encoder {
                         } else if opts.bit10 || opts.hdr {
                             options.set("profile", "main10");
                         }
-                    }
-                    if name == "h264_vaapi"
-                        && u64::from(width) * u64::from(height) >= 1920 * 1080
-                        && max_slices >= 4
-                    {
-                        (*ctx).slices = 4;
+                    } else if vcodec == VideoCodec::H264 && !opts.yuv444 {
+                        options.set("profile", "high");
                     }
                     if qp.is_none() {
                         let bps = i64::from(bitrate) * 1000;
                         (*ctx).rc_max_rate = bps;
                         if vendor == VaapiVendor::Intel || vcodec == VideoCodec::Av1 {
-                            // Intel VAAPI and AV1 use single-frame VBV to cap bursts without CBR filler.
-                            let vbv = (bps / i64::from(fps.max(1))).clamp(16_384, i32::MAX as i64)
-                                as i32;
+                            // 100 ms VBV window (zero frame delay) gives 4K keyframes & scene cuts
+                            // full quality while capping sustained bursts cleanly.
+                            let vbv = (bps / 10).max(bps / i64::from(fps.max(1)) * 2)
+                                .clamp(32_768, i32::MAX as i64) as i32;
                             (*ctx).rc_buffer_size = vbv;
                             (*ctx).rc_initial_buffer_occupancy = vbv;
                         } else {
@@ -994,19 +1033,31 @@ impl Encoder {
                     vaapi_upload_pool = Some(FramePool(upload_ref));
                 }
             } else if is_nvenc_encoder(name) {
-                options.set("preset", "p1");
+                let (nv_preset, nv_multipass, nv_aq, vbv_ms) = match opts.quality {
+                    EncodeQuality::Fast => ("p1", "disabled", "0", 17i64),
+                    // Match Sunshine's default: quarter-res two-pass for full bitrate accuracy &
+                    // motion vectors without extra CUDA-core AQ contention (opt-in via --quality high).
+                    EncodeQuality::Balanced => (
+                        if vcodec == VideoCodec::H264 { "p2" } else { "p1" },
+                        "qres",
+                        "0",
+                        100i64,
+                    ),
+                    EncodeQuality::High => ("p4", "qres", "1", 100i64),
+                };
+                options.set("preset", nv_preset);
                 options.set("tune", "ull");
                 options.set("delay", "0");
                 options.set("surfaces", "1");
                 options.set("zerolatency", "1");
                 options.set("rc-lookahead", "0");
                 options.set("forced-idr", "1");
-                options.set("spatial-aq", "0");
-                options.set("multipass", "disabled");
+                options.set("spatial-aq", nv_aq);
+                options.set("multipass", nv_multipass);
                 options.set("b_ref_mode", "disabled");
                 options.set("rc", if qp.is_some() { "constqp" } else { "cbr" });
                 if vcodec != VideoCodec::Av1 {
-                    options.set("dpb_size", "1");
+                    options.set("dpb_size", "4");
                     if opts.intra_refresh {
                         options.set("intra-refresh", "1");
                         options.set("single-slice-intra-refresh", "1");
@@ -1020,20 +1071,17 @@ impl Encoder {
                     } else if opts.bit10 || opts.hdr {
                         options.set("profile", "main10");
                     }
-                } else if vcodec == VideoCodec::H264 && opts.yuv444 {
-                    options.set("profile", "high444p");
-                }
-                // 4 slices speeds up 1080p/4K H.264 NVENC by ~17% at identical CABAC quality.
-                if name == "h264_nvenc"
-                    && !opts.intra_refresh
-                    && u64::from(width) * u64::from(height) >= 1920 * 1080
-                {
-                    options.set("slices", "4");
+                } else if vcodec == VideoCodec::H264 {
+                    options.set("profile", if opts.yuv444 { "high444p" } else { "high" });
                 }
                 if qp.is_none() {
                     let bps = i64::from(bitrate) * 1000;
                     (*ctx).rc_max_rate = bps;
-                    let vbv = (bps / i64::from(fps.max(1))).clamp(16_384, i32::MAX as i64) as i32;
+                    // 100 ms VBV window (6 frames at 60 fps, zero frame buffering) prevents NVENC
+                    // ULL CBR from starving 4K IDR keyframes and undershooting target bitrate.
+                    let vbv = (bps * vbv_ms / 1000)
+                        .max(bps / i64::from(fps.max(1)))
+                        .clamp(16_384, i32::MAX as i64) as i32;
                     (*ctx).rc_buffer_size = vbv;
                     (*ctx).rc_initial_buffer_occupancy = vbv;
                 }
@@ -1080,12 +1128,22 @@ impl Encoder {
                 }
             } else {
                 encoder.set_format(target_sw_pixel);
-                options.set("preset", "ultrafast");
+                // Slice threading keeps 0-frame latency while scaling software fallback across cores.
+                (*ctx).thread_type = ff::ffi::FF_THREAD_SLICE as i32;
+                (*ctx).thread_count = std::thread::available_parallelism()
+                    .map(|n| n.get().min(8) as i32)
+                    .unwrap_or(1);
+                let x264_preset = match opts.quality {
+                    EncodeQuality::Fast => "ultrafast",
+                    EncodeQuality::Balanced => "superfast",
+                    EncodeQuality::High => "veryfast",
+                };
+                options.set("preset", x264_preset);
                 options.set("tune", "zerolatency");
                 let x264_params = if opts.intra_refresh {
-                    "repeat-headers=1:scenecut=0:sync-lookahead=0:intra-refresh=1"
+                    "repeat-headers=1:scenecut=0:sync-lookahead=0:sliced-threads=1:intra-refresh=1"
                 } else {
-                    "repeat-headers=1:scenecut=0:sync-lookahead=0"
+                    "repeat-headers=1:scenecut=0:sync-lookahead=0:sliced-threads=1"
                 };
                 options.set("x264-params", x264_params);
                 if qp.is_none() {
@@ -1105,15 +1163,29 @@ impl Encoder {
         let scaler = if is_nvenc_encoder(name) && encoder.format() == Pixel::BGRA {
             None
         } else {
-            Some(Scaler::get(
+            let mut s = Scaler::get(
                 Pixel::BGRA,
                 width,
                 height,
                 target_sw_pixel,
                 width,
                 height,
-                Flags::FAST_BILINEAR,
-            )?)
+                Flags::BILINEAR,
+            )?;
+            unsafe {
+                let cs = ff::ffi::sws_getCoefficients(ff::ffi::SWS_CS_ITU709 as i32);
+                ff::ffi::sws_setColorspaceDetails(
+                    s.as_mut_ptr(),
+                    cs,
+                    1, // full-range RGB input
+                    cs,
+                    0, // limited-range BT.709 YUV output
+                    0,
+                    1 << 16,
+                    1 << 16,
+                );
+            }
+            Some(s)
         };
         let encoder_format = encoder.format();
         let preparer = Preparer {
@@ -1442,12 +1514,36 @@ impl Decoder {
                 Pixel::RGBA,
                 shape.1,
                 shape.2,
-                Flags::FAST_BILINEAR,
+                Flags::BILINEAR,
             )?);
             self.rgba_shape = shape;
         }
+        let scaler = self.rgba_scaler.as_mut().unwrap();
+        unsafe {
+            let spc = (*input.as_ptr()).colorspace;
+            let cs_id = match spc {
+                ff::ffi::AVColorSpace::AVCOL_SPC_BT2020_NCL
+                | ff::ffi::AVColorSpace::AVCOL_SPC_BT2020_CL => ff::ffi::SWS_CS_BT2020 as i32,
+                ff::ffi::AVColorSpace::AVCOL_SPC_SMPTE170M
+                | ff::ffi::AVColorSpace::AVCOL_SPC_BT470BG => ff::ffi::SWS_CS_ITU601 as i32,
+                _ => ff::ffi::SWS_CS_ITU709 as i32,
+            };
+            let full =
+                i32::from((*input.as_ptr()).color_range == ff::ffi::AVColorRange::AVCOL_RANGE_JPEG);
+            let cs = ff::ffi::sws_getCoefficients(cs_id);
+            ff::ffi::sws_setColorspaceDetails(
+                scaler.as_mut_ptr(),
+                cs,
+                full,
+                cs,
+                1,
+                0,
+                1 << 16,
+                1 << 16,
+            );
+        }
         let mut rgba = frame::Video::empty();
-        self.rgba_scaler.as_mut().unwrap().run(input, &mut rgba)?;
+        scaler.run(input, &mut rgba)?;
         Ok(rgba)
     }
 }
@@ -1569,12 +1665,14 @@ mod tests {
                 hdr: false,
                 yuv444: false,
                 intra_refresh: true,
+                quality: EncodeQuality::Balanced,
             },
             EncodeOptions {
                 bit10: false,
                 hdr: false,
                 yuv444: true,
                 intra_refresh: false,
+                quality: EncodeQuality::Balanced,
             },
         ] {
             let mut encoder =
@@ -1629,6 +1727,7 @@ mod tests {
             hdr: false,
             yuv444: false,
             intra_refresh: false,
+            quality: EncodeQuality::Balanced,
         };
         let mut encoder =
             Encoder::new_with_options(w, h, 60, 4000, "hevc_vaapi", None, opts).unwrap();
@@ -1663,6 +1762,95 @@ mod tests {
                 "hevc_vaapi 10-bit top mismatch: {top:?}"
             );
         }
+    }
+
+    #[test]
+    fn auto_encoder_prefers_hevc_or_av1_above_4096px() {
+        let opts = EncodeOptions::default();
+        assert_eq!(
+            auto_candidates(3840, 2160, true, opts),
+            vec!["h264_nvenc", "h264_vaapi", "libx264"]
+        );
+        assert_eq!(
+            auto_candidates(7680, 2160, true, opts),
+            vec!["hevc_nvenc", "av1_nvenc", "hevc_vaapi", "av1_vaapi", "libx264"]
+        );
+        assert_eq!(
+            auto_candidates(7680, 2160, false, opts),
+            vec!["hevc_vaapi", "av1_vaapi", "hevc_nvenc", "av1_nvenc", "libx264"]
+        );
+    }
+
+    #[test]
+    fn ultrawide_7680x2160_software_encode_and_decode_round_trip() {
+        ff::init().unwrap();
+        let (w, h) = (7680u32, 2160u32);
+        let mut encoder = Encoder::new(w, h, 60, 12_000, "libx264", None).unwrap();
+        let mut decoder = Decoder::new_with(VideoCodec::H264, DecodePreference::Auto).unwrap();
+        let mut frame = frame::Video::new(Pixel::BGRA, w, h);
+        let stride = frame.stride(0);
+        for row in 0..h as usize {
+            let color = if row < (h / 2) as usize {
+                [20u8, 40, 210, 255]
+            } else {
+                [210u8, 100, 20, 255]
+            };
+            let row_slice = &mut frame.data_mut(0)[row * stride..row * stride + w as usize * 4];
+            for p in row_slice.as_chunks_mut::<4>().0 {
+                p.copy_from_slice(&color);
+            }
+        }
+        let packets = encoder.encode(frame, true).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].0, "first 7680x2160 packet must be a keyframe");
+        let decoded = decoder.decode(&packets[0].1).unwrap().unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (w, h));
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA GPU with HEVC NVENC/NVDEC"]
+    fn ultrawide_7680x2160_auto_uses_hevc_hardware() {
+        ff::init().unwrap();
+        let (w, h) = (7680u32, 2160u32);
+        let mut encoder = Encoder::new_with_options(
+            w,
+            h,
+            60,
+            12_000,
+            "auto",
+            None,
+            EncodeOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            encoder.name == "hevc_nvenc"
+                || encoder.name == "hevc_vaapi"
+                || encoder.name == "av1_nvenc"
+                || encoder.name == "av1_vaapi",
+            "expected HEVC/AV1 hardware encoder for 7680x2160, got {}",
+            encoder.name
+        );
+        let vcodec = VideoCodec::from_encoder_name(&encoder.name);
+        let mut decoder = Decoder::new_with(vcodec, DecodePreference::Cuda).unwrap();
+        let mut frame = frame::Video::new(Pixel::BGRA, w, h);
+        let stride = frame.stride(0);
+        for row in 0..h as usize {
+            let color = if row < (h / 2) as usize {
+                [20u8, 40, 210, 255]
+            } else {
+                [210u8, 100, 20, 255]
+            };
+            let row_slice = &mut frame.data_mut(0)[row * stride..row * stride + w as usize * 4];
+            for p in row_slice.as_chunks_mut::<4>().0 {
+                p.copy_from_slice(&color);
+            }
+        }
+        let packets = encoder.encode(frame, true).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].0);
+        let decoded = decoder.decode(&packets[0].1).unwrap().unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (w, h));
+        assert!(decoder.name.contains("CUDA"), "got {}", decoder.name);
     }
 
     #[test]

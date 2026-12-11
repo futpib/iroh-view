@@ -1,6 +1,6 @@
 use crate::{
     audio,
-    codec::{EncodeOptions, Encoder, PreparedFrame, Preparer},
+    codec::{EncodeOptions, EncodeQuality, Encoder, PreparedFrame, Preparer},
     connection,
     protocol::*,
     x11,
@@ -149,11 +149,12 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
 
 enum Output {
     Control(ServerMessage),
-    Frame(MediaFrame, Instant),
+    Frame(MediaFrame, Instant, Instant),
 }
 
 const MAX_FRAME_AGE: Duration = Duration::from_millis(50);
 const SEND_BUDGET: Duration = Duration::from_millis(20);
+const KEYFRAME_SEND_BUDGET: Duration = Duration::from_millis(100);
 const BURST_PACE_THRESHOLD_BYTES: usize = 65_536;
 const BURST_CHUNK_BYTES: usize = 32_768;
 
@@ -198,9 +199,24 @@ struct Delivery {
 }
 
 impl Delivery {
-    fn deadline(&mut self, frame: &MediaFrame, captured: Instant, now: Instant) -> Option<Instant> {
+    fn deadline(
+        &mut self,
+        frame: &MediaFrame,
+        captured: Instant,
+        enqueued: Instant,
+        now: Instant,
+    ) -> Option<Instant> {
         self.capture_to_send.record(now.duration_since(captured));
-        if now >= captured + MAX_FRAME_AGE {
+        // Initial and recovery keyframes must not be expired just because capture/encode took
+        // longer than MAX_FRAME_AGE (e.g. CPU libx264 at 7680x2160), or the stream livelocks
+        // with a permanently black viewer window.
+        let needs_key = frame.source != 0 && frame.key && (!self.started || self.waiting);
+        if needs_key {
+            return Some(now + KEYFRAME_SEND_BUDGET);
+        }
+        // Expire frames that went stale waiting in the send queue, rather than penalizing
+        // legitimate capture/encode time when no fresher frame is queued.
+        if now >= enqueued + MAX_FRAME_AGE {
             self.expired += 1;
             self.waiting = frame.source != 0;
             return None;
@@ -209,7 +225,7 @@ impl Delivery {
             self.dependent += 1;
             return None;
         }
-        Some((now + SEND_BUDGET).min(captured + MAX_FRAME_AGE))
+        Some((now + SEND_BUDGET).min(enqueued + MAX_FRAME_AGE))
     }
 
     fn request_recovery(&mut self, source: u64, now: Instant) -> bool {
@@ -377,6 +393,7 @@ impl Track {
                     };
                     let total_encode = job.prepare_elapsed + enc_start.elapsed();
                     let mut dropped = false;
+                    let enqueued = Instant::now();
                     for (is_key, data) in packets {
                         let seq = sequence.fetch_add(1, Ordering::Relaxed) + 1;
                         let frame = MediaFrame {
@@ -385,7 +402,10 @@ impl Track {
                             key: is_key,
                             data,
                         };
-                        if tx.try_send(Output::Frame(frame, job.capture_start)).is_err() {
+                        if tx
+                            .try_send(Output::Frame(frame, job.capture_start, enqueued))
+                            .is_err()
+                        {
                             key_w.store(true, Ordering::Release);
                             dropped = true;
                         }
@@ -574,6 +594,7 @@ fn capture(
                             hdr: request.hdr,
                             yuv444: request.yuv444,
                             intra_refresh: request.intra_refresh,
+                            quality: EncodeQuality::parse(&request.quality),
                         },
                         &request.capture,
                         seq,
@@ -634,6 +655,7 @@ fn capture(
                                 hdr: request.hdr,
                                 yuv444: request.yuv444,
                                 intra_refresh: request.intra_refresh,
+                                quality: EncodeQuality::parse(&request.quality),
                             },
                             &request.capture,
                             seq,
@@ -858,7 +880,7 @@ async fn serve(conn: Connection) -> Result<()> {
                     while !stop.load(Ordering::Relaxed) {
                         let captured = Instant::now();
                         let frame = audio.frame()?;
-                        let _ = tx.try_send(Output::Frame(frame, captured));
+                        let _ = tx.try_send(Output::Frame(frame, captured, Instant::now()));
                     }
                     Ok(())
                 })();
@@ -983,10 +1005,10 @@ async fn serve(conn: Connection) -> Result<()> {
                         }
                         write_message(&mut send, &message).await?;
                     }
-                    Output::Frame(frame, captured) => {
+                    Output::Frame(frame, captured, enqueued) => {
                         let state = delivery.entry(frame.source).or_default();
                         let now = Instant::now();
-                        let Some(deadline) = state.deadline(&frame, captured, now) else {
+                        let Some(deadline) = state.deadline(&frame, captured, enqueued, now) else {
                             if state.request_recovery(frame.source, now) {
                                 let _ = commands.try_send(CaptureCommand::Keyframe(frame.source));
                             }
@@ -1088,6 +1110,7 @@ mod tests {
     fn stale_frames_do_not_receive_a_new_send_budget() {
         let captured = Instant::now();
         let mut state = Delivery::default();
+        state.started = true;
         let mut frame = MediaFrame {
             source: 1,
             sequence: 1,
@@ -1095,20 +1118,58 @@ mod tests {
             data: vec![1],
         };
         assert_eq!(
-            state.deadline(&frame, captured, captured + Duration::from_millis(40)),
+            state.deadline(&frame, captured, captured, captured + Duration::from_millis(40)),
             Some(captured + MAX_FRAME_AGE)
         );
         let now = captured + MAX_FRAME_AGE;
-        assert!(state.deadline(&frame, captured, now).is_none());
+        assert!(state.deadline(&frame, captured, captured, now).is_none());
         assert!(state.request_recovery(1, now));
         assert!(!state.request_recovery(1, now));
-        assert!(state.deadline(&frame, now, now).is_none());
+        assert!(state.deadline(&frame, now, now, now).is_none());
         frame.key = true;
-        assert!(state.deadline(&frame, now, now).is_some());
+        assert!(state.deadline(&frame, now, now, now).is_some());
         state.delivered(true);
         frame.key = false;
-        assert!(state.deadline(&frame, now, now).is_some());
+        assert!(state.deadline(&frame, now, now, now).is_some());
         assert_eq!((state.expired, state.dependent), (1, 1));
+    }
+
+    #[test]
+    fn slow_encode_does_not_expire_freshly_enqueued_frames() {
+        let captured = Instant::now();
+        let enqueued = captured + Duration::from_millis(120);
+        let now = enqueued + Duration::from_millis(1);
+        let mut state = Delivery::default();
+        let key = MediaFrame {
+            source: 1,
+            sequence: 1,
+            key: true,
+            data: vec![1],
+        };
+        assert_eq!(
+            state.deadline(&key, captured, enqueued, now),
+            Some(now + KEYFRAME_SEND_BUDGET)
+        );
+        state.delivered(true);
+        state.started = true;
+        let pframe = MediaFrame {
+            source: 1,
+            sequence: 2,
+            key: false,
+            data: vec![2],
+        };
+        assert_eq!(
+            state.deadline(&pframe, captured, enqueued, now),
+            Some(now + SEND_BUDGET)
+        );
+        // Even an older recovery keyframe is never dropped while waiting to start/recover.
+        state.waiting = true;
+        let late = enqueued + MAX_FRAME_AGE + Duration::from_millis(50);
+        assert_eq!(
+            state.deadline(&key, captured, enqueued, late),
+            Some(late + KEYFRAME_SEND_BUDGET)
+        );
+        assert_eq!(state.expired, 0);
     }
 
     #[test]
@@ -1122,9 +1183,9 @@ mod tests {
             key: true,
             data: vec![1],
         };
-        assert!(state.deadline(&frame, captured, now).is_none());
+        assert!(state.deadline(&frame, captured, captured, now).is_none());
         assert!(!state.request_recovery(0, now));
-        assert!(state.deadline(&frame, now, now).is_some());
+        assert!(state.deadline(&frame, now, now, now).is_some());
     }
 
     #[test]

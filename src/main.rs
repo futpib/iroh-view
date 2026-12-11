@@ -94,6 +94,9 @@ enum Command {
         /// Capture backend: auto, x11, kms, or pipewire.
         #[arg(long, default_value = "auto")]
         capture: String,
+        /// Encoder speed/quality tradeoff: fast, balanced (default), or high.
+        #[arg(long, default_value = "balanced")]
+        quality: String,
         #[arg(long)]
         audio: bool,
         /// Forward keyboard and pointer input. Disabled by default for local mirroring.
@@ -174,6 +177,7 @@ async fn run(command: Command) -> Result<()> {
             yuv444,
             intra_refresh,
             capture,
+            quality,
             audio,
             input,
             duration,
@@ -211,6 +215,7 @@ async fn run(command: Command) -> Result<()> {
                 yuv444,
                 intra_refresh,
                 capture,
+                quality,
             };
             request.validate()?;
             let peer = connection::connect(&target).await?;

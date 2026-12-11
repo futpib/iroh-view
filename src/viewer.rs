@@ -147,7 +147,7 @@ impl SwNv12Converter {
                 Pixel::NV12,
                 shape.1,
                 shape.2,
-                Flags::FAST_BILINEAR,
+                Flags::BILINEAR,
             )?);
             self.shape = shape;
         }
@@ -167,7 +167,10 @@ fn color_params(frame: &frame::Video) -> ([f32; 9], [f32; 3], bool) {
             ffmpeg_next::ffi::AVColorSpace::AVCOL_SPC_BT2020_NCL
                 | ffmpeg_next::ffi::AVColorSpace::AVCOL_SPC_BT2020_CL
         );
-        let bt709 = spc == ffmpeg_next::ffi::AVColorSpace::AVCOL_SPC_BT709;
+        // Default HD/4K streams with unspecified VUI matrix to BT.709 (Rec.709).
+        let bt709 = spc == ffmpeg_next::ffi::AVColorSpace::AVCOL_SPC_BT709
+            || (spc == ffmpeg_next::ffi::AVColorSpace::AVCOL_SPC_UNSPECIFIED
+                && (*ptr).width >= 1280);
         let is_hdr =
             (*ptr).color_trc == ffmpeg_next::ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084;
         let (y, rv, gu, gv, bu) = if bt2020 {
@@ -1131,6 +1134,7 @@ fn decode_worker(
                 source_codecs.insert(source, codec);
                 if tracks.get(&source).is_some_and(|t| t.codec != codec) {
                     tracks.remove(&source);
+                    let _ = commands.try_send(ClientMessage::Keyframe(source));
                 }
             }
             DecodeEvent::Loss(source) => {

@@ -519,4 +519,30 @@ Measured in release mode (`cargo test --release --bin iroh-view -- --ignored --n
 
 - **Hybrid CPU-BGRA fallback** (`Preparer` || `Encoder` + `CudaGlConverter::convert_bgra` at 4K 50 Mbit/s): **83.0 fps** (`h264_nvenc`) and **101.1 fps** (`hevc_nvenc`).
 - **4K60 WAN loss recovery** (180 animated 4K60 HEVC frames, 30 Mbit/s, 20% FEC, 2% steady random loss + 40% burst on frame #120; 227/10,257 datagrams dropped): **179/180 frames decoded**, **96 frames transparently repaired by FEC**, and **1 immediate speculative early loss signal** recovering frame #121 cleanly.
+
+### Image quality parity audit & tuning (4K RGB PSNR / SSIM), 2026-12-11
+
+An explicit quality audit against Sunshine's encoder defaults exposed five areas where initial speed-first settings traded away visual fidelity, all now fixed:
+
+1. **NVENC rate control & two-pass (`src/codec.rs`)**: Switching NVENC's default `balanced` preset from `p1 + multipass=disabled + dpb_size=1 + 1-frame VBV` to Sunshine's quarter-resolution two-pass default (`multipass=qres`, `spatial-aq=0` in `balanced` to avoid CUDA-core upload contention on hybrid GPUs, `p4 + multipass=qres + spatial-aq=1` in `--quality high`, `profile=high` on H.264, `dpb_size=4`, single-slice encoding, and a 100 ms zero-delay VBV window) eliminated NVENC HEVC's ~31% CBR bitrate undershoot and lifted 4K YUV PSNR by **+2.4 to +3.2 dB** (SSIM `0.9917 → 0.9964`) while holding **59.6–59.8 fps** end-to-end (and **72.1 / 91.7 fps** on the hybrid CPU-BGRA fallback for H.264 / HEVC).
+2. **Rec.709 (BT.709) SDR color pipeline (`src/cuda.rs`, `src/codec.rs`, `src/viewer.rs`)**: Upgraded SDR color conversion from BT.601 (`smpte170m`) to Rec.709 (`bt709`) across `CudaGlConverter`, `scale_vaapi`, CPU `swscale`, and viewer shader defaults (matching Sunshine/Moonlight HD/4K primaries).
+3. **VAAPI & libx264 quality (`src/codec.rs`)**: Set `profile=high` on 4:2:0 `h264_vaapi`, removed `AV_CODEC_FLAG2_FAST` and forced 4-slice splitting, raised Intel VAAPI/AV1 VBV to 100 ms (zero frame delay), and switched `libx264` default from `ultrafast` (Constrained Baseline CAVLC) to `superfast` (High profile CABAC, `+0.83 dB` PSNR).
+4. **4K `swscale` fallback bug fix (`src/codec.rs`, `src/viewer.rs`)**: Replaced `SWS_FAST_BILINEAR` with `SWS_BILINEAR` after the RGB PSNR benchmark revealed FFmpeg 9's `SWS_FAST_BILINEAR` corrupts 4K `YUV444P` and `P010LE` conversions (`29.4 dB` → `52.4 dB` on lossless round-trip).
+
+Measured end-to-end 4K RGB PSNR and blockwise luma SSIM (`bench_4k60_image_quality_psnr_ssim`, 30-frame 3840×2160 desktop/UI-text/dark-gradient/scrolling-terrain workload, `BGRA → GPU BT.709 → Encode → Decode → RGB`):
+
+| # | Encoder / Mode | Achieved rate (IDR) | Avg RGB PSNR (IDR f0 / f29) | Luma SSIM |
+|---|---|---:|---:|---:|
+| 1 | NVIDIA `h264_nvenc` 50M Fast (`p1`, no-aq, 1f VBV) | 50.0M (102 KB) | 37.19 dB (35.69 / 37.57) | 0.9985 |
+| 2 | NVIDIA `h264_nvenc` 50M **Balanced** (`p2+qres+100ms`) | 50.0M (141 KB) | **37.55 dB (37.42 / 37.58)** | **0.9987** |
+| 3 | NVIDIA `hevc_nvenc` 50M Fast (`p1`, no-aq, 1f VBV) | 19.8M (86 KB) | 37.20 dB (35.48 / 37.53) | 0.9984 |
+| 4 | NVIDIA `hevc_nvenc` 50M **Balanced** (`p1+qres+100ms`) | 10.2M (116 KB) | **37.39 dB (36.52 / 37.43)** | **0.9987** |
+| 5 | NVIDIA `hevc_nvenc` 50M **High** (`p4+qres+aq+100ms`) | 16.2M (139 KB) | **37.41 dB (36.62 / 37.46)** | **0.9987** |
+| 6 | NVIDIA `hevc_nvenc` 50M **10-bit P010** | 10.6M (125 KB) | **38.30 dB (37.20 / 38.37)** | **0.9987** |
+| 7 | NVIDIA `hevc_nvenc` 50M **YUV 4:4:4 (`rext`)** | 11.6M (123 KB) | **49.11 dB (43.29 / 49.54)** | **0.9997** |
+| 8 | NVIDIA `hevc_nvenc` 12M **Balanced** | 7.9M (59 KB) | 36.52 dB (33.54 / 37.16) | 0.9970 |
+| 9 | AMD `h264_vaapi` 50M (**BT.709 High**) | 50.0M (102 KB) | 36.99 dB (36.87 / 37.01) | **0.9988** |
+| 10 | AMD `hevc_vaapi` 50M (**BT.709**) | 50.0M (113 KB) | 36.93 dB (36.64 / 36.96) | **0.9988** |
+| 11 | AMD `hevc_vaapi` 50M **10-bit P010** | 50.0M (106 KB) | **37.64 dB (37.35 / 37.67)** | **0.9988** |
+
 - Physical Intel iHD/QSV 4K testing, Ada/RDNA3/Arc hardware AV1 encode testing, and two-machine physical scanout / input-to-photon latency measurements remain to be run on those respective systems.

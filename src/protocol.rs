@@ -61,6 +61,8 @@ pub struct StreamRequest {
     pub intra_refresh: bool,
     #[serde(default)]
     pub capture: String,
+    #[serde(default)]
+    pub quality: String,
 }
 
 impl StreamRequest {
@@ -86,6 +88,10 @@ impl StreamRequest {
         ensure!(
             ["", "auto", "x11", "kms", "pipewire"].contains(&self.capture.as_str()),
             "unsupported capture backend"
+        );
+        ensure!(
+            ["", "fast", "balanced", "high"].contains(&self.quality.as_str()),
+            "unsupported quality preset"
         );
         ensure!(
             [
@@ -634,6 +640,7 @@ mod tests {
                 yuv444: false,
                 intra_refresh: false,
                 capture: String::new(),
+                quality: String::new(),
             };
             req.validate().unwrap();
         }

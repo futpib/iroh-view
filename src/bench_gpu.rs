@@ -1,6 +1,6 @@
 use crate::{
     capture_gpu::GpuFrame,
-    codec::{DecodePreference, Decoder, EncodeOptions, Encoder, VideoCodec},
+    codec::{DecodePreference, Decoder, EncodeOptions, EncodeQuality, Encoder, VideoCodec},
     connection,
     cuda::{self, CudaGlRegistration, SurfaceFormat},
     graphics,
@@ -482,7 +482,7 @@ fn run_4k_benchmark_with_opts(
                     ? vec3(texture(y_tex, uv).r, texture(uv_tex, uv).r, texture(v_tex, uv).r)
                     : vec3(texture(y_tex, uv).r, texture(uv_tex, uv).rg);
                 vec3 c = raw - vec3(16.0/255.0, 128.0/255.0, 128.0/255.0);
-                mat3 m = mat3(1.164383,1.164383,1.164383, 0.0,-0.391762,2.017232, 1.596027,-0.812968,0.0);
+                mat3 m = mat3(1.164383,1.164383,1.164383, 0.0,-0.213249,2.112402, 1.792741,-0.532909,0.0);
                 color = vec4(m * c, 1.0);
             }",
         )?;
@@ -1030,6 +1030,7 @@ fn bench_4k60_10bit_hdr_and_yuv444() {
             hdr: true,
             yuv444: false,
             intra_refresh: false,
+            quality: EncodeQuality::Balanced,
         },
         4,
         58.0,
@@ -1049,6 +1050,7 @@ fn bench_4k60_10bit_hdr_and_yuv444() {
             hdr: false,
             yuv444: true,
             intra_refresh: false,
+            quality: EncodeQuality::Balanced,
         },
         4,
         58.0,
@@ -1068,6 +1070,7 @@ fn bench_4k60_10bit_hdr_and_yuv444() {
             hdr: false,
             yuv444: false,
             intra_refresh: true,
+            quality: EncodeQuality::Balanced,
         },
         4,
         58.0,
@@ -1087,6 +1090,7 @@ fn bench_4k60_10bit_hdr_and_yuv444() {
             hdr: false,
             yuv444: false,
             intra_refresh: false,
+            quality: EncodeQuality::Balanced,
         },
         4,
         58.0,
@@ -1106,6 +1110,7 @@ fn bench_4k60_10bit_hdr_and_yuv444() {
             hdr: false,
             yuv444: false,
             intra_refresh: false,
+            quality: EncodeQuality::Balanced,
         },
         4,
         58.0,
@@ -1415,4 +1420,311 @@ fn bench_4k60_wan_loss_recovery_and_fec() {
         early_signals >= 1,
         "expected speculative early loss signal on the 40% burst frame"
     );
+}
+
+fn rgb_psnr_and_ssim_luma(src_bgra: &[u8], src_stride: usize, dec_rgba: &[u8], dec_stride: usize, w: usize, h: usize) -> (f64, f64) {
+    // Compute exact full-frame RGB PSNR and blockwise (8x8) luma SSIM across all 3840x2160 pixels.
+    let mut sq_err = 0.0f64;
+    let total_rgb = (w * h * 3) as f64;
+    for y in 0..h {
+        let srow = &src_bgra[y * src_stride..y * src_stride + w * 4];
+        let drow = &dec_rgba[y * dec_stride..y * dec_stride + w * 4];
+        for x in 0..w {
+            let si = x * 4;
+            let dr = f64::from(srow[si + 2]) - f64::from(drow[si]);
+            let dg = f64::from(srow[si + 1]) - f64::from(drow[si + 1]);
+            let db = f64::from(srow[si]) - f64::from(drow[si + 2]);
+            sq_err += dr * dr + dg * dg + db * db;
+        }
+    }
+    let mse = (sq_err / total_rgb).max(1e-12);
+    let psnr = 10.0 * (255.0f64 * 255.0 / mse).log10();
+
+    // 8x8 blockwise luma SSIM (step 16x16 for fast exact sampling across the full 4K frame).
+    let c1 = (0.01 * 255.0) * (0.01 * 255.0);
+    let c2 = (0.03 * 255.0) * (0.03 * 255.0);
+    let mut ssim_sum = 0.0f64;
+    let mut blocks = 0u64;
+    for by in (0..h.saturating_sub(8)).step_by(16) {
+        for bx in (0..w.saturating_sub(8)).step_by(16) {
+            let (mut sx, mut sy, mut sx2, mut sy2, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for dy in 0..8 {
+                let srow = &src_bgra[(by + dy) * src_stride..];
+                let drow = &dec_rgba[(by + dy) * dec_stride..];
+                for dx in 0..8 {
+                    let si = (bx + dx) * 4;
+                    let lx = 0.2126 * f64::from(srow[si + 2])
+                        + 0.7152 * f64::from(srow[si + 1])
+                        + 0.0722 * f64::from(srow[si]);
+                    let ly = 0.2126 * f64::from(drow[si])
+                        + 0.7152 * f64::from(drow[si + 1])
+                        + 0.0722 * f64::from(drow[si + 2]);
+                    sx += lx;
+                    sy += ly;
+                    sx2 += lx * lx;
+                    sy2 += ly * ly;
+                    sxy += lx * ly;
+                }
+            }
+            let n = 64.0;
+            let mx = sx / n;
+            let my = sy / n;
+            let vx = (sx2 / n - mx * mx).max(0.0);
+            let vy = (sy2 / n - my * my).max(0.0);
+            let cov = sxy / n - mx * my;
+            ssim_sum += ((2.0 * mx * my + c1) * (2.0 * cov + c2))
+                / ((mx * mx + my * my + c1) * (vx + vy + c2));
+            blocks += 1;
+        }
+    }
+    (psnr, ssim_sum / blocks.max(1) as f64)
+}
+
+#[test]
+#[ignore = "requires AMD VAAPI and NVIDIA NVENC/NVDEC GPUs"]
+fn bench_4k60_image_quality_psnr_ssim() {
+    vaapi::configure_process_env();
+    ffmpeg_next::init().unwrap();
+    ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Error);
+
+    // Build a realistic 30-frame 4K60 desktop + game HUD workload:
+    //  - top-left quadrant: smooth animated gradient + moving window (tests dark-area banding & AQ)
+    //  - top-right quadrant: crisp red/white/blue UI text bars (tests 4:2:0 vs YUV 4:4:4 clarity)
+    //  - bottom half: scrolling 4K detailed pattern (tests motion estimation & VBV rate control)
+    let make_frame = |idx: usize| -> Video {
+        let mut frame = Video::new(Pixel::BGRA, WIDTH, HEIGHT);
+        let stride = frame.stride(0);
+        let shift = idx * 4;
+        for y in 0..HEIGHT as usize {
+            let row = &mut frame.data_mut(0)[y * stride..y * stride + WIDTH as usize * 4];
+            let grad_y = ((y * 255) / HEIGHT as usize) as u8;
+            for x in 0..WIDTH as usize {
+                let grad_x = ((x * 255) / WIDTH as usize) as u8;
+                let (r, g, b) = if y < 1080 && x < 1920 {
+                    // Smooth dark UI gradient + slowly drifting accent card
+                    let in_card = x >= (200 + shift)
+                        && x < (900 + shift)
+                        && y >= 180
+                        && y < 620;
+                    if in_card {
+                        (44 + (grad_x / 6), 54 + (grad_y / 8), 82 + (grad_x / 5))
+                    } else {
+                        (18 + (grad_x / 8), 22 + (grad_y / 8), 32 + ((grad_x + grad_y) / 10))
+                    }
+                } else if y < 1080 {
+                    // Static crisp colored UI text-like glyphs on dark background
+                    let bar_y = (y % 32) < 6;
+                    let bar_x = (x % 48) < 28;
+                    if bar_y && bar_x {
+                        if (x / 240) % 2 == 0 {
+                            (235u8, 235u8, 240u8)
+                        } else {
+                            (225u8, 65u8, 55u8)
+                        }
+                    } else {
+                        (26, 30, 42)
+                    }
+                } else {
+                    // Scrolling 4K textured game-like terrain/grid
+                    let sx = x + shift;
+                    let sy = y + shift / 2;
+                    let cell = ((sx / 64) ^ (sy / 64)) & 1;
+                    let fine = (((sx % 64) == 0) || ((sy % 64) == 0)) as u8;
+                    if fine != 0 {
+                        (180, 190, 200)
+                    } else if cell == 0 {
+                        (38 + (grad_x / 6), 62 + (grad_y / 6), 96)
+                    } else {
+                        (58 + (grad_y / 6), 88, 124 + (grad_x / 6))
+                    }
+                };
+                let o = x * 4;
+                row[o] = b;
+                row[o + 1] = g;
+                row[o + 2] = r;
+                row[o + 3] = 255;
+            }
+        }
+        frame
+    };
+
+    let frames: Vec<Video> = (0..30).map(make_frame).collect();
+    let cases: &[(&str, &str, u32, EncodeOptions, DecodePreference, f64, f64)] = &[
+        (
+            "NVENC H.264 50M Fast     (p1, no-aq, 1f)",
+            "h264_nvenc",
+            50_000,
+            EncodeOptions {
+                quality: EncodeQuality::Fast,
+                ..EncodeOptions::default()
+            },
+            DecodePreference::Cuda,
+            34.0,
+            0.980,
+        ),
+        (
+            "NVENC H.264 50M Balanced (p2+qres+100ms)",
+            "h264_nvenc",
+            50_000,
+            EncodeOptions::default(),
+            DecodePreference::Cuda,
+            36.5,
+            0.992,
+        ),
+        (
+            "NVENC HEVC  50M Fast     (p1, no-aq, 1f)",
+            "hevc_nvenc",
+            50_000,
+            EncodeOptions {
+                quality: EncodeQuality::Fast,
+                ..EncodeOptions::default()
+            },
+            DecodePreference::Cuda,
+            34.0,
+            0.985,
+        ),
+        (
+            "NVENC HEVC  50M Balanced (p1+qres+100ms)",
+            "hevc_nvenc",
+            50_000,
+            EncodeOptions::default(),
+            DecodePreference::Cuda,
+            36.5,
+            0.992,
+        ),
+        (
+            "NVENC HEVC  50M High     (p4+qres+aq+100ms)",
+            "hevc_nvenc",
+            50_000,
+            EncodeOptions {
+                quality: EncodeQuality::High,
+                ..EncodeOptions::default()
+            },
+            DecodePreference::Cuda,
+            36.5,
+            0.992,
+        ),
+        (
+            "NVENC HEVC  50M 10-bit P010",
+            "hevc_nvenc",
+            50_000,
+            EncodeOptions {
+                bit10: true,
+                ..EncodeOptions::default()
+            },
+            DecodePreference::Cuda,
+            36.5,
+            0.992,
+        ),
+        (
+            "NVENC HEVC  50M YUV 4:4:4 (full chroma!)",
+            "hevc_nvenc",
+            50_000,
+            EncodeOptions {
+                yuv444: true,
+                ..EncodeOptions::default()
+            },
+            DecodePreference::Cuda,
+            45.0,
+            0.996,
+        ),
+        (
+            "NVENC HEVC  12M Balanced",
+            "hevc_nvenc",
+            12_000,
+            EncodeOptions::default(),
+            DecodePreference::Cuda,
+            35.0,
+            0.985,
+        ),
+        (
+            "AMD   H.264 50M VAAPI (BT.709 High)",
+            "h264_vaapi",
+            50_000,
+            EncodeOptions::default(),
+            DecodePreference::Vaapi,
+            36.5,
+            0.992,
+        ),
+        (
+            "AMD   HEVC  50M VAAPI (BT.709)",
+            "hevc_vaapi",
+            50_000,
+            EncodeOptions::default(),
+            DecodePreference::Vaapi,
+            36.5,
+            0.992,
+        ),
+        (
+            "AMD   HEVC  50M 10-bit P010 VAAPI",
+            "hevc_vaapi",
+            50_000,
+            EncodeOptions {
+                bit10: true,
+                ..EncodeOptions::default()
+            },
+            DecodePreference::Vaapi,
+            36.5,
+            0.992,
+        ),
+    ];
+
+    eprintln!("\n=== 4K END-TO-END RGB IMAGE QUALITY (30 frames, BGRA -> GPU BT.709 -> Encode -> Decode -> RGB) ===");
+    for &(label, enc_name, bitrate, opts, dec_pref, min_psnr, min_ssim) in cases {
+        let vcodec = VideoCodec::from_encoder_name(enc_name);
+        let mut encoder =
+            Encoder::new_with_options(WIDTH, HEIGHT, FPS, bitrate, enc_name, None, opts).unwrap();
+        let mut decoder = Decoder::new_with(vcodec, dec_pref).unwrap();
+        let mut psnr_sum = 0.0;
+        let mut psnr_min = f64::INFINITY;
+        let mut ssim_sum = 0.0;
+        let mut total_bytes = 0usize;
+        let mut first_psnr = 0.0;
+        let mut last_psnr = 0.0;
+        let mut first_kb = 0.0;
+        for (i, src) in frames.iter().enumerate() {
+            let mut f = Video::empty();
+            unsafe {
+                assert!(ffi::av_frame_ref(f.as_mut_ptr(), src.as_ptr()) >= 0);
+            }
+            let pkts = encoder.encode(f, i == 0).unwrap();
+            assert_eq!(pkts.len(), 1);
+            total_bytes += pkts[0].1.len();
+            let dec = decoder.decode(&pkts[0].1).unwrap().unwrap();
+            let rgba = decoder.rgba(&dec).unwrap();
+            let (psnr, ssim) = rgb_psnr_and_ssim_luma(
+                src.data(0),
+                src.stride(0),
+                rgba.data(0),
+                rgba.stride(0),
+                WIDTH as usize,
+                HEIGHT as usize,
+            );
+            if i == 0 {
+                first_psnr = psnr;
+                first_kb = pkts[0].1.len() as f64 / 1024.0;
+            }
+            if i == frames.len() - 1 {
+                last_psnr = psnr;
+            }
+            psnr_sum += psnr;
+            psnr_min = psnr_min.min(psnr);
+            ssim_sum += ssim;
+        }
+        let n = frames.len() as f64;
+        let avg_psnr = psnr_sum / n;
+        let avg_ssim = ssim_sum / n;
+        let mbps = total_bytes as f64 * 8.0 / (n / f64::from(FPS)) / 1_000_000.0;
+        eprintln!(
+            "{label:44} | {mbps:5.1}M (IDR {first_kb:4.0}K) | PSNR={avg_psnr:5.2} (f0={first_psnr:5.2} f29={last_psnr:5.2} min={psnr_min:5.2}) | SSIM={avg_ssim:.4}"
+        );
+        assert!(
+            avg_psnr >= min_psnr,
+            "{label} RGB PSNR too low: {avg_psnr:.2} < {min_psnr:.2}"
+        );
+        assert!(
+            avg_ssim >= min_ssim,
+            "{label} SSIM too low: {avg_ssim:.4} < {min_ssim:.4}"
+        );
+    }
 }

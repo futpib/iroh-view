@@ -257,43 +257,43 @@ void main() {
     uv = pos[gl_VertexID] * 0.5 + 0.5;
 }";
 
-// BT.601 limited range (smpte170m, matches scale_vaapi and viewer shader).
-const FRAG_Y_BT601: &str = "#version 330 core
+// BT.709 limited range (Rec.709, matches scale_vaapi out_color_matrix=bt709 and viewer shader).
+const FRAG_Y_BT709: &str = "#version 330 core
 in vec2 uv;
 out float y_out;
 uniform sampler2D src;
 void main() {
     vec3 rgb = texture(src, uv).rgb;
-    y_out = dot(rgb, vec3(0.256788, 0.504129, 0.097906)) + (16.0 / 255.0);
+    y_out = dot(rgb, vec3(0.182586, 0.614231, 0.062007)) + (16.0 / 255.0);
 }";
 
-const FRAG_UV_BT601: &str = "#version 330 core
+const FRAG_UV_BT709: &str = "#version 330 core
 in vec2 uv;
 out vec2 uv_out;
 uniform sampler2D src;
 void main() {
     vec3 rgb = texture(src, uv).rgb;
-    float u = dot(rgb, vec3(-0.148223, -0.290993, 0.439216)) + (128.0 / 255.0);
-    float v = dot(rgb, vec3(0.439216, -0.367788, -0.071427)) + (128.0 / 255.0);
+    float u = dot(rgb, vec3(-0.100644, -0.338572, 0.439216)) + (128.0 / 255.0);
+    float v = dot(rgb, vec3(0.439216, -0.398942, -0.040274)) + (128.0 / 255.0);
     uv_out = vec2(u, v);
 }";
 
-const FRAG_U_BT601: &str = "#version 330 core
+const FRAG_U_BT709: &str = "#version 330 core
 in vec2 uv;
 out float u_out;
 uniform sampler2D src;
 void main() {
     vec3 rgb = texture(src, uv).rgb;
-    u_out = dot(rgb, vec3(-0.148223, -0.290993, 0.439216)) + (128.0 / 255.0);
+    u_out = dot(rgb, vec3(-0.100644, -0.338572, 0.439216)) + (128.0 / 255.0);
 }";
 
-const FRAG_V_BT601: &str = "#version 330 core
+const FRAG_V_BT709: &str = "#version 330 core
 in vec2 uv;
 out float v_out;
 uniform sampler2D src;
 void main() {
     vec3 rgb = texture(src, uv).rgb;
-    v_out = dot(rgb, vec3(0.439216, -0.367788, -0.071427)) + (128.0 / 255.0);
+    v_out = dot(rgb, vec3(0.439216, -0.398942, -0.040274)) + (128.0 / 255.0);
 }";
 
 // BT.2020 NCL limited range (for 10-bit HDR P010: sRGB -> linear -> BT.2020 -> PQ ST.2084 -> YCbCr).
@@ -575,9 +575,9 @@ impl CudaGlConverter {
             unsafe { std::mem::transmute(bind_ptr) };
 
         let (frag_y, frag_uv, frag_v) = match (format, hdr) {
-            (SurfaceFormat::Yuv444p, _) => (FRAG_Y_BT601, FRAG_U_BT601, Some(FRAG_V_BT601)),
+            (SurfaceFormat::Yuv444p, _) => (FRAG_Y_BT709, FRAG_U_BT709, Some(FRAG_V_BT709)),
             (SurfaceFormat::P010, true) => (FRAG_Y_BT2020_PQ, FRAG_UV_BT2020_PQ, None),
-            _ => (FRAG_Y_BT601, FRAG_UV_BT601, None),
+            _ => (FRAG_Y_BT709, FRAG_UV_BT709, None),
         };
         let prog_y = compile_program(&gl, VERT_FS_TRI, frag_y)?;
         let prog_uv = compile_program(&gl, VERT_FS_TRI, frag_uv)?;

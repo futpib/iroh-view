@@ -37,7 +37,7 @@ iroh-view host --session desktop
 | 2 | OpenSSH authentication | `iroh-view sources ssh:alice@host --session desktop` |
 | 3 | OpenSSH through iroh-ssh | `iroh-view sources iroh-ssh:alice@ENDPOINT_ID --session desktop` |
 
-For remote connections, install this binary on both machines and run the host in the remote desktop first. `--remote-binary /absolute/path/to/iroh-view` selects the remote executable. If exactly one desktop is published, remote clients can omit `--session`. OpenSSH configuration, SSH agents, authorized keys, and host-key checking apply normally. Additional settings can be passed with repeatable `--ssh-option`, for example `--ssh-option Port=2222`.
+For remote connections, install this binary on both machines. You can either run a persistent `iroh-view host` on the remote desktop or connect directly without starting one: when `--session` is omitted (`auto`) and no live published host is running (including if only stale sockets remain), remote `iroh-view bootstrap` automatically discovers the remote X11 session and runs a one-shot host for that single connection, exiting as soon as the viewer or `sources` call finishes. `--remote-binary /absolute/path/to/iroh-view` selects the remote executable. If exactly one persistent desktop is published, remote clients can omit `--session`. OpenSSH configuration, SSH agents, authorized keys, and host-key checking apply normally. Additional settings can be passed with repeatable `--ssh-option`, for example `--ssh-option Port=2222`.
 
 ```sh
 # List IDs, app classes, and monitor names.
@@ -85,7 +85,7 @@ flowchart LR
 
 1. The graphical host publishes a private Unix socket under `$XDG_RUNTIME_DIR/iroh-view`. The runtime directory must be owned by the user and inaccessible to other users. Both ends check Unix peer credentials.
 2. Local clients also check that the published X11 display and root match their current session. There is no additional password or pairing prompt; OS credentials and X11 access provide the identity boundary.
-3. Remote clients execute `iroh-view bootstrap` through the real OpenSSH client. For `iroh-ssh:`, OpenSSH uses `iroh-ssh proxy` as its proxy command. The bootstrap helper reaches the already-running graphical agent without needing a remote `DISPLAY` or an Xauthority transfer.
+3. Remote clients execute `iroh-view bootstrap` through the real OpenSSH client. For `iroh-ssh:`, OpenSSH uses `iroh-ssh proxy` as its proxy command. If a persistent host is already published, the bootstrap helper forwards the authorization over its Unix socket; otherwise (in default `--session auto` mode) it runs an ephemeral one-shot host in-process for that single authenticated Iroh identity and exits when the session ends.
 4. The bootstrap authorizes the client's fresh Iroh public identity once, for 30 seconds, and returns the server's Iroh address through the authenticated channel. An Iroh connection without that authorization is rejected. No reusable bearer ticket or new account database is introduced.
 5. Video and audio then travel directly over Iroh, independently of the SSH connection. Iroh uses a direct path when available and may use a relay otherwise. Pass `--no-relay` to **both host and viewer** to require direct connectivity. Local viewers always disable relays.
 

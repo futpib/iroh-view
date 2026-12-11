@@ -7,8 +7,12 @@ use iroh::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    os::unix::fs::{MetadataExt, PermissionsExt},
-    path::PathBuf,
+    fs::OpenOptions,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, PermissionsExt},
+    },
+    path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::Duration,
@@ -137,36 +141,103 @@ pub async fn endpoint(no_relay: bool) -> Result<Endpoint> {
         .await?)
 }
 
-pub async fn bootstrap_stdio(session: &str) -> Result<()> {
-    let session = if session == "auto" {
-        let mut names = Vec::new();
-        for e in std::fs::read_dir(runtime_dir()?)? {
-            let p = e?.path();
-            if p.extension().is_some_and(|x| x == "sock") {
-                names.push(p.file_stem().unwrap().to_string_lossy().to_string());
-            }
-        }
-        ensure!(
-            names.len() == 1,
-            "specify --session; found {} published graphical sessions",
-            names.len()
-        );
-        names.remove(0)
-    } else {
-        session.to_owned()
+/// Check whether a published session socket in `dir` has a live host process behind it
+/// without spuriously connecting to a running host's listener.
+fn is_session_live(dir: &Path, name: &str) -> bool {
+    let lock_path = dir.join(format!("{name}.lock"));
+    if let Ok(lock) = OpenOptions::new().write(true).open(&lock_path) {
+        let locked = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0;
+        return locked;
+    }
+    // Fallback when a socket exists without a lock file (e.g. unit tests): probe connect.
+    std::os::unix::net::UnixStream::connect(dir.join(format!("{name}.sock"))).is_ok()
+}
+
+fn find_live_sessions(dir: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+        Err(e) => return Err(e.into()),
     };
-    let mut socket = UnixStream::connect(socket_path(&session)?)
-        .await
-        .context("graphical session is not published; run iroh-view host inside it")?;
-    ensure!(
-        socket.peer_cred()?.uid() == unsafe { libc::geteuid() },
-        "session socket belongs to another user"
-    );
+    for e in entries {
+        let p = e?.path();
+        if p.extension().is_some_and(|x| x == "sock")
+            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            && validate_session(stem).is_ok()
+            && is_session_live(dir, stem)
+        {
+            names.push(stem.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Returns true when `bootstrap --session <session>` has no live published host and
+/// should prepare the desktop environment to run a one-shot in-process host.
+pub fn needs_oneshot_host(session: &str) -> bool {
+    if session != "auto" {
+        return false;
+    }
+    match runtime_dir().and_then(|dir| find_live_sessions(&dir)) {
+        Ok(live) => live.is_empty(),
+        Err(_) => true,
+    }
+}
+
+pub async fn bootstrap_stdio(session: &str, no_relay: bool) -> Result<()> {
     let request: BootstrapRequest = tokio::time::timeout(
         Duration::from_secs(30),
         read_message(&mut tokio::io::stdin()),
     )
     .await??;
+    ensure!(request.version == VERSION, "incompatible protocol");
+
+    let mut live_socket = None;
+    if session == "auto" {
+        let live = match runtime_dir() {
+            Ok(dir) => find_live_sessions(&dir)?,
+            Err(_) => Vec::new(),
+        };
+        if live.len() > 1 {
+            bail!(
+                "specify --session; found {} live published graphical sessions ({})",
+                live.len(),
+                live.join(", ")
+            );
+        }
+        if let Some(name) = live.into_iter().next() {
+            match UnixStream::connect(socket_path(&name)?).await {
+                Ok(socket) => live_socket = Some(socket),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    // Host exited between probe and connect; fall through to one-shot host.
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if live_socket.is_none() {
+            return crate::host::run_oneshot(request.client, no_relay).await;
+        }
+    } else {
+        let socket = UnixStream::connect(socket_path(session)?).await.with_context(|| {
+            format!(
+                "graphical session '{session}' is not published; run `iroh-view host --session {session}` inside it (or omit --session to start a one-shot host)"
+            )
+        })?;
+        live_socket = Some(socket);
+    }
+
+    let mut socket = live_socket.unwrap();
+    ensure!(
+        socket.peer_cred()?.uid() == unsafe { libc::geteuid() },
+        "session socket belongs to another user"
+    );
     write_message(&mut socket, &request).await?;
     let reply: BootstrapReply = read_message(&mut socket).await?;
     write_message(&mut tokio::io::stdout(), &reply).await?;
@@ -177,21 +248,32 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+pub async fn close_child(child: &mut Option<Child>) {
+    if let Some(c) = child.as_mut() {
+        drop(c.stdin.take());
+        if tokio::time::timeout(Duration::from_secs(3), c.wait())
+            .await
+            .is_err()
+        {
+            let _ = c.kill().await;
+            let _ = c.wait().await;
+        }
+    }
+}
+
 pub struct Peer {
     pub endpoint: Endpoint,
     pub conn: Connection,
     pub send: SendStream,
     pub recv: RecvStream,
-    child: Option<Child>,
+    pub child: Option<Child>,
 }
 
 impl Peer {
     pub async fn close(&mut self) {
         self.conn.close(0u32.into(), b"viewer closed");
         self.endpoint.close().await;
-        if let Some(c) = self.child.as_mut() {
-            let _ = c.wait().await;
-        }
+        close_child(&mut self.child).await;
     }
 }
 
@@ -250,11 +332,15 @@ pub async fn connect(target: &Target) -> Result<Peer> {
         for option in &target.ssh_option {
             command.arg("-o").arg(option);
         }
-        command.arg(destination).arg(format!(
+        let mut remote_cmd = format!(
             "{} bootstrap --session {}",
             shell_quote(&target.remote_binary),
             shell_quote(session)
-        ));
+        );
+        if target.no_relay {
+            remote_cmd.push_str(" --no-relay");
+        }
+        command.arg(destination).arg(remote_cmd);
         let mut c = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -262,12 +348,28 @@ pub async fn connect(target: &Target) -> Result<Peer> {
             .kill_on_drop(true)
             .spawn()?;
         write_message(c.stdin.as_mut().unwrap(), &request).await?;
-        let reply = tokio::time::timeout(
+        let reply = match tokio::time::timeout(
             Duration::from_secs(120),
             read_message(c.stdout.as_mut().unwrap()),
         )
         .await
-        .context("SSH bootstrap timed out")??;
+        .context("SSH bootstrap timed out")?
+        {
+            Ok(reply) => reply,
+            Err(e) => {
+                drop(c.stdin.take());
+                let status = tokio::time::timeout(Duration::from_secs(3), c.wait())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
+                if let Some(status) = status
+                    && !status.success()
+                {
+                    bail!("SSH bootstrap failed ({status})");
+                }
+                return Err(e).context("SSH bootstrap failed");
+            }
+        };
         child = Some(c);
         reply
     };
@@ -306,5 +408,38 @@ mod tests {
     #[test]
     fn quotes_remote_executable_without_shell_expansion() {
         assert_eq!(shell_quote("/tmp/a'b $(x)"), "'/tmp/a'\\''b $(x)'");
+    }
+    #[test]
+    fn find_live_sessions_ignores_stale_sockets_and_detects_flocked_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(find_live_sessions(dir.path()).unwrap().is_empty());
+
+        // Stale session: socket file exists + unlocked lock file (simulating SIGKILL'd host).
+        let stale_sock = dir.path().join("x11-stale.sock");
+        drop(std::os::unix::net::UnixListener::bind(&stale_sock).unwrap());
+        std::fs::write(dir.path().join("x11-stale.lock"), b"").unwrap();
+        assert!(
+            find_live_sessions(dir.path()).unwrap().is_empty(),
+            "stale socket with unlocked lock file must be ignored"
+        );
+
+        // Live session: socket file + exclusive flock held by a live host.
+        let live_sock = dir.path().join("x11-live.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&live_sock).unwrap();
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.path().join("x11-live.lock"))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        // flock on a separate file description from the same process checks lock contention.
+        assert_eq!(
+            find_live_sessions(dir.path()).unwrap(),
+            vec!["x11-live".to_owned()]
+        );
     }
 }

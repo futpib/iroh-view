@@ -1628,6 +1628,7 @@ pub async fn run(
     });
     peer.conn.close(0u32.into(), b"viewer closed");
     peer.endpoint.close().await;
+    crate::connection::close_child(&mut peer.child).await;
     control.abort();
     network.abort();
     writer.abort();

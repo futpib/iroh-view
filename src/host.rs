@@ -147,6 +147,89 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
     Ok(())
 }
 
+/// Run an ephemeral, single-client host directly inside `iroh-view bootstrap` when no
+/// persistent host session is published on the remote machine. Authorizes only the
+/// SSH-authenticated `authorized_client`, writes `BootstrapReply` to stdout, serves
+/// that single connection (`List` or `Subscribe`), and exits as soon as it ends.
+pub async fn run_oneshot(authorized_client: EndpointId, no_relay: bool) -> Result<()> {
+    let display = x11::Display::open()?;
+    let display_name = display.name();
+    drop(display);
+    let endpoint = connection::endpoint(no_relay).await?;
+    if !no_relay {
+        let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.online()).await;
+    }
+    let reply = BootstrapReply {
+        version: VERSION,
+        addr: endpoint.addr(),
+        session: "oneshot".into(),
+    };
+    write_message(&mut tokio::io::stdout(), &reply).await?;
+    eprintln!(
+        "One-shot host ready; X11 display {display_name}; endpoint {}; waiting for {authorized_client}",
+        endpoint.id()
+    );
+
+    let mut terminate =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+
+    let (stdin_eof_tx, mut stdin_eof_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut stdin = tokio::io::stdin();
+        let mut buf = [0u8; 64];
+        loop {
+            match stdin.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => (),
+            }
+        }
+        let _ = stdin_eof_tx.send(());
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let authorized_conn = loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break None,
+            _ = terminate.recv() => break None,
+            _ = hangup.recv() => break None,
+            _ = &mut stdin_eof_rx => break None,
+            _ = tokio::time::sleep_until(deadline) => {
+                eprintln!("One-shot host timed out waiting for viewer {authorized_client}");
+                break None;
+            }
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break None };
+                let conn = match tokio::time::timeout(Duration::from_secs(10), incoming).await {
+                    Ok(Ok(c)) => c,
+                    _ => continue,
+                };
+                if conn.remote_id() != authorized_client {
+                    conn.close(1u32.into(), b"SSH or local bootstrap required");
+                    continue;
+                }
+                break Some(conn);
+            }
+        }
+    };
+
+    if let Some(conn) = authorized_conn {
+        tokio::select! {
+            result = serve(conn) => {
+                if let Err(e) = result {
+                    eprintln!("client: {e:#}");
+                }
+            }
+            _ = tokio::signal::ctrl_c() => (),
+            _ = terminate.recv() => (),
+            _ = hangup.recv() => (),
+        }
+    }
+    endpoint.close().await;
+    Ok(())
+}
+
 enum Output {
     Control(ServerMessage),
     Frame(MediaFrame, Instant, Instant),

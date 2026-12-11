@@ -255,6 +255,8 @@ struct Canvas {
     cursor_shape: Option<(u16, u16, u16, u16)>,
     cursor_pos: Option<(i32, i32)>,
     cursor_visible: bool,
+    overlay_tex: glow::Texture,
+    overlay_cache: Option<(u32, u32, bool, crate::overlay::StatusCard)>,
     dirty: bool,
     sw_nv12: SwNv12Converter,
 }
@@ -360,6 +362,14 @@ void main() {
             for param in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::CLAMP_TO_EDGE as i32);
             }
+            let overlay_tex = gl.create_texture().map_err(anyhow::Error::msg)?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(overlay_tex));
+            for param in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::NEAREST as i32);
+            }
+            for param in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::CLAMP_TO_EDGE as i32);
+            }
             Ok(Self {
                 window,
                 program,
@@ -371,6 +381,8 @@ void main() {
                 cursor_shape: None,
                 cursor_pos: None,
                 cursor_visible: false,
+                overlay_tex,
+                overlay_cache: None,
                 dirty: true,
                 sw_nv12: SwNv12Converter::default(),
             })
@@ -837,87 +849,149 @@ void main() {
             .map(|s| (s.id, (x - s.x as f32) as i32, (y - s.y as f32) as i32))
     }
 
-    fn draw(&mut self) {
+    fn draw(&mut self, host_status: &StreamStatus, stalled_secs: Option<u64>) {
         self.window.make_current();
+        let has_any_frame = self
+            .sources
+            .iter()
+            .any(|s| self.textures.get(&s.id).is_some_and(|t| t.has_frame));
+        let overlay_spec = if let Some(card) = crate::overlay::StatusCard::from_status(host_status)
+        {
+            Some((card, false))
+        } else if !has_any_frame {
+            let card = if let Some(secs) = stalled_secs {
+                crate::overlay::StatusCard::stalled(secs)
+            } else {
+                crate::overlay::StatusCard::connecting(
+                    self.sources.first().map(|s| s.title.as_str()),
+                )
+            };
+            Some((card, false))
+        } else {
+            stalled_secs.map(|secs| (crate::overlay::StatusCard::stalled(secs), true))
+        };
+        let opaque_overlay = overlay_spec
+            .as_ref()
+            .is_some_and(|(_, transparent)| !*transparent);
         let (bx, by, _, _) = self.bounds();
         let (left, top, scale) = self.viewport();
         unsafe {
             let gl = &self.window.gl;
             gl.viewport(0, 0, self.window.width as i32, self.window.height as i32);
-            gl.clear_color(0.02, 0.02, 0.02, 1.0);
+            gl.clear_color(0.08, 0.085, 0.11, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.use_program(Some(self.program));
             gl.bind_vertex_array(Some(self.vao));
             gl.uniform_1_i32(self.uniforms.image.as_ref(), 0);
             gl.uniform_1_i32(self.uniforms.chroma.as_ref(), 1);
             gl.uniform_1_i32(self.uniforms.chroma_v.as_ref(), 2);
-            for source in &self.sources {
-                if let Some(texture) = self.textures.get_mut(&source.id)
-                    && texture.has_frame
-                {
-                    let slot = &mut texture.slots[texture.active];
-                    gl.active_texture(glow::TEXTURE0);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(slot.id));
-                    gl.uniform_1_i32(self.uniforms.yuv.as_ref(), slot.yuv_mode);
-                    gl.uniform_1_i32(self.uniforms.hdr.as_ref(), i32::from(texture.hdr));
-                    if slot.yuv_mode != 0 {
-                        gl.active_texture(glow::TEXTURE1);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(slot.chroma));
-                        if slot.yuv_mode == 2 {
-                            gl.active_texture(glow::TEXTURE2);
-                            gl.bind_texture(glow::TEXTURE_2D, Some(slot.chroma_v));
-                        }
-                        gl.uniform_matrix_3_f32_slice(
-                            self.uniforms.conversion.as_ref(),
-                            false,
-                            &texture.matrix,
-                        );
-                        gl.uniform_3_f32_slice(
-                            self.uniforms.offset.as_ref(),
-                            &texture.offset,
-                        );
+            if !opaque_overlay {
+                for source in &self.sources {
+                    if let Some(texture) = self.textures.get_mut(&source.id)
+                        && texture.has_frame
+                    {
+                        let slot = &mut texture.slots[texture.active];
                         gl.active_texture(glow::TEXTURE0);
-                    }
-                    gl.uniform_4_f32(
-                        self.uniforms.rect.as_ref(),
-                        (left + (source.x as f32 - bx) * scale) / self.window.width as f32,
-                        (top + (source.y as f32 - by) * scale) / self.window.height as f32,
-                        source.width as f32 * scale / self.window.width as f32,
-                        source.height as f32 * scale / self.window.height as f32,
-                    );
-                    gl.draw_arrays(glow::TRIANGLES, 0, 6);
-                    if slot.hw_hold.is_some() {
-                        if let Some(fence) = slot.fence.take() {
-                            gl.delete_sync(fence);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(slot.id));
+                        gl.uniform_1_i32(self.uniforms.yuv.as_ref(), slot.yuv_mode);
+                        gl.uniform_1_i32(self.uniforms.hdr.as_ref(), i32::from(texture.hdr));
+                        if slot.yuv_mode != 0 {
+                            gl.active_texture(glow::TEXTURE1);
+                            gl.bind_texture(glow::TEXTURE_2D, Some(slot.chroma));
+                            if slot.yuv_mode == 2 {
+                                gl.active_texture(glow::TEXTURE2);
+                                gl.bind_texture(glow::TEXTURE_2D, Some(slot.chroma_v));
+                            }
+                            gl.uniform_matrix_3_f32_slice(
+                                self.uniforms.conversion.as_ref(),
+                                false,
+                                &texture.matrix,
+                            );
+                            gl.uniform_3_f32_slice(
+                                self.uniforms.offset.as_ref(),
+                                &texture.offset,
+                            );
+                            gl.active_texture(glow::TEXTURE0);
                         }
-                        slot.fence = Some(
-                            gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)
-                                .expect("GPU completion fence"),
+                        gl.uniform_4_f32(
+                            self.uniforms.rect.as_ref(),
+                            (left + (source.x as f32 - bx) * scale) / self.window.width as f32,
+                            (top + (source.y as f32 - by) * scale) / self.window.height as f32,
+                            source.width as f32 * scale / self.window.width as f32,
+                            source.height as f32 * scale / self.window.height as f32,
                         );
+                        gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                        if slot.hw_hold.is_some() {
+                            if let Some(fence) = slot.fence.take() {
+                                gl.delete_sync(fence);
+                            }
+                            slot.fence = Some(
+                                gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)
+                                    .expect("GPU completion fence"),
+                            );
+                        }
                     }
                 }
+                if self.cursor_visible
+                    && let (Some((cw, ch, xhot, yhot)), Some((cx, cy))) =
+                        (self.cursor_shape, self.cursor_pos)
+                {
+                    gl.enable(glow::BLEND);
+                    gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(self.cursor_tex));
+                    gl.uniform_1_i32(self.uniforms.yuv.as_ref(), 0);
+                    gl.uniform_1_i32(self.uniforms.hdr.as_ref(), 0);
+                    gl.uniform_4_f32(
+                        self.uniforms.rect.as_ref(),
+                        (left + ((cx - i32::from(xhot)) as f32 - bx) * scale)
+                            / self.window.width as f32,
+                        (top + ((cy - i32::from(yhot)) as f32 - by) * scale)
+                            / self.window.height as f32,
+                        f32::from(cw) * scale / self.window.width as f32,
+                        f32::from(ch) * scale / self.window.height as f32,
+                    );
+                    gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                    gl.disable(glow::BLEND);
+                }
             }
-            if self.cursor_visible
-                && let (Some((cw, ch, xhot, yhot)), Some((cx, cy))) =
-                    (self.cursor_shape, self.cursor_pos)
-            {
-                gl.enable(glow::BLEND);
-                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            if let Some((card, transparent)) = overlay_spec {
+                let ow = self.window.width.max(1);
+                let oh = self.window.height.max(1);
+                let cache_hit = self
+                    .overlay_cache
+                    .as_ref()
+                    .is_some_and(|(w, h, tr, c)| *w == ow && *h == oh && *tr == transparent && *c == card);
                 gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.cursor_tex));
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.overlay_tex));
+                if !cache_hit {
+                    let rgba = crate::overlay::render_card_rgba(ow, oh, &card, transparent);
+                    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA8 as i32,
+                        ow as i32,
+                        oh as i32,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&rgba)),
+                    );
+                    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                    self.overlay_cache = Some((ow, oh, transparent, card));
+                }
+                if transparent {
+                    gl.enable(glow::BLEND);
+                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                }
                 gl.uniform_1_i32(self.uniforms.yuv.as_ref(), 0);
                 gl.uniform_1_i32(self.uniforms.hdr.as_ref(), 0);
-                gl.uniform_4_f32(
-                    self.uniforms.rect.as_ref(),
-                    (left + ((cx - i32::from(xhot)) as f32 - bx) * scale)
-                        / self.window.width as f32,
-                    (top + ((cy - i32::from(yhot)) as f32 - by) * scale)
-                        / self.window.height as f32,
-                    f32::from(cw) * scale / self.window.width as f32,
-                    f32::from(ch) * scale / self.window.height as f32,
-                );
+                gl.uniform_4_f32(self.uniforms.rect.as_ref(), 0.0, 0.0, 1.0, 1.0);
                 gl.draw_arrays(glow::TRIANGLES, 0, 6);
-                gl.disable(glow::BLEND);
+                if transparent {
+                    gl.disable(glow::BLEND);
+                }
             }
         }
         self.window.swap();
@@ -1032,6 +1106,7 @@ impl Drop for Canvas {
                 }
             }
             self.window.gl.delete_texture(self.cursor_tex);
+            self.window.gl.delete_texture(self.overlay_tex);
             self.window.gl.delete_program(self.program);
             self.window.gl.delete_vertex_array(self.vao);
         }
@@ -1494,6 +1569,8 @@ fn ui(
     let mut last_cursor_shape: Option<(u16, u16, u16, u16, Vec<u8>)> = None;
     let mut last_cursor_pos: Option<(i32, i32, bool)> = None;
     let mut sources: Vec<Source> = Vec::new();
+    let mut host_status = StreamStatus::Active;
+    let mut last_stalled_secs: Option<u64> = None;
     let mut upload_time = crate::metrics::Samples::default();
     let mut present_time = crate::metrics::Samples::default();
     let mut focused = None;
@@ -1507,11 +1584,33 @@ fn ui(
         }
         wake.drain();
 
-        // 1. Control messages (source layout, encoder metadata, host profiling).
+        // 1. Control messages (source layout, status, encoder metadata, host profiling).
         for message in control.try_iter() {
             match message {
                 ServerMessage::Performance(timing) => stats.host_timing = timing,
                 ServerMessage::Error(e) => bail!(e),
+                ServerMessage::Status(status) => {
+                    if host_status != status {
+                        host_status = status;
+                        if !matches!(host_status, StreamStatus::Active) {
+                            last_frame = Instant::now();
+                            if drm_presenter.is_none() && canvases.is_empty() {
+                                let canvas = Canvas::new("IrohView", 800, 450)?;
+                                stats.renderer = unsafe {
+                                    format!(
+                                        "{} ({})",
+                                        canvas.window.gl.get_parameter_string(glow::RENDERER),
+                                        canvas.window.gl.get_parameter_string(glow::VENDOR),
+                                    )
+                                };
+                                canvases.insert(0, canvas);
+                            }
+                        }
+                        for canvas in canvases.values_mut() {
+                            canvas.dirty = true;
+                        }
+                    }
+                }
                 ServerMessage::CursorShape {
                     width,
                     height,
@@ -1564,7 +1663,28 @@ fn ui(
                         );
                     }
                     if separate {
-                        canvases.retain(|id, _| selected.iter().any(|s| s.id == *id));
+                        if selected.is_empty() {
+                            canvases.retain(|id, _| *id == 0);
+                        } else {
+                            canvases.retain(|id, _| selected.iter().any(|s| s.id == *id));
+                        }
+                    }
+                    if selected.is_empty() {
+                        last_frame = Instant::now();
+                        if drm_presenter.is_none()
+                            && let std::collections::hash_map::Entry::Vacant(entry) =
+                                canvases.entry(0)
+                        {
+                            let canvas = Canvas::new("IrohView", 800, 450)?;
+                            stats.renderer = unsafe {
+                                format!(
+                                    "{} ({})",
+                                    canvas.window.gl.get_parameter_string(glow::RENDERER),
+                                    canvas.window.gl.get_parameter_string(glow::VENDOR),
+                                )
+                            };
+                            entry.insert(canvas);
+                        }
                     }
                     for source in &selected {
                         if !stats.sources_seen.contains(&source.id) {
@@ -1729,18 +1849,37 @@ fn ui(
             }
         }
 
-        // 4. Present dirty canvases.
+        // 4. Refresh stall indicator and present dirty canvases.
+        if sources.is_empty() || !matches!(host_status, StreamStatus::Active) {
+            last_frame = Instant::now();
+        }
+        let stalled_secs = if !sources.is_empty()
+            && matches!(host_status, StreamStatus::Active)
+            && last_frame.elapsed() >= Duration::from_secs(2)
+        {
+            Some(last_frame.elapsed().as_secs())
+        } else {
+            None
+        };
+        if stalled_secs != last_stalled_secs {
+            last_stalled_secs = stalled_secs;
+            for canvas in canvases.values_mut() {
+                canvas.dirty = true;
+            }
+        }
         for canvas in canvases.values_mut() {
             if canvas.dirty {
                 let present_start = Instant::now();
-                canvas.draw();
+                canvas.draw(&host_status, stalled_secs);
                 present_time.record(present_start.elapsed());
                 stats.rendered += 1;
             }
         }
 
         ensure!(
-            last_frame.elapsed() < Duration::from_secs(30) || sources.is_empty(),
+            last_frame.elapsed() < Duration::from_secs(30)
+                || sources.is_empty()
+                || !matches!(host_status, StreamStatus::Active),
             "no video received for 30 seconds"
         );
 

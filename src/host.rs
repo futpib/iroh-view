@@ -330,9 +330,9 @@ impl CaptureBackend {
         Ok(Self::X11(x11::Capture::new(source, gpu, mirror_guard)?))
     }
 
-    fn frame(&mut self) -> Result<x11::CapturedFrame> {
+    fn frame(&mut self) -> Result<(x11::CapturedFrame, Option<bool>)> {
         match self {
-            Self::X11(c) => c.frame(),
+            Self::X11(c) => Ok((c.frame()?, None)),
             Self::Kms {
                 capture,
                 mirror_guard,
@@ -342,9 +342,11 @@ impl CaptureBackend {
                 source_id,
                 source_kind,
             } => {
+                let mut kms_paused_transition = None;
                 if let Some(guard) = mirror_guard {
                     let blocked = !guard.masks().is_empty();
                     if let Some(active) = guard.take_transition() {
+                        kms_paused_transition = Some(active);
                         if active {
                             eprintln!(
                                 "Hall-of-mirrors guard: blanking KMS scanout while viewer overlaps {source_kind} 0x{source_id:x} (use --no-mirror-guard to disable)"
@@ -378,12 +380,12 @@ impl CaptureBackend {
                                 "failed to reference mirror-guard placeholder frame"
                             );
                         }
-                        return Ok(x11::CapturedFrame::Cpu(out));
+                        return Ok((x11::CapturedFrame::Cpu(out), kms_paused_transition));
                     }
                 }
-                Ok(x11::CapturedFrame::Gpu(capture.capture()?))
+                Ok((x11::CapturedFrame::Gpu(capture.capture()?), kms_paused_transition))
             }
-            Self::PipeWire(pw) => pw.frame(),
+            Self::PipeWire(pw) => Ok((pw.frame()?, None)),
         }
     }
 
@@ -611,19 +613,25 @@ fn capture(
 ) -> Result<()> {
     let initial_display = x11::Display::open()?;
     let initial_selected = initial_display.select(&request.selection)?;
+    let initial_status =
+        initial_display.inspect_selection_status(&request.selection, &initial_selected);
     ensure!(
-        !initial_selected.is_empty() || matches!(request.selection, Selection::App(_)),
+        !initial_selected.is_empty()
+            || matches!(request.selection, Selection::App(_))
+            || matches!(initial_status, StreamStatus::WindowMinimized { .. }),
         "selected window or monitor does not exist"
     );
     drop(initial_display);
 
-    // Poll X11 window/monitor metadata on a background thread so XQueryTree/XGetWindowProperty
-    // round-trips never stall the 60 fps video capture loop.
-    let (source_tx, source_rx) = std::sync::mpsc::sync_channel::<Result<Vec<Source>>>(4);
+    // Poll X11 window/monitor metadata and status on a background thread so XQueryTree/
+    // XGetWindowProperty round-trips never stall the 60 fps video capture loop.
+    let (source_tx, source_rx) =
+        std::sync::mpsc::sync_channel::<Result<(Vec<Source>, StreamStatus)>>(4);
     let (refresh_tx, refresh_rx) = std::sync::mpsc::sync_channel::<()>(2);
     let watch_selection = request.selection.clone();
     let watch_stop = stop.clone();
     let watch_initial = initial_selected.clone();
+    let watch_initial_status = initial_status.clone();
     std::thread::Builder::new()
         .name("source-watch".into())
         .spawn(move || {
@@ -631,19 +639,23 @@ fn capture(
                 return;
             };
             let mut last = watch_initial;
+            let mut last_status = watch_initial_status;
             while !watch_stop.load(Ordering::Relaxed) {
                 let _ = refresh_rx.recv_timeout(Duration::from_millis(250));
                 if watch_stop.load(Ordering::Relaxed) {
                     break;
                 }
                 match display.select(&watch_selection) {
-                    Ok(selected) if selected != last => {
-                        last = selected.clone();
-                        if source_tx.send(Ok(selected)).is_err() {
-                            break;
+                    Ok(selected) => {
+                        let status = display.inspect_selection_status(&watch_selection, &selected);
+                        if selected != last || status != last_status {
+                            last = selected.clone();
+                            last_status = status.clone();
+                            if source_tx.send(Ok((selected, status))).is_err() {
+                                break;
+                            }
                         }
                     }
-                    Ok(_) => (),
                     Err(e) => {
                         let _ = source_tx.send(Err(e));
                         break;
@@ -656,14 +668,17 @@ fn capture(
     let mut sequences: HashMap<u64, Arc<AtomicU64>> = HashMap::new();
     let mut sources = Vec::new();
     let mut initialized = false;
-    let mut pending_sources: Option<Vec<Source>> = Some(initial_selected);
+    let mut selection_status = initial_status.clone();
+    let mut reported_status: Option<StreamStatus> = None;
+    let mut pending_update: Option<(Vec<Source>, StreamStatus)> =
+        Some((initial_selected, initial_status));
     let auto_quality = EncodeQuality::is_auto(&request.quality);
     let adapt_bitrate = request.qp.is_none() && (request.adaptive_bitrate || auto_quality);
     let mut bitrate = request.bitrate;
     let mut current_quality = if auto_quality {
-        pending_sources
+        pending_update
             .as_ref()
-            .and_then(|s| s.first())
+            .and_then(|(s, _)| s.first())
             .map(|s| {
                 crate::rate::initial_auto_tier(s.width, s.height, request.fps, &request.encoder)
             })
@@ -683,80 +698,88 @@ fn capture(
 
     while !stop.load(Ordering::Relaxed) {
         while let Ok(update) = source_rx.try_recv() {
-            pending_sources = Some(update?);
+            pending_update = Some(update?);
         }
-        if let Some(selected) = pending_sources.take()
-            && (!initialized || selected != sources)
-        {
-            initialized = true;
-            if let Some(input) = &input {
-                input.send(InputCommand::Sources(selected.clone()))?;
-            }
-            tx.blocking_send(Output::Control(ServerMessage::Sources(selected.clone())))?;
-            let ids: HashSet<_> = selected.iter().map(|s| s.id).collect();
-            tracks.retain(|id, t| {
-                if ids.contains(id) {
-                    true
-                } else {
-                    cumulative_producer_drops = cumulative_producer_drops
-                        .saturating_add(t.metrics.lock().unwrap().producer_drops);
-                    false
+        if let Some((selected, next_status)) = pending_update.take() {
+            let sources_changed = !initialized || selected != sources;
+            selection_status = next_status;
+            if sources_changed {
+                initialized = true;
+                if let Some(input) = &input {
+                    input.send(InputCommand::Sources(selected.clone()))?;
                 }
-            });
-            for source in &selected {
-                if tracks.get(&source.id).is_some_and(|t| {
-                    t.source.width != source.width || t.source.height != source.height
-                }) {
-                    if let Some(removed) = tracks.remove(&source.id) {
+                tx.blocking_send(Output::Control(ServerMessage::Sources(selected.clone())))?;
+                let ids: HashSet<_> = selected.iter().map(|s| s.id).collect();
+                tracks.retain(|id, t| {
+                    if ids.contains(id) {
+                        true
+                    } else {
                         cumulative_producer_drops = cumulative_producer_drops
-                            .saturating_add(removed.metrics.lock().unwrap().producer_drops);
+                            .saturating_add(t.metrics.lock().unwrap().producer_drops);
+                        false
+                    }
+                });
+                for source in &selected {
+                    if tracks.get(&source.id).is_some_and(|t| {
+                        t.source.width != source.width || t.source.height != source.height
+                    }) {
+                        if let Some(removed) = tracks.remove(&source.id) {
+                            cumulative_producer_drops = cumulative_producer_drops
+                                .saturating_add(removed.metrics.lock().unwrap().producer_drops);
+                        }
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(entry) = tracks.entry(source.id) {
+                        let seq = sequences.entry(source.id).or_default().clone();
+                        let track = Track::spawn(
+                            source.clone(),
+                            request.fps,
+                            bitrate,
+                            &request.encoder,
+                            request.qp,
+                            EncodeOptions {
+                                bit10: request.bit10 || request.hdr,
+                                hdr: request.hdr,
+                                yuv444: request.yuv444,
+                                intra_refresh: current_intra_refresh,
+                                quality: current_quality,
+                            },
+                            &request.capture,
+                            mirror_guard,
+                            seq,
+                            tx.clone(),
+                        )?;
+                        eprintln!(
+                            "Source ready: {} 0x{:x} {:?}, {}x{}; encoder={}; capture={}; quality={}",
+                            source.kind,
+                            source.id,
+                            source.title,
+                            source.width & !1,
+                            source.height & !1,
+                            track.encoder_name,
+                            track.capture.name(),
+                            current_quality.as_str()
+                        );
+                        tx.blocking_send(Output::Control(ServerMessage::Encoder {
+                            source: source.id,
+                            name: track.encoder_name.clone(),
+                            capture: track.capture.name().into(),
+                            qp: track.qp,
+                            adaptive_bitrate: adapt_bitrate,
+                            fec: request.fec,
+                        }))?;
+                        entry.insert(track);
                     }
                 }
-                if let std::collections::hash_map::Entry::Vacant(entry) = tracks.entry(source.id) {
-                    let seq = sequences.entry(source.id).or_default().clone();
-                    let track = Track::spawn(
-                        source.clone(),
-                        request.fps,
-                        bitrate,
-                        &request.encoder,
-                        request.qp,
-                        EncodeOptions {
-                            bit10: request.bit10 || request.hdr,
-                            hdr: request.hdr,
-                            yuv444: request.yuv444,
-                            intra_refresh: current_intra_refresh,
-                            quality: current_quality,
-                        },
-                        &request.capture,
-                        mirror_guard,
-                        seq,
-                        tx.clone(),
-                    )?;
-                    eprintln!(
-                        "Source ready: {} 0x{:x} {:?}, {}x{}; encoder={}; capture={}; quality={}",
-                        source.kind,
-                        source.id,
-                        source.title,
-                        source.width & !1,
-                        source.height & !1,
-                        track.encoder_name,
-                        track.capture.name(),
-                        current_quality.as_str()
-                    );
-                    tx.blocking_send(Output::Control(ServerMessage::Encoder {
-                        source: source.id,
-                        name: track.encoder_name.clone(),
-                        capture: track.capture.name().into(),
-                        qp: track.qp,
-                        adaptive_bitrate: adapt_bitrate,
-                        fec: request.fec,
-                    }))?;
-                    entry.insert(track);
+                sources = selected;
+                if let Some(c) = &mut cursor {
+                    c.reset();
                 }
             }
-            sources = selected;
-            if let Some(c) = &mut cursor {
-                c.reset();
+            if reported_status.as_ref() != Some(&selection_status) {
+                reported_status = Some(selection_status.clone());
+                tx.blocking_send(Output::Control(ServerMessage::Status(
+                    selection_status.clone(),
+                )))?;
             }
         }
         for command in commands.try_iter() {
@@ -838,7 +861,7 @@ fn capture(
             }
             let previous_capture = track.capture.name();
             let capture_start = Instant::now();
-            let captured = match track.capture.frame() {
+            let (captured, kms_paused_transition) = match track.capture.frame() {
                 Ok(f) => f,
                 Err(e) => {
                     track.capture_failures += 1;
@@ -847,6 +870,15 @@ fn capture(
                         "capture {} failed repeatedly: {e:#}",
                         track.source.title
                     );
+                    if track.capture_failures == 3 {
+                        let status = StreamStatus::CaptureRetrying {
+                            detail: format!("{}: {e:#}", track.source.title),
+                        };
+                        if reported_status.as_ref() != Some(&status) {
+                            reported_status = Some(status.clone());
+                            let _ = tx.try_send(Output::Control(ServerMessage::Status(status)));
+                        }
+                    }
                     if std::env::var_os("IROH_VIEW_TRACE").is_some() {
                         eprintln!("capture {id}: {e:#}");
                     }
@@ -854,6 +886,24 @@ fn capture(
                     continue;
                 }
             };
+            if let Some(paused) = kms_paused_transition {
+                let status = if paused {
+                    StreamStatus::MirrorGuardPaused
+                } else {
+                    selection_status.clone()
+                };
+                if reported_status.as_ref() != Some(&status) {
+                    reported_status = Some(status.clone());
+                    let _ = tx.try_send(Output::Control(ServerMessage::Status(status)));
+                }
+            } else if track.capture_failures >= 3
+                && reported_status.as_ref() != Some(&selection_status)
+            {
+                reported_status = Some(selection_status.clone());
+                let _ = tx.try_send(Output::Control(ServerMessage::Status(
+                    selection_status.clone(),
+                )));
+            }
             track.capture_failures = 0;
             track.capture_time.record(capture_start.elapsed());
             let prep_start = Instant::now();
@@ -862,7 +912,7 @@ fn capture(
                     Ok(p) => p,
                     Err(e) => {
                         track.capture.disable_gpu(&e);
-                        match track.capture.frame()? {
+                        match track.capture.frame()?.0 {
                             x11::CapturedFrame::Cpu(cpu) => track.preparer.prepare_cpu(cpu)?,
                             x11::CapturedFrame::Gpu(g) => track.preparer.prepare_gpu(g)?,
                         }
@@ -1262,6 +1312,11 @@ async fn serve(conn: Connection) -> Result<()> {
                                         timing.send_timeouts = sent.timeouts;
                                         timing.dependent_drops = sent.dependent;
                                     }
+                                }
+                            }
+                            ServerMessage::Status(status) => {
+                                if !matches!(status, StreamStatus::Active) {
+                                    eprintln!("Viewer {client}: stream status: {status:?}");
                                 }
                             }
                             ServerMessage::CursorShape { .. } | ServerMessage::CursorPos { .. } => (),

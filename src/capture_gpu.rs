@@ -13,7 +13,9 @@ use x11rb::{
     protocol::{
         dri3::ConnectionExt as _,
         sync::ConnectionExt as _,
-        xproto::{ConnectionExt as _, CreateGCAux, ImageOrder, SubwindowMode},
+        xproto::{
+            ConnectionExt as _, CreateGCAux, FillStyle, ImageFormat, ImageOrder, SubwindowMode,
+        },
     },
     rust_connection::RustConnection,
     utils::RawFdContainer,
@@ -29,6 +31,7 @@ struct Slot {
     gc: u32,
     mask_gc: u32,
     border_gc: u32,
+    badge_gc: u32,
     fence: u32,
     descriptor: ffi::AVDRMFrameDescriptor,
     fds: Vec<RawFdContainer>,
@@ -41,6 +44,7 @@ impl Slot {
         width: u16,
         height: u16,
         depth: u8,
+        hatch_tile: u32,
     ) -> Result<Self> {
         let mut slot = Self {
             id: NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed),
@@ -50,6 +54,7 @@ impl Slot {
             gc: 0,
             mask_gc: 0,
             border_gc: 0,
+            badge_gc: 0,
             fence: 0,
             descriptor: unsafe { std::mem::zeroed() },
             fds: Vec::new(),
@@ -69,16 +74,10 @@ impl Slot {
         )?
         .check()?;
         slot.gc = gc;
-        let (fill_pixel, border_pixel) = if depth == 32 {
-            (
-                crate::mirror_guard::MASK_FILL_PIXEL_32,
-                crate::mirror_guard::MASK_BORDER_PIXEL_32,
-            )
+        let border_pixel = if depth == 32 {
+            crate::mirror_guard::MASK_BORDER_PIXEL_32
         } else {
-            (
-                crate::mirror_guard::MASK_FILL_PIXEL_24,
-                crate::mirror_guard::MASK_BORDER_PIXEL_24,
-            )
+            crate::mirror_guard::MASK_BORDER_PIXEL_24
         };
         let mask_gc = c.generate_id()?;
         c.create_gc(
@@ -86,7 +85,8 @@ impl Slot {
             pixmap,
             &CreateGCAux::new()
                 .graphics_exposures(0)
-                .foreground(fill_pixel),
+                .fill_style(FillStyle::TILED)
+                .tile(hatch_tile),
         )?
         .check()?;
         slot.mask_gc = mask_gc;
@@ -100,6 +100,10 @@ impl Slot {
         )?
         .check()?;
         slot.border_gc = border_gc;
+        let badge_gc = c.generate_id()?;
+        c.create_gc(badge_gc, pixmap, &CreateGCAux::new().graphics_exposures(0))?
+            .check()?;
+        slot.badge_gc = badge_gc;
         let fence = c.generate_id()?;
         c.sync_create_fence(pixmap, fence, true)?.check()?;
         slot.fence = fence;
@@ -148,6 +152,9 @@ impl Drop for Slot {
         if self.fence != 0 {
             let _ = self.connection.sync_destroy_fence(self.fence);
         }
+        if self.badge_gc != 0 {
+            let _ = self.connection.free_gc(self.badge_gc);
+        }
         if self.border_gc != 0 {
             let _ = self.connection.free_gc(self.border_gc);
         }
@@ -192,12 +199,60 @@ pub struct GpuFrame {
 }
 
 pub struct Capture {
+    connection: Arc<RustConnection>,
     slots: Vec<Arc<Slot>>,
+    hatch_tile: u32,
+    badge_full: u32,
+    badge_compact: u32,
     drawable: u32,
     x: i16,
     y: i16,
     width: u16,
     height: u16,
+}
+
+fn upload_bgra_pixmap(
+    c: &RustConnection,
+    drawable: u32,
+    depth: u8,
+    width: u16,
+    height: u16,
+    bgra: &[u8],
+) -> Result<u32> {
+    let pixmap = c.generate_id()?;
+    c.create_pixmap(depth, pixmap, drawable, width, height)?
+        .check()?;
+    let gc = c.generate_id()?;
+    c.create_gc(gc, pixmap, &CreateGCAux::new().graphics_exposures(0))?
+        .check()?;
+    c.put_image(
+        ImageFormat::Z_PIXMAP,
+        pixmap,
+        gc,
+        width,
+        height,
+        0,
+        0,
+        0,
+        depth,
+        bgra,
+    )?
+    .check()?;
+    let _ = c.free_gc(gc);
+    Ok(pixmap)
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // Drop slots first so their GCs release references to `hatch_tile` before freeing it.
+        self.slots.clear();
+        for pixmap in [self.badge_compact, self.badge_full, self.hatch_tile] {
+            if pixmap != 0 {
+                let _ = self.connection.free_pixmap(pixmap);
+            }
+        }
+        let _ = self.connection.flush();
+    }
 }
 
 impl Capture {
@@ -225,6 +280,31 @@ impl Capture {
         let drawable = drawable.try_into()?;
         let width = (width & !1).try_into()?;
         let height = (height & !1).try_into()?;
+        let depth_u8 = depth as u8;
+        let hatch_tile = upload_bgra_pixmap(
+            &connection,
+            drawable,
+            depth_u8,
+            crate::overlay::HATCH_TILE_SIZE as u16,
+            crate::overlay::HATCH_TILE_SIZE as u16,
+            &crate::overlay::render_hatch_tile_bgra(),
+        )?;
+        let badge_full = upload_bgra_pixmap(
+            &connection,
+            drawable,
+            depth_u8,
+            crate::overlay::BADGE_FULL_W as u16,
+            crate::overlay::BADGE_FULL_H as u16,
+            &crate::overlay::render_mirror_badge_full_bgra(),
+        )?;
+        let badge_compact = upload_bgra_pixmap(
+            &connection,
+            drawable,
+            depth_u8,
+            crate::overlay::BADGE_COMPACT_W as u16,
+            crate::overlay::BADGE_COMPACT_H as u16,
+            &crate::overlay::render_mirror_badge_compact_bgra(),
+        )?;
         let mut slots = Vec::new();
         for _ in 0..4 {
             slots.push(Arc::new(Slot::new(
@@ -232,11 +312,16 @@ impl Capture {
                 drawable,
                 width,
                 height,
-                depth as u8,
+                depth_u8,
+                hatch_tile,
             )?));
         }
         Ok(Self {
+            connection,
             slots,
+            hatch_tile,
+            badge_full,
+            badge_compact,
             drawable,
             x: x.try_into()?,
             y: y.try_into()?,
@@ -292,6 +377,24 @@ impl Capture {
         } else {
             None
         };
+        let mut badge_cookies = Vec::new();
+        for placement in masks.badge_placements() {
+            let src_pixmap = match placement.kind {
+                crate::mirror_guard::BadgeKind::Full => self.badge_full,
+                crate::mirror_guard::BadgeKind::Compact => self.badge_compact,
+            };
+            badge_cookies.push(c.copy_area(
+                src_pixmap,
+                slot.pixmap,
+                slot.badge_gc,
+                0,
+                0,
+                placement.x,
+                placement.y,
+                placement.width,
+                placement.height,
+            )?);
+        }
         let reset = c.sync_reset_fence(slot.fence)?;
         let trigger = c.sync_trigger_fence(slot.fence)?;
         let wait = c.sync_await_fence(&[slot.fence])?;
@@ -303,6 +406,9 @@ impl Capture {
         }
         if let Some(border) = border_cookie {
             border.check()?;
+        }
+        for badge in badge_cookies {
+            badge.check()?;
         }
         reset.check()?;
         trigger.check()?;

@@ -165,10 +165,35 @@ pub enum Input {
     ReleaseAll,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum StreamStatus {
+    /// Normal active video streaming.
+    Active,
+    /// Selected `--window` exists in X11, but is currently minimized, hidden, or on another workspace.
+    WindowMinimized { id: u64, title: String },
+    /// Selected `--window` was closed or destroyed.
+    WindowClosed { id: u64 },
+    /// Selected `--app` has matching windows, but all are currently minimized or hidden.
+    AppMinimized { app: String },
+    /// Selected `--app` currently has no open windows.
+    WaitingForApp { app: String },
+    /// Selected `--screen` monitor is disconnected or disabled.
+    ScreenUnavailable { name: String },
+    /// Captured desktop/monitor is covered by an X11 screen locker.
+    ScreenLocked { locker: String },
+    /// Host display is powered off or asleep via X11 DPMS.
+    DisplayAsleep,
+    /// Host capture failed transiently and is retrying.
+    CaptureRetrying { detail: String },
+    /// KMS scanout is paused by the hall-of-mirrors guard while a viewer overlaps the display.
+    MirrorGuardPaused,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerMessage {
     Performance(Vec<crate::metrics::HostTiming>),
     Sources(Vec<Source>),
+    Status(StreamStatus),
     Encoder {
         source: u64,
         name: String,

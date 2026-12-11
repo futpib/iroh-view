@@ -12,6 +12,7 @@ mod graphics;
 mod host;
 mod metrics;
 mod mirror_guard;
+mod overlay;
 mod protocol;
 mod rate;
 mod vaapi;

@@ -1,4 +1,4 @@
-use crate::protocol::{Input, MAX_SOURCES, Selection, Source};
+use crate::protocol::{Input, MAX_SOURCES, Selection, Source, StreamStatus};
 use anyhow::{Result, bail, ensure};
 use glow::HasContext;
 use std::{
@@ -297,6 +297,201 @@ impl Display {
             "more than {MAX_SOURCES} sources selected"
         );
         Ok(selected)
+    }
+
+    /// Inspect why a selection currently has no visible video (e.g., minimized/hidden window,
+    /// closed window, app with no open windows, disconnected monitor) or why a screen/layout
+    /// capture may appear blank (screen locker or DPMS power-saving sleep).
+    pub fn inspect_selection_status(
+        &self,
+        selection: &Selection,
+        selected: &[Source],
+    ) -> StreamStatus {
+        if selected.is_empty() {
+            return match selection {
+                Selection::Window(id) => unsafe {
+                    let mut attr: xlib::XWindowAttributes = std::mem::zeroed();
+                    if (self.x.XGetWindowAttributes)(self.raw, *id, &mut attr) != 0 {
+                        let mut title = self.text(*id, "_NET_WM_NAME");
+                        if title.is_empty() {
+                            title = self.text(*id, "WM_NAME");
+                        }
+                        StreamStatus::WindowMinimized { id: *id, title }
+                    } else {
+                        StreamStatus::WindowClosed { id: *id }
+                    }
+                },
+                Selection::App(app) => {
+                    if self.has_any_window_for_app(app) {
+                        StreamStatus::AppMinimized { app: app.clone() }
+                    } else {
+                        StreamStatus::WaitingForApp { app: app.clone() }
+                    }
+                }
+                Selection::Screen(name) => StreamStatus::ScreenUnavailable { name: name.clone() },
+                Selection::Layout => StreamStatus::ScreenUnavailable {
+                    name: "Full screen layout".into(),
+                },
+            };
+        }
+        if matches!(selection, Selection::Screen(_) | Selection::Layout) {
+            if self.dpms_is_asleep() {
+                return StreamStatus::DisplayAsleep;
+            }
+            if let Some(locker) = self.detect_screen_locker(selected) {
+                return StreamStatus::ScreenLocked { locker };
+            }
+        }
+        StreamStatus::Active
+    }
+
+    fn has_any_window_for_app(&self, app: &str) -> bool {
+        let mut candidates = self.longs(self.root(), "_NET_CLIENT_LIST");
+        unsafe {
+            let (mut root, mut parent, mut children, mut n) = (0, 0, ptr::null_mut(), 0);
+            if (self.x.XQueryTree)(
+                self.raw,
+                self.root(),
+                &mut root,
+                &mut parent,
+                &mut children,
+                &mut n,
+            ) != 0
+                && !children.is_null()
+            {
+                for &w in std::slice::from_raw_parts(children, n as usize) {
+                    if !candidates.contains(&w) {
+                        candidates.push(w);
+                    }
+                }
+                (self.x.XFree)(children.cast());
+            }
+        }
+        for window in candidates {
+            let class = self.text(window, "WM_CLASS");
+            let win_app = class.split('\0').next_back().unwrap_or("");
+            if !win_app.is_empty()
+                && win_app != "IrohView"
+                && win_app.eq_ignore_ascii_case(app)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn dpms_is_asleep(&self) -> bool {
+        type DpmsQueryFn = unsafe extern "C" fn(*mut xlib::Display, *mut i32, *mut i32) -> i32;
+        type DpmsCapableFn = unsafe extern "C" fn(*mut xlib::Display) -> i32;
+        type DpmsInfoFn = unsafe extern "C" fn(*mut xlib::Display, *mut u16, *mut u8) -> i32;
+        struct DpmsFns {
+            query: DpmsQueryFn,
+            capable: DpmsCapableFn,
+            info: DpmsInfoFn,
+        }
+        static DPMS: std::sync::OnceLock<Option<DpmsFns>> = std::sync::OnceLock::new();
+        let Some(fns) = DPMS.get_or_init(|| unsafe {
+            let lib = libc::dlopen(c"libXext.so.6".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            if lib.is_null() {
+                return None;
+            }
+            let q = libc::dlsym(lib, c"DPMSQueryExtension".as_ptr());
+            let c = libc::dlsym(lib, c"DPMSCapable".as_ptr());
+            let i = libc::dlsym(lib, c"DPMSInfo".as_ptr());
+            if q.is_null() || c.is_null() || i.is_null() {
+                return None;
+            }
+            Some(DpmsFns {
+                query: std::mem::transmute::<*mut libc::c_void, DpmsQueryFn>(q),
+                capable: std::mem::transmute::<*mut libc::c_void, DpmsCapableFn>(c),
+                info: std::mem::transmute::<*mut libc::c_void, DpmsInfoFn>(i),
+            })
+        }) else {
+            return false;
+        };
+        unsafe {
+            let (mut ev, mut err) = (0, 0);
+            if (fns.query)(self.raw, &mut ev, &mut err) == 0 || (fns.capable)(self.raw) == 0 {
+                return false;
+            }
+            let (mut level, mut state) = (0u16, 0u8);
+            // DPMSModeOn == 0; Standby == 1, Suspend == 2, Off == 3.
+            (fns.info)(self.raw, &mut level, &mut state) != 0 && state != 0 && level != 0
+        }
+    }
+
+    fn detect_screen_locker(&self, sources: &[Source]) -> Option<String> {
+        const KNOWN_LOCKERS: &[&str] = &[
+            "i3lock",
+            "slock",
+            "xsecurelock",
+            "xscreensaver",
+            "light-locker",
+            "physlock",
+            "alock",
+            "xtrlock",
+            "betterlockscreen",
+            "gnome-screensaver",
+            "mate-screensaver",
+            "xfce4-screensaver",
+            "cinnamon-screensaver",
+            "kscreenlocker",
+        ];
+        let mut children_vec = Vec::new();
+        unsafe {
+            let (mut root, mut parent, mut children, mut n) = (0, 0, ptr::null_mut(), 0);
+            if (self.x.XQueryTree)(
+                self.raw,
+                self.root(),
+                &mut root,
+                &mut parent,
+                &mut children,
+                &mut n,
+            ) != 0
+                && !children.is_null()
+            {
+                children_vec = std::slice::from_raw_parts(children, n as usize).to_vec();
+                (self.x.XFree)(children.cast());
+            }
+        }
+        for &w in children_vec.iter().rev() {
+            let Ok((wx, wy, ww, wh)) = self.geometry(w) else {
+                continue;
+            };
+            let covers_source = sources.iter().any(|s| {
+                let x0 = i64::from(wx).max(i64::from(s.x));
+                let y0 = i64::from(wy).max(i64::from(s.y));
+                let x1 = (i64::from(wx) + i64::from(ww)).min(i64::from(s.x) + i64::from(s.width));
+                let y1 = (i64::from(wy) + i64::from(wh)).min(i64::from(s.y) + i64::from(s.height));
+                if x1 <= x0 || y1 <= y0 {
+                    return false;
+                }
+                let overlap = (x1 - x0) as u64 * (y1 - y0) as u64;
+                let area = u64::from(s.width) * u64::from(s.height);
+                area > 0 && overlap * 10 >= area * 8
+            });
+            if !covers_source {
+                continue;
+            }
+            let class = self.text(w, "WM_CLASS").to_ascii_lowercase();
+            let title = {
+                let t = self.text(w, "_NET_WM_NAME");
+                if t.is_empty() {
+                    self.text(w, "WM_NAME")
+                } else {
+                    t
+                }
+            }
+            .to_ascii_lowercase();
+            for &locker in KNOWN_LOCKERS {
+                if class.split('\0').any(|p| p == locker || p.starts_with(locker))
+                    || title.contains(locker)
+                {
+                    return Some(locker.to_owned());
+                }
+            }
+        }
+        None
     }
 
     pub fn is_iroh_view_window(&self, window: u64) -> bool {

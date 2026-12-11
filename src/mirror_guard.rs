@@ -1,6 +1,7 @@
 use anyhow::Result;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 use x11rb::{
@@ -14,12 +15,6 @@ use x11rb::{
     },
     rust_connection::RustConnection,
 };
-
-/// Dark charcoal fill (#18181c) drawn over visible `IrohView` viewer windows during root capture
-/// so local `--screen` / `--layout` mirroring cannot enter a visual hall-of-mirrors loop.
-pub const MASK_FILL_BGRA: [u8; 4] = [0x1c, 0x18, 0x18, 0xff];
-pub const MASK_FILL_PIXEL_24: u32 = 0x0018_181c;
-pub const MASK_FILL_PIXEL_32: u32 = 0xff18_181c;
 
 /// Subtle slate border (#3a3d4d) drawn along the exposed outer edges of a masked viewer window
 /// so the masked area reads as an intentional guard rather than a dead/blank region.
@@ -196,9 +191,68 @@ pub struct MaskRegions {
     pub borders: Vec<Rect>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeKind {
+    Full,
+    Compact,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadgePlacement {
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub kind: BadgeKind,
+}
+
 impl MaskRegions {
     pub fn is_empty(&self) -> bool {
         self.fills.is_empty()
+    }
+
+    /// Compute centered badge placements strictly inside exposed unoccluded fill rectangles so
+    /// badges never spill over opaque windows stacked above the viewer.
+    pub fn badge_placements(&self) -> Vec<BadgePlacement> {
+        let mut out = Vec::new();
+        for rect in &self.fills {
+            let (kind, bw, bh) = if rect.width >= crate::overlay::BADGE_FULL_W + 16
+                && rect.height >= crate::overlay::BADGE_FULL_H + 16
+            {
+                (
+                    BadgeKind::Full,
+                    crate::overlay::BADGE_FULL_W,
+                    crate::overlay::BADGE_FULL_H,
+                )
+            } else if rect.width >= crate::overlay::BADGE_COMPACT_W + 12
+                && rect.height >= crate::overlay::BADGE_COMPACT_H + 12
+            {
+                (
+                    BadgeKind::Compact,
+                    crate::overlay::BADGE_COMPACT_W,
+                    crate::overlay::BADGE_COMPACT_H,
+                )
+            } else {
+                continue;
+            };
+            let cx = rect.x + ((rect.width - bw) / 2) as i32;
+            let cy = rect.y + ((rect.height - bh) / 2) as i32;
+            if let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
+                i16::try_from(cx),
+                i16::try_from(cy),
+                u16::try_from(bw),
+                u16::try_from(bh),
+            ) {
+                out.push(BadgePlacement {
+                    x,
+                    y,
+                    width,
+                    height,
+                    kind,
+                });
+            }
+        }
+        out
     }
 }
 
@@ -278,7 +332,8 @@ pub fn is_iroh_view_wm_class(bytes: &[u8]) -> bool {
         .is_some_and(|class| class == "IrohView")
 }
 
-/// Paint `masks` into a 32-bit BGRA CPU frame buffer (`stride` bytes per row).
+/// Paint `masks` into a 32-bit BGRA CPU frame buffer (`stride` bytes per row): diagonal slate
+/// hatching across exposed viewer areas, outer border strips, and centered `MIRROR GUARD` badges.
 pub fn apply_bgra_masks(
     buf: &mut [u8],
     stride: usize,
@@ -289,8 +344,64 @@ pub fn apply_bgra_masks(
     if masks.is_empty() {
         return;
     }
-    fill_bgra_rects(buf, stride, width, height, &masks.fills, MASK_FILL_BGRA);
+    fill_bgra_hatch_rects(buf, stride, width, height, &masks.fills);
     fill_bgra_rects(buf, stride, width, height, &masks.borders, MASK_BORDER_BGRA);
+
+    static FULL_BADGE: OnceLock<Vec<u8>> = OnceLock::new();
+    static COMPACT_BADGE: OnceLock<Vec<u8>> = OnceLock::new();
+    for placement in masks.badge_placements() {
+        let badge = match placement.kind {
+            BadgeKind::Full => FULL_BADGE.get_or_init(crate::overlay::render_mirror_badge_full_bgra),
+            BadgeKind::Compact => {
+                COMPACT_BADGE.get_or_init(crate::overlay::render_mirror_badge_compact_bgra)
+            }
+        };
+        crate::overlay::blit_bgra(
+            buf,
+            stride,
+            width,
+            height,
+            badge,
+            u32::from(placement.width),
+            u32::from(placement.height),
+            i32::from(placement.x),
+            i32::from(placement.y),
+        );
+    }
+}
+
+fn fill_bgra_hatch_rects(
+    buf: &mut [u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+    rects: &[Rect],
+) {
+    let max_x = width as i64;
+    let max_y = height as i64;
+    for rect in rects {
+        let x0 = i64::from(rect.x).clamp(0, max_x) as usize;
+        let y0 = i64::from(rect.y).clamp(0, max_y) as usize;
+        let x1 = rect.right().clamp(0, max_x) as usize;
+        let y1 = rect.bottom().clamp(0, max_y) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        for row in y0..y1 {
+            let row_base = row * stride;
+            for col in x0..x1 {
+                let p = row_base + col * 4;
+                if p + 4 > buf.len() {
+                    break;
+                }
+                let rgba = crate::overlay::hatch_color(col, row);
+                buf[p] = rgba[2];
+                buf[p + 1] = rgba[1];
+                buf[p + 2] = rgba[0];
+                buf[p + 3] = rgba[3];
+            }
+        }
+    }
 }
 
 fn fill_bgra_rects(
@@ -332,16 +443,15 @@ fn fill_bgra_rects(
     }
 }
 
-/// Fill an entire BGRA video buffer with the solid hall-of-mirrors placeholder color.
+/// Fill an entire BGRA video buffer with the full-frame hall-of-mirrors placeholder card.
 pub fn fill_bgra_placeholder(buf: &mut [u8], stride: usize, width: u32, height: u32) {
-    let Some(full) = Rect::new(0, 0, width, height) else {
-        return;
-    };
-    let masks = MaskRegions {
-        fills: vec![full],
-        borders: full.border_strips(MASK_BORDER_PX).into_iter().flatten().collect(),
-    };
-    apply_bgra_masks(buf, stride, width, height, &masks);
+    crate::overlay::render_full_frame_bgra(
+        buf,
+        stride,
+        width,
+        height,
+        &crate::overlay::StatusCard::mirror_guard_kms(),
+    );
 }
 
 /// Returns whether the hall-of-mirrors guard is enabled given the client request and host env.
@@ -790,15 +900,16 @@ mod tests {
         // Border on outer edge
         assert_eq!(pixel(10, 12), MASK_BORDER_BGRA);
         assert_eq!(pixel(29, 27), MASK_BORDER_BGRA);
-        // Interior fill
-        assert_eq!(pixel(20, 20), MASK_FILL_BGRA);
+        // Interior fill uses diagonal hatch color at (20, 20)
+        let hatch = crate::overlay::hatch_color(20, 20);
+        assert_eq!(pixel(20, 20), [hatch[2], hatch[1], hatch[0], hatch[3]]);
     }
 
     #[test]
     fn live_xvfb_masks_viewer_respects_z_order_tracks_moves_and_reparenting() {
         use std::process::{Child, Command, Stdio};
         use x11rb::protocol::xproto::{
-            ConfigureWindowAux, CreateGCAux, CreateWindowAux, ImageFormat, PropMode,
+            ConfigureWindowAux, CreateGCAux, CreateWindowAux, FillStyle, ImageFormat, PropMode,
             SubwindowMode,
         };
         use x11rb::wrapper::ConnectionExt as _;
@@ -920,13 +1031,17 @@ mod tests {
         };
         // Red background untouched
         assert_eq!(rgb_at(&cpu_buf, 20, 20), [0xff, 0x00, 0x00]);
-        // Viewer outer border & interior masked (NOT green!)
+        // Viewer outer border & interior masked (diagonal hatch, NOT green!)
         assert_eq!(rgb_at(&cpu_buf, 100, 80), [0x3a, 0x3d, 0x4d]);
-        assert_eq!(rgb_at(&cpu_buf, 150, 150), [0x18, 0x18, 0x1c]);
+        let expected_hatch = crate::overlay::hatch_color(150, 150);
+        assert_eq!(
+            rgb_at(&cpu_buf, 150, 150),
+            [expected_hatch[0], expected_hatch[1], expected_hatch[2]]
+        );
         // Blue window stacked ABOVE viewer stays bright blue!
         assert_eq!(rgb_at(&cpu_buf, 250, 160), [0x00, 0x00, 0xff]);
 
-        // 2) Verify GPU-style X11 pixmap CopyArea + PolyFillRectangle produces identical masking.
+        // 2) Verify GPU-style X11 pixmap tiled hatch + border + CopyArea badge matches CPU masking.
         let pixmap = conn.generate_id().unwrap();
         conn.create_pixmap(depth, pixmap, root, 640, 480)
             .unwrap()
@@ -943,13 +1058,45 @@ mod tests {
         .unwrap()
         .check()
         .unwrap();
+        let tile = conn.generate_id().unwrap();
+        conn.create_pixmap(
+            depth,
+            tile,
+            root,
+            crate::overlay::HATCH_TILE_SIZE as u16,
+            crate::overlay::HATCH_TILE_SIZE as u16,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        let upload_gc = conn.generate_id().unwrap();
+        conn.create_gc(upload_gc, tile, &CreateGCAux::new().graphics_exposures(0))
+            .unwrap()
+            .check()
+            .unwrap();
+        conn.put_image(
+            ImageFormat::Z_PIXMAP,
+            tile,
+            upload_gc,
+            crate::overlay::HATCH_TILE_SIZE as u16,
+            crate::overlay::HATCH_TILE_SIZE as u16,
+            0,
+            0,
+            0,
+            depth,
+            &crate::overlay::render_hatch_tile_bgra(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
         let mask_gc = conn.generate_id().unwrap();
         conn.create_gc(
             mask_gc,
             pixmap,
             &CreateGCAux::new()
                 .graphics_exposures(0)
-                .foreground(MASK_FILL_PIXEL_24),
+                .fill_style(FillStyle::TILED)
+                .tile(tile),
         )
         .unwrap()
         .check()
@@ -990,7 +1137,10 @@ mod tests {
             .unwrap();
         assert_eq!(rgb_at(&gpu_img.data, 20, 20), [0xff, 0x00, 0x00]);
         assert_eq!(rgb_at(&gpu_img.data, 100, 80), [0x3a, 0x3d, 0x4d]);
-        assert_eq!(rgb_at(&gpu_img.data, 150, 150), [0x18, 0x18, 0x1c]);
+        assert_eq!(
+            rgb_at(&gpu_img.data, 150, 150),
+            [expected_hatch[0], expected_hatch[1], expected_hatch[2]]
+        );
         assert_eq!(rgb_at(&gpu_img.data, 250, 160), [0x00, 0x00, 0xff]);
 
         // 3) Move viewer dynamically — SubstructureNotify must refresh immediately without sleeping.
@@ -1001,6 +1151,16 @@ mod tests {
         conn.get_input_focus().unwrap().reply().unwrap();
         let moved = guard.masks().clone();
         assert_eq!(moved.fills, vec![Rect::new(380, 260, 200, 150).unwrap()]);
+        // Unoccluded 200x150 viewer qualifies for a centered compact MIRROR GUARD badge!
+        let badges = moved.badge_placements();
+        assert_eq!(badges.len(), 1);
+        assert_eq!(badges[0].kind, BadgeKind::Compact);
+        let mut badge_buf = raw.data.clone();
+        apply_bgra_masks(&mut badge_buf, stride, 640, 480, &moved);
+        let has_badge_text = (260..410usize).any(|y| {
+            (380..580usize).any(|x| rgb_at(&badge_buf, x, y) == [0xec, 0xee, 0xf5])
+        });
+        assert!(has_badge_text, "MIRROR GUARD badge text was not painted");
 
         // 4) Reparented WM frame (no WM_CLASS on frame, child has WM_CLASS=IrohView).
         conn.unmap_window(viewer).unwrap().check().unwrap();
@@ -1057,5 +1217,111 @@ mod tests {
         conn.get_input_focus().unwrap().reply().unwrap();
         assert!(guard.masks().is_empty());
         assert_eq!(guard.take_transition(), Some(false));
+
+        // 6) Verify live X11 StreamStatus detection (minimized vs closed window, app minimized vs
+        // waiting, disconnected monitor, and fullscreen screen locker).
+        let app_win = create_solid_win(root, 40, 40, 240, 160, 0x0044_6688);
+        conn.change_property8(
+            PropMode::REPLACE,
+            app_win,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"demo\0DemoApp\0",
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.change_property8(
+            PropMode::REPLACE,
+            app_win,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"Demo Window",
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.map_window(app_win).unwrap().check().unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
+
+        let xdisplay = crate::x11::Display::open_named(Some(&disp)).unwrap();
+        let sel_win = crate::protocol::Selection::Window(u64::from(app_win));
+        let sel_app = crate::protocol::Selection::App("DemoApp".into());
+
+        // Mapped -> Active.
+        let s = xdisplay.select(&sel_win).unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(
+            xdisplay.inspect_selection_status(&sel_win, &s),
+            crate::protocol::StreamStatus::Active
+        );
+
+        // Unmapped (minimized/other workspace) -> WindowMinimized + AppMinimized.
+        conn.unmap_window(app_win).unwrap().check().unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
+        let s = xdisplay.select(&sel_win).unwrap();
+        assert!(s.is_empty());
+        assert_eq!(
+            xdisplay.inspect_selection_status(&sel_win, &s),
+            crate::protocol::StreamStatus::WindowMinimized {
+                id: u64::from(app_win),
+                title: "Demo Window".into(),
+            }
+        );
+        assert_eq!(
+            xdisplay.inspect_selection_status(&sel_app, &[]),
+            crate::protocol::StreamStatus::AppMinimized {
+                app: "DemoApp".into(),
+            }
+        );
+
+        // Destroyed -> WindowClosed + WaitingForApp.
+        conn.destroy_window(app_win).unwrap().check().unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
+        assert_eq!(
+            xdisplay.inspect_selection_status(&sel_win, &[]),
+            crate::protocol::StreamStatus::WindowClosed {
+                id: u64::from(app_win),
+            }
+        );
+        assert_eq!(
+            xdisplay.inspect_selection_status(&sel_app, &[]),
+            crate::protocol::StreamStatus::WaitingForApp {
+                app: "DemoApp".into(),
+            }
+        );
+
+        // Disconnected screen -> ScreenUnavailable.
+        assert_eq!(
+            xdisplay.inspect_selection_status(
+                &crate::protocol::Selection::Screen("DP-99".into()),
+                &[]
+            ),
+            crate::protocol::StreamStatus::ScreenUnavailable {
+                name: "DP-99".into(),
+            }
+        );
+
+        // Fullscreen i3lock window covering layout -> ScreenLocked.
+        let locker = create_solid_win(root, 0, 0, 640, 480, 0x0000_0000);
+        conn.change_property8(
+            PropMode::REPLACE,
+            locker,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"i3lock\0i3lock\0",
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.map_window(locker).unwrap().check().unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
+        let layout = xdisplay.select(&crate::protocol::Selection::Layout).unwrap();
+        assert_eq!(
+            xdisplay.inspect_selection_status(&crate::protocol::Selection::Layout, &layout),
+            crate::protocol::StreamStatus::ScreenLocked {
+                locker: "i3lock".into(),
+            }
+        );
     }
 }

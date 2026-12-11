@@ -429,6 +429,84 @@ impl Display {
         }
     }
 
+    /// Actively grab the X11 keyboard and confine/grab the pointer to `window` so local
+    /// window-manager shortcuts (Alt+Tab, Super, Alt+F4, Super+Drag, etc.) go straight to
+    /// the viewer instead of the local desktop.
+    pub fn grab_window_input(&self, window: u64) -> Result<()> {
+        let mut kb_status = xlib::GrabNotViewable;
+        for _ in 0..15 {
+            kb_status = unsafe {
+                (self.x.XGrabKeyboard)(
+                    self.raw,
+                    window,
+                    0, // owner_events = False: deliver ALL key events directly to `window`
+                    xlib::GrabModeAsync,
+                    xlib::GrabModeAsync,
+                    xlib::CurrentTime,
+                )
+            };
+            if kb_status == xlib::GrabSuccess {
+                break;
+            }
+            if kb_status != xlib::AlreadyGrabbed && kb_status != xlib::GrabNotViewable {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if kb_status != xlib::GrabSuccess {
+            bail!("XGrabKeyboard failed (status {kb_status})");
+        }
+
+        let pointer_mask = (xlib::ButtonPressMask
+            | xlib::ButtonReleaseMask
+            | xlib::PointerMotionMask
+            | xlib::EnterWindowMask
+            | xlib::LeaveWindowMask) as u32;
+        let mut ptr_status = xlib::GrabNotViewable;
+        for _ in 0..15 {
+            ptr_status = unsafe {
+                (self.x.XGrabPointer)(
+                    self.raw,
+                    window,
+                    0, // owner_events = False: deliver pointer events (incl. Alt/Super+Click) to `window`
+                    pointer_mask,
+                    xlib::GrabModeAsync,
+                    xlib::GrabModeAsync,
+                    window, // confine pointer to the viewer window
+                    0,      // None: inherit the window's active cursor
+                    xlib::CurrentTime,
+                )
+            };
+            if ptr_status == xlib::GrabSuccess {
+                break;
+            }
+            if ptr_status != xlib::AlreadyGrabbed && ptr_status != xlib::GrabNotViewable {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if ptr_status != xlib::GrabSuccess {
+            unsafe {
+                (self.x.XUngrabKeyboard)(self.raw, xlib::CurrentTime);
+                (self.x.XFlush)(self.raw);
+            }
+            bail!("XGrabPointer failed (status {ptr_status})");
+        }
+        unsafe {
+            (self.x.XFlush)(self.raw);
+        }
+        Ok(())
+    }
+
+    /// Release active X11 keyboard and pointer grabs held by this display connection.
+    pub fn ungrab_window_input(&self) {
+        unsafe {
+            (self.x.XUngrabKeyboard)(self.raw, xlib::CurrentTime);
+            (self.x.XUngrabPointer)(self.raw, xlib::CurrentTime);
+            (self.x.XFlush)(self.raw);
+        }
+    }
+
     fn randr_physical_scale(&self, x: i32, y: i32, w: u32, h: u32) -> Option<f32> {
         let cx = i64::from(x) + i64::from(w) / 2;
         let cy = i64::from(y) + i64::from(h) / 2;
@@ -1875,6 +1953,8 @@ pub struct GlWindow {
     colormap: u64,
     hand_cursor: Option<u64>,
     hand_active: bool,
+    base_title: String,
+    grabbed: bool,
     pub width: u32,
     pub height: u32,
 }
@@ -1921,6 +2001,8 @@ impl GlWindow {
                         colormap,
                         hand_cursor: None,
                         hand_active: false,
+                        base_title: title.to_owned(),
+                        grabbed: false,
                         width,
                         height,
                     })
@@ -2076,6 +2158,8 @@ impl GlWindow {
                 colormap,
                 hand_cursor: None,
                 hand_active: false,
+                base_title: title.to_owned(),
+                grabbed: false,
                 width,
                 height,
             })
@@ -2148,6 +2232,30 @@ impl GlWindow {
             (self.display.x.XFlush)(self.display.raw);
         }
     }
+    pub fn set_title(&self, title: &str) {
+        if let Ok(name) = CString::new(title.replace('\0', "")) {
+            unsafe {
+                (self.display.x.XStoreName)(self.display.raw, self.window, name.as_ptr());
+                (self.display.x.XFlush)(self.display.raw);
+            }
+        }
+    }
+    pub fn grab_input(&mut self) -> Result<()> {
+        if self.grabbed {
+            return Ok(());
+        }
+        self.display.grab_window_input(self.window)?;
+        self.grabbed = true;
+        self.set_title(&format!("{} [GRABBED]", self.base_title));
+        Ok(())
+    }
+    pub fn ungrab_input(&mut self) {
+        self.display.ungrab_window_input();
+        if self.grabbed {
+            self.grabbed = false;
+            self.set_title(&self.base_title);
+        }
+    }
     pub fn connection_fd(&self) -> i32 {
         unsafe { (self.display.x.XConnectionNumber)(self.display.raw) }
     }
@@ -2170,6 +2278,7 @@ impl GlWindow {
 
 impl Drop for GlWindow {
     fn drop(&mut self) {
+        self.ungrab_input();
         drop(self.egl.take());
         unsafe {
             if let Some(glx) = &self.glx {
@@ -2864,5 +2973,110 @@ mod tests {
 
         // Wake display succeeds cleanly (resets screensaver and forces DPMS on when supported).
         display.wake_display().unwrap();
+    }
+
+    #[test]
+    fn input_grab_routes_wm_system_hotkeys_to_viewer_and_restores_on_ungrab() {
+        init().unwrap();
+        let Some(xvfb) = spawn_xvfb() else {
+            eprintln!("Xvfb not available; skipping live X11 grab test");
+            return;
+        };
+        let wm = Display::open_named(Some(&xvfb.display)).unwrap();
+        let viewer = Display::open_named(Some(&xvfb.display)).unwrap();
+        let injector = Display::open_named(Some(&xvfb.display)).unwrap();
+        let xt = xtest::Xf86vmode::open().unwrap();
+
+        let viewer_win = create_test_window(&viewer, 40, 40, 320, 240, "IrohView");
+        unsafe {
+            (viewer.x.XSelectInput)(
+                viewer.raw,
+                viewer_win,
+                xlib::KeyPressMask | xlib::KeyReleaseMask | xlib::FocusChangeMask,
+            );
+            (viewer.x.XSetInputFocus)(
+                viewer.raw,
+                viewer_win,
+                xlib::RevertToPointerRoot,
+                xlib::CurrentTime,
+            );
+            (viewer.x.XSync)(viewer.raw, 0);
+        }
+
+        // Mock WM registers a passive root grab on Super_L (0xffeb), just like i3/GNOME/KDE.
+        let super_sym: u64 = 0xffeb;
+        let super_code = unsafe { (wm.x.XKeysymToKeycode)(wm.raw, super_sym) };
+        assert!(super_code > 0, "Xvfb keymap should have a keycode for Super_L");
+        unsafe {
+            (wm.x.XSelectInput)(wm.raw, wm.root(), xlib::KeyPressMask | xlib::KeyReleaseMask);
+            (wm.x.XGrabKey)(
+                wm.raw,
+                super_code as i32,
+                xlib::AnyModifier,
+                wm.root(),
+                0,
+                xlib::GrabModeAsync,
+                xlib::GrabModeAsync,
+            );
+            (wm.x.XSync)(wm.raw, 0);
+        }
+
+        let drain_keypresses = |d: &Display| -> Vec<u32> {
+            let mut out = Vec::new();
+            unsafe {
+                (d.x.XSync)(d.raw, 0);
+                while (d.x.XPending)(d.raw) > 0 {
+                    let mut e: xlib::XEvent = std::mem::zeroed();
+                    (d.x.XNextEvent)(d.raw, &mut e);
+                    if e.get_type() == xlib::KeyPress {
+                        out.push(e.key.keycode);
+                    }
+                }
+            }
+            out
+        };
+        let tap_super = || unsafe {
+            (xt.XTestFakeKeyEvent)(injector.raw, super_code as u32, 1, 0);
+            (xt.XTestFakeKeyEvent)(injector.raw, super_code as u32, 0, 0);
+            (injector.x.XSync)(injector.raw, 0);
+            std::thread::sleep(Duration::from_millis(30));
+        };
+
+        // 1. Ungrabbed: passive WM grab intercepts Super_L; viewer does NOT receive it.
+        let _ = drain_keypresses(&wm);
+        let _ = drain_keypresses(&viewer);
+        tap_super();
+        assert!(
+            drain_keypresses(&wm).contains(&(super_code as u32)),
+            "WM passive grab should intercept Super_L while viewer is ungrabbed"
+        );
+        assert!(
+            !drain_keypresses(&viewer).contains(&(super_code as u32)),
+            "ungrabbed viewer should not receive WM-grabbed Super_L"
+        );
+
+        // 2. Grabbed: active keyboard+pointer grab routes Super_L straight to viewer.
+        viewer.grab_window_input(viewer_win).unwrap();
+        let _ = drain_keypresses(&wm);
+        let _ = drain_keypresses(&viewer);
+        tap_super();
+        assert!(
+            drain_keypresses(&viewer).contains(&(super_code as u32)),
+            "grabbed viewer must receive Super_L directly"
+        );
+        assert!(
+            !drain_keypresses(&wm).contains(&(super_code as u32)),
+            "WM must not intercept Super_L while viewer holds active grab"
+        );
+
+        // 3. Ungrabbed again: WM regains Super_L.
+        viewer.ungrab_window_input();
+        let _ = drain_keypresses(&wm);
+        let _ = drain_keypresses(&viewer);
+        tap_super();
+        assert!(
+            drain_keypresses(&wm).contains(&(super_code as u32)),
+            "WM must receive Super_L again after viewer ungrabs"
+        );
     }
 }

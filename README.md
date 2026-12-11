@@ -77,7 +77,8 @@ Live display switching and viewer hotkeys work over the existing Iroh connection
 - `Ctrl+Alt+Shift+M` (`<Esc>+M`) — open the interactive spatial Display Switcher overlay
 - `Ctrl+Alt+Shift+Click` (in layout view) — zoom directly into the clicked monitor
 - `Ctrl+Alt+Shift+X` / `F` (`<Esc>+F`) — toggle fullscreen
-- `Ctrl+Alt+Shift+Z` (tap `<Esc>` / `<Esc>+I`) — pause/resume input forwarding live
+- `Ctrl+Alt+Shift+Z` (tap `<Esc>` / `<Esc>+Z`) — grab/ungrab keyboard & pointer (`XGrabKeyboard` + `XGrabPointer`) so OS/WM system hotkeys (`Alt+Tab`, `Super`, `Super+1..9`, `Alt+F4`, `Alt+Drag`, etc.) go straight through to the remote host; stays grabbed or released until toggled again (or pass `--grab` / `grab = true` in `config.toml` to start grabbed)
+- `Ctrl+Alt+Shift+I` (`<Esc>+I`) — pause/resume remote input forwarding
 - `Ctrl+Alt+Shift+H` (hold `<Esc>`) — toggle the hotkey cheatsheet overlay (also shown while connecting and for ~1 s after the first remote frame)
 - `Ctrl+Alt+Shift+Q` (`<Esc>+Q`) — quit viewer
 
@@ -96,7 +97,7 @@ iroh-view config init
 iroh-view config show
 ```
 
-Supported sections are `[hotkeys]`, `[view]`, `[host]`, and named `[targets.<name>]` presets (invoked via `iroh-view view <name>` or `iroh-view sources <name>`). Precedence is **explicit CLI flags > environment variables > `[targets.<name>]` > `[view]` / `[hotkeys]` / `[host]` > built-in defaults**. Boolean config options can be reversed on the CLI with `--no-fullscreen`, `--no-separate`, `--no-adaptive-bitrate`, `--no-intra-refresh`, `--no-audio`, `--no-input`, `--mirror-guard` / `--no-mirror-guard`, and `--relay` / `--no-relay`.
+Supported sections are `[hotkeys]`, `[view]`, `[host]`, and named `[targets.<name>]` presets (invoked via `iroh-view view <name>` or `iroh-view sources <name>`). Precedence is **explicit CLI flags > environment variables > `[targets.<name>]` > `[view]` / `[hotkeys]` / `[host]` > built-in defaults**. Boolean config options can be reversed on the CLI with `--no-fullscreen`, `--no-grab`, `--no-separate`, `--no-adaptive-bitrate`, `--no-intra-refresh`, `--no-audio`, `--no-input`, `--mirror-guard` / `--no-mirror-guard`, and `--relay` / `--no-relay`.
 
 ```toml
 [hotkeys]

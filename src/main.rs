@@ -167,6 +167,12 @@ enum Command {
         /// Start the viewer window windowed (overrides fullscreen = true in config.toml).
         #[arg(long, conflicts_with = "fullscreen")]
         no_fullscreen: bool,
+        /// Start with keyboard and pointer grabbed so local OS/WM hotkeys (Alt+Tab, Super, etc.) go through to the remote host.
+        #[arg(long, conflicts_with = "no_grab")]
+        grab: bool,
+        /// Do not grab keyboard and pointer on startup (overrides grab = true in config.toml).
+        #[arg(long, conflicts_with = "grab")]
+        no_grab: bool,
         /// Viewer hotkey style: moonlight (default: Ctrl+Alt+Shift), looking-glass (escape key), both, or none.
         #[arg(long)]
         hotkey_style: Option<String>,
@@ -335,6 +341,8 @@ fn resolve_view_plan(
     no_mirror_guard: bool,
     fullscreen: bool,
     no_fullscreen: bool,
+    grab: bool,
+    no_grab: bool,
     hotkey_style: Option<String>,
     hotkey_chord: Option<String>,
     escape_key: Option<String>,
@@ -471,6 +479,7 @@ fn resolve_view_plan(
     let options = viewer::ViewerOptions {
         separate: bool_override(separate, no_separate, view_cfg.separate, false),
         fullscreen: bool_override(fullscreen, no_fullscreen, view_cfg.fullscreen, false),
+        grab: bool_override(grab, no_grab, view_cfg.grab, false),
         hotkeys,
         scale_override: view_cfg.scale,
         duration: None,
@@ -550,6 +559,8 @@ async fn run(command: Command, cfg: config::Config) -> Result<()> {
             no_mirror_guard,
             fullscreen,
             no_fullscreen,
+            grab,
+            no_grab,
             hotkey_style,
             hotkey_chord,
             escape_key,
@@ -589,6 +600,8 @@ async fn run(command: Command, cfg: config::Config) -> Result<()> {
                     no_mirror_guard,
                     fullscreen,
                     no_fullscreen,
+                    grab,
+                    no_grab,
                     hotkey_style,
                     hotkey_chord,
                     escape_key,
@@ -771,6 +784,7 @@ mod tests {
         assert!(
             Cli::try_parse_from(["iroh-view", "view", "--fullscreen", "--no-fullscreen"]).is_err()
         );
+        assert!(Cli::try_parse_from(["iroh-view", "view", "--grab", "--no-grab"]).is_err());
         assert!(
             Cli::try_parse_from(["iroh-view", "--config", "a.toml", "--no-config", "config", "show"])
                 .is_err()
@@ -830,6 +844,7 @@ scale = 2.0
 [targets.work]
 destination = "ssh:alice@workstation"
 screen = "DP-0"
+grab = true
 bitrate = 30000
 audio = false
 "#,
@@ -869,6 +884,8 @@ audio = false
             no_mirror_guard,
             fullscreen,
             no_fullscreen,
+            grab,
+            no_grab,
             hotkey_style,
             hotkey_chord,
             escape_key,
@@ -909,6 +926,8 @@ audio = false
             no_mirror_guard,
             fullscreen,
             no_fullscreen,
+            grab,
+            no_grab,
             hotkey_style,
             hotkey_chord,
             escape_key,
@@ -921,6 +940,7 @@ audio = false
         assert!(req.input);
         assert!(!req.mirror_guard);
         assert!(opts.fullscreen);
+        assert!(opts.grab);
         assert_eq!(opts.scale_override, Some(2.0));
         assert_eq!(opts.hotkeys.style, hotkeys::HotkeyStyle::LookingGlass);
         assert_eq!(opts.hotkeys.escape_key.unwrap().label, "F12");
@@ -932,6 +952,7 @@ audio = false
             "work",
             "--layout",
             "--no-fullscreen",
+            "--no-grab",
             "--mirror-guard",
             "--audio",
             "--qp",
@@ -971,6 +992,8 @@ audio = false
             no_mirror_guard,
             fullscreen,
             no_fullscreen,
+            grab,
+            no_grab,
             hotkey_style,
             hotkey_chord,
             escape_key,
@@ -1011,6 +1034,8 @@ audio = false
             no_mirror_guard,
             fullscreen,
             no_fullscreen,
+            grab,
+            no_grab,
             hotkey_style,
             hotkey_chord,
             escape_key,
@@ -1021,6 +1046,7 @@ audio = false
         assert!(req.audio);
         assert!(req.mirror_guard);
         assert!(!opts.fullscreen);
+        assert!(!opts.grab);
         assert_eq!(opts.hotkeys.style, hotkeys::HotkeyStyle::Moonlight);
         assert_eq!(opts.hotkeys.escape_key, None);
     }

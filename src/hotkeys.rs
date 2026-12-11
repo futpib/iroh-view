@@ -321,6 +321,16 @@ impl HotkeyConfig {
         self.chord.is_some() || self.escape_key.is_some()
     }
 
+    /// Short human-readable label for the active grab/ungrab hotkey (for toast prompts).
+    pub fn grab_shortcut_hint(&self) -> String {
+        match (self.chord, self.escape_key) {
+            (Some(c), Some(e)) => format!("{}+Z or Tap {}", c.display(), e.label),
+            (Some(c), None) => format!("{}+Z", c.display()),
+            (None, Some(e)) => format!("Tap {}", e.label),
+            (None, None) => "disabled".into(),
+        }
+    }
+
     /// Return `(action_label, shortcut_text)` rows for the full hotkey cheatsheet modal.
     pub fn cheatsheet_rows(&self) -> Vec<(String, String)> {
         let mut rows = Vec::new();
@@ -339,13 +349,14 @@ impl HotkeyConfig {
         rows.push(("Cycle Monitor".into(), fmt("Tab / [ / ]", "Tab / [ / ]")));
         rows.push(("Display Switcher".into(), fmt("M", "M")));
         rows.push(("Fullscreen Toggle".into(), fmt("X / F", "F / X")));
-        let input_bind = match (self.chord, self.escape_key) {
-            (Some(c), Some(e)) => format!("{}+Z  |  Tap {} / {}+I", c.display(), e.label, e.label),
+        let grab_bind = match (self.chord, self.escape_key) {
+            (Some(c), Some(e)) => format!("{}+Z  |  Tap {} / {}+Z", c.display(), e.label, e.label),
             (Some(c), None) => format!("{}+Z", c.display()),
-            (None, Some(e)) => format!("Tap {} / {}+I", e.label, e.label),
+            (None, Some(e)) => format!("Tap {} / {}+Z", e.label, e.label),
             (None, None) => "Disabled".into(),
         };
-        rows.push(("Toggle Input".into(), input_bind));
+        rows.push(("Grab Input (Sys Keys)".into(), grab_bind));
+        rows.push(("Pause/Resume Input".into(), fmt("I", "I")));
         let help_bind = match (self.chord, self.escape_key) {
             (Some(c), Some(e)) => format!("{}+H  |  Hold {}", c.display(), e.label),
             (Some(c), None) => format!("{}+H", c.display()),
@@ -371,7 +382,7 @@ impl HotkeyConfig {
                         e.label
                     ),
                     format!(
-                        "[X] Fullscreen   [Z / Tap {}] Input   [H / Hold {}] Hotkeys   [Q] Quit",
+                        "[X] Fullscreen   [Z / Tap {}] Grab Input   [H / Hold {}] Hotkeys   [Q] Quit",
                         e.label, e.label
                     ),
                 ]
@@ -380,14 +391,16 @@ impl HotkeyConfig {
                 let p = c.display();
                 vec![
                     format!("{p}:  [F1-F12 / 1-9] Screen   [0] Layout   [M] Switcher"),
-                    "[X] Fullscreen   [Z] Toggle Input   [H] Hotkeys   [Q] Quit".into(),
+                    "[X] Fullscreen   [Z] Grab Input   [H] Hotkeys   [Q] Quit".into(),
                 ]
             }
             (None, Some(e)) => {
                 let k = e.label;
                 vec![
                     format!("{k}:  [1-9 / F1-F12] Screen   [0] Layout   [M] Switcher"),
-                    format!("[F] Fullscreen   [Tap {k}] Input   [Hold {k}] Hotkeys   [Q] Quit"),
+                    format!(
+                        "[F] Fullscreen   [Tap {k}] Grab Input   [Hold {k}] Hotkeys   [Q] Quit"
+                    ),
                 ]
             }
             (None, None) => Vec::new(),
@@ -403,6 +416,7 @@ pub enum HotkeyAction {
     ToggleSwitcher,
     ToggleCheatsheet,
     ToggleFullscreen,
+    ToggleGrab,
     ToggleInput,
     Quit,
 }
@@ -482,7 +496,7 @@ impl HotkeyState {
                 } else {
                     let action = if let Some(since) = self.escape_down_since.take() {
                         if !self.escape_combo_used && since.elapsed() <= ESCAPE_TAP_MAX_DURATION {
-                            Some(HotkeyAction::ToggleInput)
+                            Some(HotkeyAction::ToggleGrab)
                         } else {
                             None
                         }
@@ -539,8 +553,10 @@ pub fn map_action_keysym(keysym: u64, reverse_tab: bool) -> Option<HotkeyAction>
         0x48 | 0x68 | 0x3f | 0x2f => Some(HotkeyAction::ToggleCheatsheet),
         // X/x (Moonlight) or F/f (Looking Glass) -> Toggle fullscreen
         0x58 | 0x78 | 0x46 | 0x66 => Some(HotkeyAction::ToggleFullscreen),
-        // Z/z (Moonlight) or I/i (Looking Glass) -> Toggle input forwarding
-        0x5a | 0x7a | 0x49 | 0x69 => Some(HotkeyAction::ToggleInput),
+        // Z/z (Moonlight) or G/g -> Toggle X11 keyboard+pointer grab (system keys -> remote)
+        0x5a | 0x7a | 0x47 | 0x67 => Some(HotkeyAction::ToggleGrab),
+        // I/i -> Pause/resume remote input forwarding
+        0x49 | 0x69 => Some(HotkeyAction::ToggleInput),
         // Q/q -> Quit viewer
         0x51 | 0x71 => Some(HotkeyAction::Quit),
         _ => None,
@@ -611,6 +627,18 @@ mod tests {
             (true, Some(HotkeyAction::ToggleFullscreen))
         );
 
+        // Ctrl+Alt+Shift+Z -> grab/ungrab input (Moonlight convention)
+        assert_eq!(
+            state.handle_key(0x7a, 52, mods, true),
+            (true, Some(HotkeyAction::ToggleGrab))
+        );
+
+        // Ctrl+Alt+Shift+I -> pause/resume input forwarding
+        assert_eq!(
+            state.handle_key(0x69, 31, mods, true),
+            (true, Some(HotkeyAction::ToggleInput))
+        );
+
         // Plain X without chord passes through to remote host.
         assert_eq!(state.handle_key(0x78, 53, 0, true), (false, None));
     }
@@ -618,14 +646,15 @@ mod tests {
     #[test]
     fn looking_glass_escape_key_supports_tap_combo_and_hold() {
         let cfg = HotkeyConfig::resolve(Some("looking-glass"), None, Some("F12")).unwrap();
+        assert_eq!(cfg.grab_shortcut_hint(), "Tap F12");
         let f12 = cfg.escape_key.unwrap().keysym;
         let mut state = HotkeyState::new(cfg);
 
-        // Tap F12 -> ToggleInput
+        // Tap F12 -> ToggleGrab (Looking Glass capture toggle)
         assert_eq!(state.handle_key(f12, 96, 0, true), (true, None));
         assert_eq!(
             state.handle_key(f12, 96, 0, false),
-            (true, Some(HotkeyAction::ToggleInput))
+            (true, Some(HotkeyAction::ToggleGrab))
         );
 
         // F12 + M -> ToggleSwitcher, and releasing F12 does NOT also toggle input.

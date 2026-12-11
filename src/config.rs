@@ -95,6 +95,7 @@ pub struct ViewConfig {
 
     pub separate: Option<bool>,
     pub fullscreen: Option<bool>,
+    pub grab: Option<bool>,
     pub fps: Option<u32>,
     pub bitrate: Option<u32>,
     pub adaptive_bitrate: Option<bool>,
@@ -132,6 +133,7 @@ pub struct TargetConfig {
 
     pub separate: Option<bool>,
     pub fullscreen: Option<bool>,
+    pub grab: Option<bool>,
     pub fps: Option<u32>,
     pub bitrate: Option<u32>,
     pub adaptive_bitrate: Option<bool>,
@@ -364,6 +366,7 @@ impl TargetConfig {
             pick,
             separate: self.separate.or(base.separate),
             fullscreen: self.fullscreen.or(base.fullscreen),
+            grab: self.grab.or(base.grab),
             fps: self.fps.or(base.fps),
             bitrate,
             adaptive_bitrate,
@@ -627,6 +630,7 @@ pub fn starter_template() -> &'static str {
 
 # Presentation & stream defaults
 # fullscreen = false
+# grab = false            # start with keyboard+pointer grabbed (system keys -> remote; Ctrl+Alt+Shift+Z to toggle)
 # separate = false
 # fps = 60
 # bitrate = 12000

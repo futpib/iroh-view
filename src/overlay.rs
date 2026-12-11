@@ -45,6 +45,7 @@ pub enum CardAction {
     CloseViewer,
     SwitchSelection(Selection),
     ToggleFullscreen,
+    ToggleGrab,
     ToggleInput,
     ToggleSwitcher,
     ToggleCheatsheet,
@@ -1097,7 +1098,7 @@ pub fn render_switcher_rgba(
     active_selection: &Selection,
     selected_idx: usize,
     fullscreen: bool,
-    input_enabled: bool,
+    input_grabbed: bool,
     hovered: Option<usize>,
     pressed: Option<usize>,
     dpi_scale: f32,
@@ -1319,12 +1320,12 @@ pub fn render_switcher_rgba(
             primary: false,
         },
         CardButton {
-            label: if input_enabled {
-                "[Z] INPUT: ON".into()
+            label: if input_grabbed {
+                "[Z] GRAB: ON".into()
             } else {
-                "[Z] INPUT: OFF".into()
+                "[Z] GRAB: OFF".into()
             },
-            action: CardAction::ToggleInput,
+            action: CardAction::ToggleGrab,
             primary: false,
         },
         CardButton {

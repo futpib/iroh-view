@@ -36,6 +36,7 @@ const TOAST_DURATION: Duration = Duration::from_millis(1500);
 pub struct ViewerOptions {
     pub separate: bool,
     pub fullscreen: bool,
+    pub grab: bool,
     pub hotkeys: HotkeyConfig,
     pub scale_override: Option<f32>,
     pub duration: Option<u64>,
@@ -56,7 +57,7 @@ enum OverlaySpec {
         active_selection: Selection,
         selected_idx: usize,
         fullscreen: bool,
-        input_enabled: bool,
+        input_grabbed: bool,
     },
     Cheatsheet {
         config: HotkeyConfig,
@@ -1093,7 +1094,7 @@ void main() {
                             active_selection,
                             selected_idx,
                             fullscreen,
-                            input_enabled,
+                            input_grabbed,
                         } => crate::overlay::render_switcher_rgba(
                             ow,
                             oh,
@@ -1101,7 +1102,7 @@ void main() {
                             active_selection,
                             *selected_idx,
                             *fullscreen,
-                            *input_enabled,
+                            *input_grabbed,
                             hovered,
                             pressed,
                             self.dpi_scale,
@@ -1607,6 +1608,7 @@ pub async fn run(
     let ViewerOptions {
         separate,
         fullscreen,
+        grab,
         hotkeys,
         scale_override,
         duration,
@@ -1766,6 +1768,7 @@ pub async fn run(
             &request,
             separate,
             fullscreen,
+            grab,
             hotkeys,
             scale_override,
             duration,
@@ -1822,6 +1825,7 @@ fn ui(
     request: &StreamRequest,
     separate: bool,
     initial_fullscreen: bool,
+    initial_grab: bool,
     hotkey_config: HotkeyConfig,
     scale_override: Option<f32>,
     duration: Option<u64>,
@@ -1860,6 +1864,9 @@ fn ui(
     let input_allowed = request.input;
     let mut input_active = request.input;
     let mut fullscreen = initial_fullscreen;
+    let mut grab_desired = initial_grab && input_allowed && hotkey_config.is_enabled();
+    let mut grab_canvas: Option<u64> = None;
+    let mut active_canvas_id: Option<u64> = None;
     let mut hotkey_state = HotkeyState::new(hotkey_config);
     let mut modal = ModalOverlay::None;
     let mut hold_cheatsheet_was_active = false;
@@ -2062,8 +2069,36 @@ fn ui(
         }
 
         // 2. Process X11 viewer events, hotkeys, interactive overlays, and remote input forwarding.
+        // If a grabbed canvas was removed (e.g. separate-window source closed), clear grab tracking.
+        if let Some(gid) = grab_canvas
+            && !canvases.contains_key(&gid)
+        {
+            grab_canvas = None;
+        }
+        if grab_desired && grab_canvas.is_none() {
+            let target_id = active_canvas_id
+                .filter(|id| canvases.contains_key(id))
+                .or_else(|| canvases.keys().next().copied());
+            if let Some(id) = target_id
+                && let Some(canvas) = canvases.get_mut(&id)
+                && canvas.window.grab_input().is_ok()
+            {
+                grab_canvas = Some(id);
+                toast = Some((
+                    "INPUT GRABBED".into(),
+                    format!(
+                        "System hotkeys -> remote  |  {} to release",
+                        hotkey_state.config.grab_shortcut_hint()
+                    ),
+                    Accent::Blue,
+                    Instant::now(),
+                ));
+                canvas.dirty = true;
+            }
+        }
+
         let mut pending_actions: Vec<CardAction> = Vec::new();
-        for canvas in canvases.values_mut() {
+        for (&canvas_id, canvas) in canvases.iter_mut() {
             let events = canvas.window.events();
             let mut idx = 0;
             while idx < events.len() {
@@ -2072,6 +2107,12 @@ fn ui(
                 let kind = event.get_type();
                 if kind == xlib::ClientMessage {
                     break 'ui;
+                }
+                if matches!(
+                    kind,
+                    xlib::FocusIn | xlib::KeyPress | xlib::ButtonPress | xlib::MotionNotify
+                ) {
+                    active_canvas_id = Some(canvas_id);
                 }
                 // Filter X11 auto-repeat KeyRelease+KeyPress pairs on the configured escape key so
                 // holding the escape key for the cheatsheet never stutters.
@@ -2097,7 +2138,22 @@ fn ui(
                     }
                     canvas.dirty = true;
                 }
-                if kind == xlib::FocusOut {
+                if kind == xlib::UnmapNotify && grab_canvas == Some(canvas_id) {
+                    canvas.window.ungrab_input();
+                    grab_canvas = None;
+                    grab_desired = false;
+                    hotkey_state.reset();
+                    if input_active {
+                        let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
+                    }
+                }
+                let synthetic_grab_focus = kind == xlib::FocusOut
+                    && unsafe {
+                        event.focus_change.mode == xlib::NotifyUngrab
+                            || (grab_canvas == Some(canvas_id)
+                                && event.focus_change.mode == xlib::NotifyGrab)
+                    };
+                if kind == xlib::FocusOut && !synthetic_grab_focus {
                     hotkey_state.reset();
                 }
 
@@ -2264,7 +2320,7 @@ fn ui(
                                 keysym: (canvas.window.display.x.XLookupKeysym)(&mut event.key, 0),
                                 down: kind == xlib::KeyPress,
                             }),
-                        xlib::FocusOut => Some(Input::ReleaseAll),
+                        xlib::FocusOut if !synthetic_grab_focus => Some(Input::ReleaseAll),
                         _ => None,
                     }
                 };
@@ -2327,6 +2383,9 @@ fn ui(
                     }
                 }
                 CardAction::ToggleFullscreen => {
+                    if input_active {
+                        let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
+                    }
                     fullscreen = !fullscreen;
                     for canvas in canvases.values() {
                         canvas.window.set_fullscreen(fullscreen);
@@ -2342,6 +2401,76 @@ fn ui(
                         Instant::now(),
                     ));
                 }
+                CardAction::ToggleGrab => {
+                    if !input_allowed {
+                        toast = Some((
+                            "INPUT READ-ONLY".into(),
+                            "Started with --no-input (or local screen without --input)".into(),
+                            Accent::Amber,
+                            Instant::now(),
+                        ));
+                    } else if !hotkey_state.config.is_enabled() {
+                        toast = Some((
+                            "CANNOT GRAB INPUT".into(),
+                            "Hotkeys are disabled; enable hotkeys so you can ungrab".into(),
+                            Accent::Amber,
+                            Instant::now(),
+                        ));
+                    } else if grab_canvas.is_some() || grab_desired {
+                        grab_desired = false;
+                        if let Some(gid) = grab_canvas.take()
+                            && let Some(canvas) = canvases.get_mut(&gid)
+                        {
+                            canvas.window.ungrab_input();
+                        }
+                        if input_active {
+                            let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
+                        }
+                        toast = Some((
+                            "INPUT RELEASED".into(),
+                            format!(
+                                "Local system hotkeys restored  |  {} to grab",
+                                hotkey_state.config.grab_shortcut_hint()
+                            ),
+                            Accent::Amber,
+                            Instant::now(),
+                        ));
+                    } else {
+                        input_active = true;
+                        let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
+                        let target_id = active_canvas_id
+                            .filter(|id| canvases.contains_key(id))
+                            .or_else(|| canvases.keys().next().copied());
+                        if let Some(id) = target_id
+                            && let Some(canvas) = canvases.get_mut(&id)
+                        {
+                            match canvas.window.grab_input() {
+                                Ok(()) => {
+                                    grab_desired = true;
+                                    grab_canvas = Some(id);
+                                    toast = Some((
+                                        "INPUT GRABBED".into(),
+                                        format!(
+                                            "System hotkeys -> remote  |  {} to release",
+                                            hotkey_state.config.grab_shortcut_hint()
+                                        ),
+                                        Accent::Blue,
+                                        Instant::now(),
+                                    ));
+                                }
+                                Err(e) => {
+                                    grab_desired = false;
+                                    toast = Some((
+                                        "INPUT GRAB FAILED".into(),
+                                        format!("{e:#}"),
+                                        Accent::Amber,
+                                        Instant::now(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 CardAction::ToggleInput => {
                     if !input_allowed {
                         toast = Some((
@@ -2353,6 +2482,12 @@ fn ui(
                     } else {
                         input_active = !input_active;
                         if !input_active {
+                            grab_desired = false;
+                            if let Some(gid) = grab_canvas.take()
+                                && let Some(canvas) = canvases.get_mut(&gid)
+                            {
+                                canvas.window.ungrab_input();
+                            }
                             let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
                         }
                         toast = Some((
@@ -2494,7 +2629,7 @@ fn ui(
                     active_selection: active_selection.clone(),
                     selected_idx: selected,
                     fullscreen,
-                    input_enabled: input_active,
+                    input_grabbed: grab_canvas.is_some(),
                 }),
                 ModalOverlay::Cheatsheet => Some(OverlaySpec::Cheatsheet {
                     config: hotkey_state.config.clone(),
@@ -2581,6 +2716,11 @@ fn ui(
         }
     }
 
+    if let Some(gid) = grab_canvas.take()
+        && let Some(canvas) = canvases.get_mut(&gid)
+    {
+        canvas.window.ungrab_input();
+    }
     if let Some(canvas) = canvases.values().next() {
         stats.last_display_pixel = canvas.sample();
     }
@@ -2668,6 +2808,7 @@ fn hotkey_to_card_action(
         HotkeyAction::ToggleSwitcher => Some(CardAction::ToggleSwitcher),
         HotkeyAction::ToggleCheatsheet => Some(CardAction::ToggleCheatsheet),
         HotkeyAction::ToggleFullscreen => Some(CardAction::ToggleFullscreen),
+        HotkeyAction::ToggleGrab => Some(CardAction::ToggleGrab),
         HotkeyAction::ToggleInput => Some(CardAction::ToggleInput),
         HotkeyAction::Quit => Some(CardAction::CloseViewer),
     }

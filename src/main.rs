@@ -98,8 +98,8 @@ enum Command {
         /// Capture backend: auto, x11, kms, or pipewire.
         #[arg(long, default_value = "auto")]
         capture: String,
-        /// Encoder speed/quality tradeoff: fast, balanced (default), or high.
-        #[arg(long, default_value = "balanced")]
+        /// Quality preset: auto (default; adapts preset, bitrate, FEC, and intra-refresh to CPU/GPU load and network), fast, balanced, or high.
+        #[arg(long, default_value = "auto")]
         quality: String,
         #[arg(long)]
         audio: bool,

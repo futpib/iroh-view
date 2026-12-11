@@ -543,7 +543,19 @@ enum InputCommand {
 
 enum CaptureCommand {
     Keyframe(u64),
-    Bitrate(u32),
+    Reconfigure {
+        bitrate: u32,
+        quality: EncodeQuality,
+        intra_refresh: bool,
+    },
+}
+
+#[derive(Default)]
+struct LiveHostLoad {
+    encode_p95_ms: f64,
+    producer_drops: u64,
+    supports_intra_refresh: bool,
+    initial_tier: Option<EncodeQuality>,
 }
 
 fn input(
@@ -595,6 +607,7 @@ fn capture(
     commands: std::sync::mpsc::Receiver<CaptureCommand>,
     stop: Arc<AtomicBool>,
     input: Option<std::sync::mpsc::SyncSender<InputCommand>>,
+    load: Arc<Mutex<LiveHostLoad>>,
 ) -> Result<()> {
     let initial_display = x11::Display::open()?;
     let initial_selected = initial_display.select(&request.selection)?;
@@ -644,9 +657,26 @@ fn capture(
     let mut sources = Vec::new();
     let mut initialized = false;
     let mut pending_sources: Option<Vec<Source>> = Some(initial_selected);
+    let auto_quality = EncodeQuality::is_auto(&request.quality);
+    let adapt_bitrate = request.qp.is_none() && (request.adaptive_bitrate || auto_quality);
     let mut bitrate = request.bitrate;
+    let mut current_quality = if auto_quality {
+        pending_sources
+            .as_ref()
+            .and_then(|s| s.first())
+            .map(|s| {
+                crate::rate::initial_auto_tier(s.width, s.height, request.fps, &request.encoder)
+            })
+            .unwrap_or(EncodeQuality::Balanced)
+    } else {
+        EncodeQuality::parse(&request.quality)
+    };
+    let mut current_intra_refresh = request.intra_refresh;
+    load.lock().unwrap().initial_tier = Some(current_quality);
     let mirror_guard = crate::mirror_guard::is_enabled(request.mirror_guard);
     let mut measured = Instant::now();
+    let mut load_measured = Instant::now();
+    let mut cumulative_producer_drops = 0u64;
     let mut cursor = crate::cursor::CursorTracker::open().ok();
     let period = Duration::from_secs_f64(1.0 / request.fps as f64);
     let mut next_frame = Instant::now();
@@ -664,12 +694,23 @@ fn capture(
             }
             tx.blocking_send(Output::Control(ServerMessage::Sources(selected.clone())))?;
             let ids: HashSet<_> = selected.iter().map(|s| s.id).collect();
-            tracks.retain(|id, _| ids.contains(id));
+            tracks.retain(|id, t| {
+                if ids.contains(id) {
+                    true
+                } else {
+                    cumulative_producer_drops = cumulative_producer_drops
+                        .saturating_add(t.metrics.lock().unwrap().producer_drops);
+                    false
+                }
+            });
             for source in &selected {
                 if tracks.get(&source.id).is_some_and(|t| {
                     t.source.width != source.width || t.source.height != source.height
                 }) {
-                    tracks.remove(&source.id);
+                    if let Some(removed) = tracks.remove(&source.id) {
+                        cumulative_producer_drops = cumulative_producer_drops
+                            .saturating_add(removed.metrics.lock().unwrap().producer_drops);
+                    }
                 }
                 if let std::collections::hash_map::Entry::Vacant(entry) = tracks.entry(source.id) {
                     let seq = sequences.entry(source.id).or_default().clone();
@@ -683,8 +724,8 @@ fn capture(
                             bit10: request.bit10 || request.hdr,
                             hdr: request.hdr,
                             yuv444: request.yuv444,
-                            intra_refresh: request.intra_refresh,
-                            quality: EncodeQuality::parse(&request.quality),
+                            intra_refresh: current_intra_refresh,
+                            quality: current_quality,
                         },
                         &request.capture,
                         mirror_guard,
@@ -692,21 +733,22 @@ fn capture(
                         tx.clone(),
                     )?;
                     eprintln!(
-                        "Source ready: {} 0x{:x} {:?}, {}x{}; encoder={}; capture={}",
+                        "Source ready: {} 0x{:x} {:?}, {}x{}; encoder={}; capture={}; quality={}",
                         source.kind,
                         source.id,
                         source.title,
                         source.width & !1,
                         source.height & !1,
                         track.encoder_name,
-                        track.capture.name()
+                        track.capture.name(),
+                        current_quality.as_str()
                     );
                     tx.blocking_send(Output::Control(ServerMessage::Encoder {
                         source: source.id,
                         name: track.encoder_name.clone(),
                         capture: track.capture.name().into(),
                         qp: track.qp,
-                        adaptive_bitrate: request.adaptive_bitrate,
+                        adaptive_bitrate: adapt_bitrate,
                         fec: request.fec,
                     }))?;
                     entry.insert(track);
@@ -724,11 +766,35 @@ fn capture(
                         t.key.store(true, Ordering::Release);
                     }
                 }
-                CaptureCommand::Bitrate(next) => {
-                    if !request.adaptive_bitrate || next == bitrate {
+                CaptureCommand::Reconfigure {
+                    bitrate: next_bitrate,
+                    quality: next_quality,
+                    intra_refresh: next_intra_refresh,
+                } => {
+                    let effective_bitrate = if adapt_bitrate { next_bitrate } else { bitrate };
+                    let effective_quality = if auto_quality {
+                        next_quality
+                    } else {
+                        current_quality
+                    };
+                    let effective_intra_refresh = if auto_quality {
+                        next_intra_refresh
+                    } else {
+                        current_intra_refresh
+                    };
+                    if effective_bitrate == bitrate
+                        && effective_quality == current_quality
+                        && effective_intra_refresh == current_intra_refresh
+                    {
                         continue;
                     }
-                    bitrate = next;
+                    bitrate = effective_bitrate;
+                    current_quality = effective_quality;
+                    current_intra_refresh = effective_intra_refresh;
+                    for t in tracks.values() {
+                        cumulative_producer_drops = cumulative_producer_drops
+                            .saturating_add(t.metrics.lock().unwrap().producer_drops);
+                    }
                     let track_sources: Vec<Source> =
                         tracks.values().map(|t| t.source.clone()).collect();
                     // Drop old tracks first so their encode threads stop and release GPU resources.
@@ -740,13 +806,13 @@ fn capture(
                             request.fps,
                             bitrate,
                             &request.encoder,
-                            None,
+                            request.qp,
                             EncodeOptions {
                                 bit10: request.bit10 || request.hdr,
                                 hdr: request.hdr,
                                 yuv444: request.yuv444,
-                                intra_refresh: request.intra_refresh,
-                                quality: EncodeQuality::parse(&request.quality),
+                                intra_refresh: current_intra_refresh,
+                                quality: current_quality,
                             },
                             &request.capture,
                             mirror_guard,
@@ -757,8 +823,8 @@ fn capture(
                             source: source.id,
                             name: track.encoder_name.clone(),
                             capture: track.capture.name().into(),
-                            qp: None,
-                            adaptive_bitrate: true,
+                            qp: track.qp,
+                            adaptive_bitrate: adapt_bitrate,
                             fec: request.fec,
                         }))?;
                         tracks.insert(source.id, track);
@@ -811,7 +877,7 @@ fn capture(
                     name: track.encoder_name.clone(),
                     capture: track.capture.name().into(),
                     qp: track.qp,
-                    adaptive_bitrate: request.adaptive_bitrate,
+                    adaptive_bitrate: adapt_bitrate,
                     fec: request.fec,
                 }))?;
             }
@@ -850,6 +916,25 @@ fn capture(
                 let _ = tx.try_send(Output::Control(ServerMessage::CursorPos { x, y, visible }));
             }
         }
+        if auto_quality && load_measured.elapsed() >= Duration::from_millis(500) {
+            let window = (request.fps as usize).max(15);
+            let mut max_p95_ms = 0.0f64;
+            let mut active_drops = 0u64;
+            let mut supports_ir = false;
+            for t in tracks.values() {
+                let m = t.metrics.lock().unwrap();
+                max_p95_ms = max_p95_ms.max(m.encode_time.recent_p95_ms(window));
+                active_drops = active_drops.saturating_add(m.producer_drops);
+                if matches!(t.encoder_name.as_str(), "h264_nvenc" | "hevc_nvenc") {
+                    supports_ir = true;
+                }
+            }
+            let mut snapshot = load.lock().unwrap();
+            snapshot.encode_p95_ms = max_p95_ms;
+            snapshot.producer_drops = cumulative_producer_drops.saturating_add(active_drops);
+            snapshot.supports_intra_refresh = supports_ir;
+            load_measured = Instant::now();
+        }
         if request.profile && measured.elapsed() >= Duration::from_secs(1) {
             let metrics = tracks
                 .iter()
@@ -862,6 +947,8 @@ fn capture(
                         qp: t.qp,
                         low_power: t.low_power,
                         bitrate_kbps: t.qp.is_none().then_some(t.bitrate),
+                        quality: current_quality.as_str().into(),
+                        fec: request.fec,
                         capture_backend: t.capture.name().into(),
                         capture: t.capture_time.summary(),
                         encode: m.encode_time.summary(),
@@ -915,8 +1002,13 @@ async fn serve(conn: Connection) -> Result<()> {
     };
     request.validate()?;
     let client = conn.remote_id();
+    let quality_label = if request.quality.is_empty() {
+        "balanced"
+    } else {
+        request.quality.as_str()
+    };
     eprintln!(
-        "Viewer authenticated: {client}; selection={:?}; audio={}; input={}; adaptive bitrate={}; FEC={} percent",
+        "Viewer authenticated: {client}; selection={:?}; audio={}; input={}; quality={quality_label}; adaptive bitrate={}; FEC={} percent",
         request.selection, request.audio, request.input, request.adaptive_bitrate, request.fec
     );
     let congestion = conn
@@ -935,11 +1027,16 @@ async fn serve(conn: Connection) -> Result<()> {
             }
         })
         .unwrap_or("unknown");
-    let adaptive = request.adaptive_bitrate;
+    let auto_quality = EncodeQuality::is_auto(&request.quality);
+    let adapt_bitrate = request.qp.is_none() && (request.adaptive_bitrate || auto_quality);
+    let control_active = auto_quality || adapt_bitrate;
     let requested_bitrate = request.bitrate;
     let request_fps = request.fps;
     let audio_requested = request.audio;
-    let fec = request.fec;
+    let min_fec = request.fec;
+    let explicit_intra_refresh = request.intra_refresh;
+    let mut fec = request.fec;
+    let host_load = Arc::new(Mutex::new(LiveHostLoad::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let _stop = Stop(stop.clone());
     let (tx, mut rx) = mpsc::channel(8);
@@ -986,10 +1083,18 @@ async fn serve(conn: Connection) -> Result<()> {
     }
     let worker_stop = stop.clone();
     let capture_input = input_tx.clone();
+    let capture_load = host_load.clone();
     std::thread::Builder::new()
         .name("video-capture".into())
         .spawn(move || {
-            if let Err(e) = capture(request, tx.clone(), command_rx, worker_stop, capture_input) {
+            if let Err(e) = capture(
+                request,
+                tx.clone(),
+                command_rx,
+                worker_stop,
+                capture_input,
+                capture_load,
+            ) {
                 let _ = tx.blocking_send(Output::Control(ServerMessage::Error(format!(
                     "capture: {e:#}"
                 ))));
@@ -1015,15 +1120,14 @@ async fn serve(conn: Connection) -> Result<()> {
     let mut delivery: HashMap<u64, Delivery> = HashMap::new();
     let mut active_tracks = 0;
     let mut path_id = None;
-    let mut controller = None;
-    if adaptive && let Some(path) = conn.paths().iter().find(|p| p.is_selected()) {
-        path_id = Some(path.id());
-        controller = Some(crate::rate::Controller::new(requested_bitrate, path.rtt()));
-    }
+    let mut controller: Option<crate::rate::AutoQuality> = None;
     let mut sampled = Instant::now();
     let mut sent_bytes = conn.stats().udp_tx.bytes;
     let mut previous_timeouts = 0;
     let mut timeout_count = 0;
+    let mut recovery_requests_window = 0u64;
+    let mut prev_producer_drops = 0u64;
+    let mut prev_expired_frames = 0u64;
     let mut rate_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(1),
         Duration::from_secs(1),
@@ -1031,17 +1135,79 @@ async fn serve(conn: Connection) -> Result<()> {
     rate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            _ = rate_tick.tick(), if adaptive => {
+            _ = rate_tick.tick(), if control_active => {
                 let now = Instant::now();
                 let bytes = conn.stats().udp_tx.bytes;
                 let transmitted = ((bytes.saturating_sub(sent_bytes) as f64 * 8.0 / sampled.elapsed().as_secs_f64() / 1000.0) as u64).min(u32::MAX as u64) as u32;
+                let (encode_p95_ms, producer_drops, supports_intra_refresh, initial_tier) = {
+                    let s = host_load.lock().unwrap();
+                    (
+                        s.encode_p95_ms,
+                        s.producer_drops,
+                        s.supports_intra_refresh,
+                        s.initial_tier,
+                    )
+                };
+                let drops_delta = producer_drops.saturating_sub(prev_producer_drops);
+                prev_producer_drops = producer_drops;
+                let total_expired: u64 = delivery.values().map(|d| d.expired).sum();
+                let expired_delta = total_expired.saturating_sub(prev_expired_frames);
+                prev_expired_frames = total_expired;
+                let recovery_requests = std::mem::take(&mut recovery_requests_window);
+                let backpressure = timeout_count > previous_timeouts;
                 if let Some(path) = conn.paths().iter().find(|p| p.is_selected()) {
-                    let control = controller.get_or_insert_with(|| crate::rate::Controller::new(requested_bitrate, path.rtt()));
-                    if path_id != Some(path.id()) { control.reset_path(path.rtt()); path_id = Some(path.id()); }
-                    let video_budget = (u64::from(transmitted) * 100 / (100 + u64::from(fec))) as u32;
-                    if let Some(bitrate) = control.sample(path.rtt(), video_budget, timeout_count > previous_timeouts, active_tracks, audio_requested) {
-                        commands.try_send(CaptureCommand::Bitrate(bitrate)).context("capture command queue unavailable")?;
-                        eprintln!("adjusting video bitrate to {bitrate} kbit/s per track; RTT {:.1} ms, sent {transmitted} kbit/s, backpressure {}", path.rtt().as_secs_f64() * 1000.0, timeout_count > previous_timeouts);
+                    let control = controller.get_or_insert_with(|| {
+                        crate::rate::AutoQuality::new(
+                            auto_quality,
+                            adapt_bitrate,
+                            initial_tier.unwrap_or(EncodeQuality::Balanced),
+                            requested_bitrate,
+                            min_fec,
+                            explicit_intra_refresh,
+                            path.rtt(),
+                        )
+                    });
+                    if path_id != Some(path.id()) {
+                        control.reset_path(path.rtt());
+                        path_id = Some(path.id());
+                    }
+                    let frame_budget_ms = 1000.0 / request_fps.max(1) as f64;
+                    if let Some(update) = control.sample(crate::rate::LoadSample {
+                        rtt: path.rtt(),
+                        transmitted_kbps: transmitted,
+                        backpressure,
+                        recovery_requests,
+                        encode_p95_ms,
+                        frame_budget_ms,
+                        producer_drops: drops_delta,
+                        expired_frames: expired_delta,
+                        tracks: active_tracks,
+                        audio: audio_requested,
+                        supports_intra_refresh,
+                    }) {
+                        fec = update.state.fec;
+                        eprintln!(
+                            "auto-quality: tier={} bitrate={}k fec={}% intra_refresh={} (enc_p95={:.1}ms/{:.1}ms rtt={:.1}ms sent={}k backpressure={} loss_req={})",
+                            update.state.tier.as_str(),
+                            update.state.bitrate_kbps,
+                            update.state.fec,
+                            update.state.intra_refresh,
+                            encode_p95_ms,
+                            frame_budget_ms,
+                            path.rtt().as_secs_f64() * 1000.0,
+                            transmitted,
+                            backpressure,
+                            recovery_requests,
+                        );
+                        if update.reconfigure_encoder {
+                            commands
+                                .try_send(CaptureCommand::Reconfigure {
+                                    bitrate: update.state.bitrate_kbps,
+                                    quality: update.state.tier,
+                                    intra_refresh: update.state.intra_refresh,
+                                })
+                                .context("capture command queue unavailable")?;
+                        }
                     }
                 }
                 sampled = now;
@@ -1052,6 +1218,7 @@ async fn serve(conn: Connection) -> Result<()> {
                 let Some(message) = message else { break };
                 if matches!(message, ClientMessage::Stop) { break; }
                 if let ClientMessage::Keyframe(source) = message {
+                    recovery_requests_window = recovery_requests_window.saturating_add(1);
                     commands.try_send(CaptureCommand::Keyframe(source)).context("capture command queue unavailable")?;
                 }
             }
@@ -1073,8 +1240,10 @@ async fn serve(conn: Connection) -> Result<()> {
                                 source,
                                 name,
                                 capture,
+                                fec: enc_fec,
                                 ..
                             } => {
+                                *enc_fec = fec;
                                 eprintln!(
                                     "Viewer {client}: source 0x{source:x} uses {name}; capture={capture}"
                                 );
@@ -1085,6 +1254,7 @@ async fn serve(conn: Connection) -> Result<()> {
                             ServerMessage::Performance(metrics) => {
                                 for timing in metrics {
                                     timing.congestion = congestion.into();
+                                    timing.fec = fec;
                                     if let Some(sent) = delivery.get(&timing.source) {
                                         timing.capture_to_send = sent.capture_to_send.summary();
                                         timing.datagram_enqueue = sent.enqueue.summary();

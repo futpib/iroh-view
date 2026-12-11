@@ -545,4 +545,13 @@ Measured end-to-end 4K RGB PSNR and blockwise luma SSIM (`bench_4k60_image_quali
 | 10 | AMD `hevc_vaapi` 50M (**BT.709**) | 50.0M (113 KB) | 36.93 dB (36.64 / 36.96) | **0.9988** |
 | 11 | AMD `hevc_vaapi` 50M **10-bit P010** | 50.0M (106 KB) | **37.64 dB (37.35 / 37.67)** | **0.9988** |
 
+### Unified automatic quality adaptation (`--quality auto`, default), 2026-12-11
+
+`--quality auto` is now the default quality mode (`src/rate.rs`, `src/host.rs`, `src/metrics.rs`). A single 1 Hz closed-loop `AutoQuality` controller combines host CPU/GPU encode telemetry (`Samples::recent_p95_ms` over the last 1 s of frames, cumulative producer drops, expired frames) with live Iroh transport telemetry (selected-path RTT inflation, send-buffer backpressure, viewer `Keyframe` recovery requests):
+
+- **Encoder preset tier (`Fast ↔ Balanced ↔ High`)**: Starts on `Balanced` for GPU encoders (and `Fast` for ≥1080p30 software `libx264`). Steps down on overload (`> 105%` frame budget, producer drops, or expired frames, or 2 s `> 85%`) and steps up after 6 quiet seconds `< 52%` of frame budget, with exponential probe backoff (`30 s → 60 s → 120 s → 240 s`) if a higher tier immediately overloads so it never oscillates.
+- **Bitrate**: Reuses the RTT/backpressure `rate::Controller` up to `--bitrate` (disabled automatically when `--qp` is set), accounting for live FEC overhead.
+- **Zero-interruption dynamic FEC**: Scales per-frame Reed–Solomon parity (`0% → 10% → 20%`, floored at `--fec`) immediately on viewer loss-recovery requests and steps down after 15 clean seconds without recreating the encoder (`IV01`/`IV02` framing already signals FEC per packet).
+- **Automatic WAN intra-refresh**: Enables NVENC cyclic intra-refresh on repeated WAN loss bursts (`RTT ≥ 5 ms`) unless explicitly forced, and disables it after 20 clean seconds. All encoder parameter changes (tier, bitrate, intra-refresh) are batched into one `CaptureCommand::Reconfigure` to avoid back-to-back resets.
+
 - Physical Intel iHD/QSV 4K testing, Ada/RDNA3/Arc hardware AV1 encode testing, and two-machine physical scanout / input-to-photon latency measurements remain to be run on those respective systems.

@@ -98,7 +98,7 @@ impl StreamRequest {
             "unsupported capture backend"
         );
         ensure!(
-            ["", "fast", "balanced", "high"].contains(&self.quality.as_str()),
+            ["", "auto", "fast", "balanced", "high"].contains(&self.quality.as_str()),
             "unsupported quality preset"
         );
         ensure!(
@@ -741,5 +741,37 @@ mod tests {
         assert_eq!(r2.take_loss_signal(), None);
         r2.push(&p3[0]).unwrap();
         assert_eq!(r2.take_loss_signal(), Some(42));
+    }
+
+    #[test]
+    fn stream_request_validates_auto_and_explicit_quality_modes() {
+        let base = StreamRequest {
+            selection: Selection::Layout,
+            fps: 60,
+            bitrate: 25_000,
+            encoder: "auto".into(),
+            capture: "auto".into(),
+            qp: None,
+            bit10: false,
+            hdr: false,
+            yuv444: false,
+            intra_refresh: false,
+            quality: "auto".into(),
+            audio: false,
+            input: false,
+            local_isolated_input: false,
+            adaptive_bitrate: false,
+            fec: 0,
+            profile: false,
+            mirror_guard: false,
+        };
+        for q in ["", "auto", "fast", "balanced", "high"] {
+            let mut req = base.clone();
+            req.quality = q.into();
+            assert!(req.validate().is_ok(), "quality={q:?} should validate");
+        }
+        let mut bad = base;
+        bad.quality = "ultra".into();
+        assert!(bad.validate().is_err());
     }
 }

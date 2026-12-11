@@ -1547,7 +1547,7 @@ fn ui(
                         "host does not support adaptive bitrate; update the host"
                     );
                     ensure!(
-                        fec == request.fec,
+                        fec == request.fec || (request.quality == "auto" && fec >= request.fec),
                         "host did not select the requested FEC; update the host"
                     );
                     stats.encoders.insert(source, name);

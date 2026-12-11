@@ -75,6 +75,18 @@ impl EncodeQuality {
             _ => Self::Balanced,
         }
     }
+
+    pub fn is_auto(s: &str) -> bool {
+        s == "auto"
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::High => "high",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]

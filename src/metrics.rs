@@ -46,6 +46,17 @@ impl Samples {
             max_ms: self.max,
         }
     }
+    /// Compute the 95th percentile over only the most recent `window` samples so live
+    /// CPU/GPU load adaptation reacts within 1-2 seconds instead of averaging old history.
+    pub fn recent_p95_ms(&self, window: usize) -> f64 {
+        if self.recent.is_empty() || window == 0 {
+            return 0.0;
+        }
+        let start = self.recent.len().saturating_sub(window);
+        let mut slice: Vec<f64> = self.recent.iter().skip(start).copied().collect();
+        slice.sort_by(f64::total_cmp);
+        slice[slice.len().saturating_sub(1) * 95 / 100]
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +70,10 @@ pub struct HostTiming {
     pub low_power: bool,
     #[serde(default)]
     pub bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    pub quality: String,
+    #[serde(default)]
+    pub fec: u8,
     #[serde(default)]
     pub gpu_conversion: bool,
     #[serde(default)]

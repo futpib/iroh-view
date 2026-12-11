@@ -81,6 +81,14 @@ flowchart LR
 
 SSH here authenticates the session and bootstrap; it is not a fallback media tunnel. If Iroh connectivity fails, the stream fails even if SSH works. The host is a per-user desktop agent, not a privileged daemon.
 
+## Reading host logs
+
+`Host ready` means the session is published and waiting; capture starts only after an authenticated viewer subscribes. `Encoder probe` identifies the candidate being checked. In `auto` mode, VAAPI or NVENC initialization errors can be recoverable: look for the subsequent `Encoder ready` and `Source ready` messages. `Encoder fallback` explicitly reports CPU encoding when all hardware candidates fail. An explicitly requested encoder does not fall back to another encoder.
+
+`video started ... first encoded frame submitted to Iroh` confirms that capture, encoding, and the first complete frame submission succeeded. It does not confirm delivery or viewer presentation; use viewer statistics for those stages. Audio has its own first-packet message. Capture/audio/input errors are printed on the host as `stream error` as well as sent to the viewer. Sources without a matching mapped window are reported as waiting, and a normal disconnect reports `stream ended`.
+
+A black viewer alone does not identify a hardware failure. Full-layout and monitor capture include the visible X11 lock screen, so a blank locker background can produce a blank stream. The host does not detect i3lock state or establish that a black image is correct. Check the host's selected source and encoder, compare with the actual host display, and use `--stats run.json` on the viewer to distinguish decoded/presented frames from a stream that never started. `IROH_VIEW_TRACE=1` enables additional capture diagnostics.
+
 ## Media implementation and performance
 
 | # | Stage | Current implementation |

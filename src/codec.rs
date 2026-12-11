@@ -180,7 +180,46 @@ impl Encoder {
         } else {
             &[choice]
         };
+        eprintln!(
+            "Encoder setup: {}x{} at {fps} fps requested; encoder={choice}",
+            width & !1,
+            height & !1
+        );
+        if choice == "auto" {
+            eprintln!(
+                "Encoder auto: checking hardware support, then libx264 (CPU). Failed probes below are recoverable if a later encoder succeeds."
+            );
+        }
         let mut errors = Vec::new();
+        let mut attempt = |name: &str, low_power: bool| {
+            let candidate = if name == "h264_vaapi" {
+                format!("{name} low_power={low_power}")
+            } else {
+                name.to_owned()
+            };
+            eprintln!("Encoder probe: {candidate}");
+            match Self::open(width, height, fps, bitrate, name, qp, low_power) {
+                Ok(encoder) => {
+                    let rate = qp.map_or_else(
+                        || format!("target {bitrate} kbit/s"),
+                        |qp| format!("QP {qp}, uncapped bitrate"),
+                    );
+                    eprintln!("Encoder ready: {candidate}; {rate}");
+                    if name == "libx264" && !errors.is_empty() {
+                        eprintln!(
+                            "Encoder fallback: hardware encoding unavailable; continuing with libx264 on the CPU. Frame rate may be lower."
+                        );
+                    }
+                    Some(encoder)
+                }
+                Err(e) => {
+                    let error = format!("{candidate}: {e:#}");
+                    eprintln!("Encoder probe unavailable: {error}");
+                    errors.push(error);
+                    None
+                }
+            }
+        };
         for name in candidates {
             let modes: &[bool] = if *name == "h264_vaapi" {
                 &[true, false]
@@ -190,14 +229,12 @@ impl Encoder {
             for &low_power in modes {
                 if choice == "auto" && *name == "h264_vaapi" && !low_power && qp.is_none() {
                     // Software BRC can avoid the slower normal-engine VAAPI rate control.
-                    match Self::open(width, height, fps, bitrate, "h264_qsv", qp, false) {
-                        Ok(encoder) => return Ok(encoder),
-                        Err(e) => errors.push(format!("h264_qsv: {e:#}")),
+                    if let Some(encoder) = attempt("h264_qsv", false) {
+                        return Ok(encoder);
                     }
                 }
-                match Self::open(width, height, fps, bitrate, name, qp, low_power) {
-                    Ok(encoder) => return Ok(encoder),
-                    Err(e) => errors.push(format!("{name} low_power={low_power}: {e:#}")),
+                if let Some(encoder) = attempt(name, low_power) {
+                    return Ok(encoder);
                 }
             }
         }

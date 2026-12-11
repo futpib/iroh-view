@@ -318,6 +318,9 @@ struct Canvas {
     cursor_shape: Option<(u16, u16, u16, u16)>,
     cursor_pos: Option<(i32, i32)>,
     cursor_visible: bool,
+    pointer_inside: bool,
+    input_forwarding: bool,
+    local_isolated: bool,
     overlay_tex: glow::Texture,
     overlay_cache: Option<(u32, u32, u32, Option<usize>, Option<usize>, OverlaySpec)>,
     overlay_buttons: Vec<crate::overlay::ButtonHit>,
@@ -456,6 +459,9 @@ void main() {
                 cursor_shape: None,
                 cursor_pos: None,
                 cursor_visible: false,
+                pointer_inside: false,
+                input_forwarding: false,
+                local_isolated: false,
                 overlay_tex,
                 overlay_cache: None,
                 overlay_buttons: Vec::new(),
@@ -1045,6 +1051,7 @@ void main() {
                     }
                 }
                 if self.cursor_visible
+                    && !self.suppress_gl_cursor()
                     && let (Some((cw, ch, xhot, yhot)), Some((cx, cy))) =
                         (self.cursor_shape, self.cursor_pos)
                 {
@@ -1191,11 +1198,32 @@ void main() {
                 }
             }
         }
+        let overlay_blocks_cursor = self.overlay_opaque;
+        self.window
+            .set_overlay_cursor_override(overlay_blocks_cursor);
         if clear_hand {
             self.window.set_pointer_hand(false);
         }
         self.window.swap();
         self.dirty = false;
+    }
+
+    fn suppress_gl_cursor(&self) -> bool {
+        if !self.input_forwarding || !(self.pointer_inside || self.window.is_grabbed()) {
+            return false;
+        }
+        self.local_isolated || self.window.has_native_remote_cursor()
+    }
+
+    fn set_cursor_mode(&mut self, input_forwarding: bool, local_isolated: bool) {
+        let sync_native = input_forwarding && !local_isolated;
+        let prev_suppressed = self.suppress_gl_cursor();
+        self.input_forwarding = input_forwarding;
+        self.local_isolated = local_isolated;
+        self.window.set_remote_cursor_enabled(sync_native);
+        if prev_suppressed != self.suppress_gl_cursor() {
+            self.dirty = true;
+        }
     }
 
     fn button_at(&self, x: i32, y: i32) -> Option<usize> {
@@ -1287,14 +1315,21 @@ void main() {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
         }
         self.cursor_shape = Some((width, height, xhot, yhot));
-        self.dirty = true;
+        let prev_suppressed = self.suppress_gl_cursor();
+        if !self.local_isolated {
+            self.window
+                .set_remote_cursor_rgba(width, height, xhot, yhot, rgba);
+        }
+        if !self.suppress_gl_cursor() || prev_suppressed != self.suppress_gl_cursor() {
+            self.dirty = true;
+        }
     }
 
     fn set_cursor_pos(&mut self, x: i32, y: i32, visible: bool) {
         let prev = (self.cursor_pos, self.cursor_visible);
         self.cursor_pos = Some((x, y));
         self.cursor_visible = visible;
-        if prev != (self.cursor_pos, self.cursor_visible) {
+        if prev != (self.cursor_pos, self.cursor_visible) && !self.suppress_gl_cursor() {
             self.dirty = true;
         }
     }
@@ -1992,7 +2027,8 @@ fn ui(
                             && let std::collections::hash_map::Entry::Vacant(entry) =
                                 canvases.entry(0)
                         {
-                            let canvas = Canvas::new("IrohView", 1280, 720, scale_override)?;
+                            let mut canvas = Canvas::new("IrohView", 1280, 720, scale_override)?;
+                            canvas.set_cursor_mode(input_active, request.local_isolated_input);
                             if fullscreen {
                                 canvas.window.set_fullscreen(true);
                             }
@@ -2021,6 +2057,7 @@ fn ui(
                                 if separate { source.height } else { 720 },
                                 scale_override,
                             )?;
+                            canvas.set_cursor_mode(input_active, request.local_isolated_input);
                             if fullscreen {
                                 canvas.window.set_fullscreen(true);
                             }
@@ -2113,6 +2150,23 @@ fn ui(
                     xlib::FocusIn | xlib::KeyPress | xlib::ButtonPress | xlib::MotionNotify
                 ) {
                     active_canvas_id = Some(canvas_id);
+                }
+                if matches!(
+                    kind,
+                    xlib::EnterNotify
+                        | xlib::MotionNotify
+                        | xlib::ButtonPress
+                        | xlib::ButtonRelease
+                ) && !canvas.pointer_inside
+                {
+                    canvas.pointer_inside = true;
+                    canvas.dirty = true;
+                } else if kind == xlib::LeaveNotify
+                    && canvas.pointer_inside
+                    && !canvas.window.is_grabbed()
+                {
+                    canvas.pointer_inside = false;
+                    canvas.dirty = true;
                 }
                 // Filter X11 auto-repeat KeyRelease+KeyPress pairs on the configured escape key so
                 // holding the escape key for the cheatsheet never stutters.
@@ -2657,6 +2711,7 @@ fn ui(
             None
         };
         for canvas in canvases.values_mut() {
+            canvas.set_cursor_mode(input_active, request.local_isolated_input);
             if canvas.dirty {
                 let present_start = Instant::now();
                 canvas.draw(

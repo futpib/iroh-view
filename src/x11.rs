@@ -9,7 +9,7 @@ use std::{
     sync::{Mutex, Once},
     time::{Duration, Instant},
 };
-use x11_dl::{glx, xinput, xinput2, xlib, xrandr, xshm, xtest};
+use x11_dl::{glx, xcursor, xinput, xinput2, xlib, xrandr, xshm, xtest};
 
 pub fn init() -> Result<()> {
     static INIT: Once = Once::new();
@@ -125,6 +125,37 @@ impl Display {
     }
     pub fn atom(&self, name: &str) -> u64 {
         unsafe { (self.x.XInternAtom)(self.raw, CString::new(name).unwrap().as_ptr(), 0) }
+    }
+    pub fn create_rgba_cursor(
+        &self,
+        width: u16,
+        height: u16,
+        xhot: u16,
+        yhot: u16,
+        rgba: &[u8],
+    ) -> Result<u64> {
+        ensure!(
+            width > 0
+                && height > 0
+                && width <= 128
+                && height <= 128
+                && rgba.len() == usize::from(width) * usize::from(height) * 4,
+            "invalid cursor bitmap dimensions"
+        );
+        let xc = xcursor::Xcursor::open()?;
+        let argb = crate::cursor::rgba_to_xcursor_argb(rgba);
+        unsafe {
+            let img = (xc.XcursorImageCreate)(i32::from(width), i32::from(height));
+            ensure!(!img.is_null(), "XcursorImageCreate returned null");
+            (*img).xhot = u32::from(xhot).min(u32::from(width) - 1);
+            (*img).yhot = u32::from(yhot).min(u32::from(height) - 1);
+            (*img).delay = 0;
+            ptr::copy_nonoverlapping(argb.as_ptr(), (*img).pixels, argb.len());
+            let cursor = (xc.XcursorImageLoadCursor)(self.raw, img);
+            (xc.XcursorImageDestroy)(img);
+            ensure!(cursor != 0, "XcursorImageLoadCursor failed");
+            Ok(cursor)
+        }
     }
     pub fn property(&self, window: u64, name: &str) -> (i32, Vec<u8>) {
         unsafe {
@@ -1953,6 +1984,9 @@ pub struct GlWindow {
     colormap: u64,
     hand_cursor: Option<u64>,
     hand_active: bool,
+    remote_cursor: Option<u64>,
+    remote_cursor_enabled: bool,
+    overlay_blocks_remote_cursor: bool,
     base_title: String,
     grabbed: bool,
     pub width: u32,
@@ -2001,6 +2035,9 @@ impl GlWindow {
                         colormap,
                         hand_cursor: None,
                         hand_active: false,
+                        remote_cursor: None,
+                        remote_cursor_enabled: false,
+                        overlay_blocks_remote_cursor: false,
                         base_title: title.to_owned(),
                         grabbed: false,
                         width,
@@ -2040,6 +2077,7 @@ impl GlWindow {
                 | xlib::ButtonPressMask
                 | xlib::ButtonReleaseMask
                 | xlib::PointerMotionMask
+                | xlib::EnterWindowMask
                 | xlib::LeaveWindowMask
                 | xlib::FocusChangeMask;
             let window = (display.x.XCreateWindow)(
@@ -2104,6 +2142,7 @@ impl GlWindow {
                 | xlib::ButtonPressMask
                 | xlib::ButtonReleaseMask
                 | xlib::PointerMotionMask
+                | xlib::EnterWindowMask
                 | xlib::LeaveWindowMask
                 | xlib::FocusChangeMask;
             let window = (display.x.XCreateWindow)(
@@ -2158,6 +2197,9 @@ impl GlWindow {
                 colormap,
                 hand_cursor: None,
                 hand_active: false,
+                remote_cursor: None,
+                remote_cursor_enabled: false,
+                overlay_blocks_remote_cursor: false,
                 base_title: title.to_owned(),
                 grabbed: false,
                 width,
@@ -2187,24 +2229,78 @@ impl GlWindow {
             (self.glx.as_ref().unwrap().glXSwapBuffers)(self.display.raw, self.window);
         }
     }
-    pub fn set_pointer_hand(&mut self, hand: bool) {
-        if self.hand_active == hand {
-            return;
-        }
-        self.hand_active = hand;
+    fn apply_active_cursor(&mut self) {
         unsafe {
-            if hand {
+            if self.hand_active {
                 let cursor = *self
                     .hand_cursor
                     .get_or_insert_with(|| (self.display.x.XCreateFontCursor)(self.display.raw, 60));
                 if cursor != 0 {
                     (self.display.x.XDefineCursor)(self.display.raw, self.window, cursor);
                 }
+            } else if !self.overlay_blocks_remote_cursor
+                && self.remote_cursor_enabled
+                && let Some(cursor) = self.remote_cursor
+            {
+                (self.display.x.XDefineCursor)(self.display.raw, self.window, cursor);
             } else {
                 (self.display.x.XUndefineCursor)(self.display.raw, self.window);
             }
             (self.display.x.XFlush)(self.display.raw);
         }
+    }
+    pub fn set_pointer_hand(&mut self, hand: bool) {
+        if self.hand_active == hand {
+            return;
+        }
+        self.hand_active = hand;
+        self.apply_active_cursor();
+    }
+    pub fn set_overlay_cursor_override(&mut self, active: bool) {
+        if self.overlay_blocks_remote_cursor == active {
+            return;
+        }
+        self.overlay_blocks_remote_cursor = active;
+        self.apply_active_cursor();
+    }
+    pub fn set_remote_cursor_enabled(&mut self, enabled: bool) {
+        if self.remote_cursor_enabled == enabled {
+            return;
+        }
+        self.remote_cursor_enabled = enabled;
+        self.apply_active_cursor();
+    }
+    pub fn set_remote_cursor_rgba(
+        &mut self,
+        width: u16,
+        height: u16,
+        xhot: u16,
+        yhot: u16,
+        rgba: &[u8],
+    ) -> bool {
+        let Ok(cursor) = self
+            .display
+            .create_rgba_cursor(width, height, xhot, yhot, rgba)
+        else {
+            return false;
+        };
+        let old = self.remote_cursor.replace(cursor);
+        self.apply_active_cursor();
+        if let Some(old) = old
+            && old != 0
+        {
+            unsafe {
+                (self.display.x.XFreeCursor)(self.display.raw, old);
+                (self.display.x.XFlush)(self.display.raw);
+            }
+        }
+        true
+    }
+    pub fn has_native_remote_cursor(&self) -> bool {
+        self.remote_cursor_enabled && self.remote_cursor.is_some()
+    }
+    pub fn is_grabbed(&self) -> bool {
+        self.grabbed
     }
     pub fn set_fullscreen(&self, fullscreen: bool) {
         unsafe {
@@ -2286,6 +2382,11 @@ impl Drop for GlWindow {
                 (glx.glXDestroyContext)(self.display.raw, self.context);
             }
             if let Some(cursor) = self.hand_cursor.take()
+                && cursor != 0
+            {
+                (self.display.x.XFreeCursor)(self.display.raw, cursor);
+            }
+            if let Some(cursor) = self.remote_cursor.take()
                 && cursor != 0
             {
                 (self.display.x.XFreeCursor)(self.display.raw, cursor);
@@ -3078,5 +3179,74 @@ mod tests {
             drain_keypresses(&wm).contains(&(super_code as u32)),
             "WM must receive Super_L again after viewer ungrabs"
         );
+    }
+
+    #[test]
+    fn rgba_cursor_sync_round_trips_through_xcursor_and_xfixes_on_xvfb() {
+        init().unwrap();
+        let Some(xvfb) = spawn_xvfb() else {
+            eprintln!("Xvfb not available; skipping live cursor sync test");
+            return;
+        };
+        let display = Display::open_named(Some(&xvfb.display)).unwrap();
+        let win = create_test_window(&display, 40, 40, 240, 180, "CursorSyncTest");
+        let source = Source {
+            id: win,
+            title: "CursorSyncTest".into(),
+            app: "CursorSyncTest".into(),
+            kind: "window".into(),
+            x: 40,
+            y: 40,
+            width: 240,
+            height: 180,
+            parent: None,
+        };
+
+        // Move core pointer inside `win` so XFixes reports `win`'s defined cursor.
+        let xt = xtest::Xf86vmode::open().unwrap();
+        unsafe {
+            (xt.XTestFakeMotionEvent)(display.raw, display.screen, 120, 100, 0);
+            (display.x.XSync)(display.raw, 0);
+        }
+
+        let mut tracker = crate::cursor::CursorTracker::open_named(Some(&xvfb.display)).unwrap();
+
+        // 1. Define a custom 4x4 colored RGBA cursor with hotspot (1, 2) via libXcursor.
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0xCC, 0x44, 0x22, 0xFF]);
+        }
+        rgba[0..4].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]); // transparent corner
+        let cursor = display.create_rgba_cursor(4, 4, 1, 2, &rgba).unwrap();
+        unsafe {
+            (display.x.XDefineCursor)(display.raw, win, cursor);
+            (display.x.XSync)(display.raw, 0);
+        }
+        let poll = tracker.poll(std::slice::from_ref(&source)).unwrap();
+        let shape = poll.shape.expect("expected initial custom cursor shape");
+        assert_eq!((shape.width, shape.height, shape.xhot, shape.yhot), (4, 4, 1, 2));
+        assert_eq!(shape.rgba, rgba);
+        assert_eq!(poll.pos, Some((120, 100, true)));
+
+        // 2. Replace with a 1x1 fully transparent (hidden) cursor and verify XFixes updates.
+        let hidden_rgba = [0u8, 0, 0, 0];
+        let hidden_cursor = display
+            .create_rgba_cursor(1, 1, 0, 0, &hidden_rgba)
+            .unwrap();
+        unsafe {
+            (display.x.XDefineCursor)(display.raw, win, hidden_cursor);
+            (display.x.XFreeCursor)(display.raw, cursor);
+            (display.x.XSync)(display.raw, 0);
+        }
+        let poll2 = tracker.poll(std::slice::from_ref(&source)).unwrap();
+        let hidden = poll2.shape.expect("expected updated hidden cursor shape");
+        assert_eq!((hidden.width, hidden.height), (1, 1));
+        assert_eq!(hidden.rgba, hidden_rgba);
+
+        unsafe {
+            (display.x.XUndefineCursor)(display.raw, win);
+            (display.x.XFreeCursor)(display.raw, hidden_cursor);
+            (display.x.XSync)(display.raw, 0);
+        }
     }
 }

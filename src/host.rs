@@ -842,6 +842,7 @@ fn capture(
     let mut load_measured = Instant::now();
     let mut cumulative_producer_drops = 0u64;
     let mut cursor = crate::cursor::CursorTracker::open().ok();
+    let mut pending_cursor_shape: Option<ServerMessage> = None;
     let period = Duration::from_secs_f64(1.0 / request.fps as f64);
     let mut next_frame = Instant::now();
 
@@ -1118,22 +1119,37 @@ fn capture(
                 anyhow::bail!("encode {id}: {err}");
             }
         }
-        if let Some(c) = &mut cursor
-            && let Ok(update) = c.poll(&sources)
-        {
-            if let Some(shape) = update.shape {
-                let _ = tx.try_send(Output::Control(ServerMessage::CursorShape {
-                    width: shape.width,
-                    height: shape.height,
-                    xhot: shape.xhot,
-                    yhot: shape.yhot,
-                    rgba: shape.rgba,
-                }));
+        let flush_cursor = |cursor: &mut Option<crate::cursor::CursorTracker>,
+                            pending_shape: &mut Option<ServerMessage>,
+                            sources: &[Source]| {
+            if let Some(c) = cursor
+                && let Ok(update) = c.poll(sources)
+            {
+                if let Some(shape) = update.shape {
+                    *pending_shape = Some(ServerMessage::CursorShape {
+                        width: shape.width,
+                        height: shape.height,
+                        xhot: shape.xhot,
+                        yhot: shape.yhot,
+                        rgba: shape.rgba,
+                    });
+                }
+                if let Some((x, y, visible)) = update.pos {
+                    let _ = tx.try_send(Output::Control(ServerMessage::CursorPos {
+                        x,
+                        y,
+                        visible,
+                    }));
+                }
             }
-            if let Some((x, y, visible)) = update.pos {
-                let _ = tx.try_send(Output::Control(ServerMessage::CursorPos { x, y, visible }));
+            if let Some(msg) = pending_shape.take()
+                && let Err(mpsc::error::TrySendError::Full(Output::Control(unsent))) =
+                    tx.try_send(Output::Control(msg))
+            {
+                *pending_shape = Some(unsent);
             }
-        }
+        };
+        flush_cursor(&mut cursor, &mut pending_cursor_shape, &sources);
         if auto_quality && load_measured.elapsed() >= Duration::from_millis(500) {
             let window = (request.fps as usize).max(15);
             let mut max_p95_ms = 0.0f64;
@@ -1192,7 +1208,21 @@ fn capture(
         if next_frame + period < now {
             next_frame = now;
         } else if next_frame > now {
-            sleep_until_precise(next_frame);
+            // For low-FPS streams, keep polling cursor updates at ~60 Hz during the frame gap.
+            let cursor_step = Duration::from_millis(16);
+            while !stop.load(Ordering::Relaxed) {
+                let cur = Instant::now();
+                if cur >= next_frame {
+                    break;
+                }
+                let remaining = next_frame - cur;
+                if remaining <= cursor_step {
+                    sleep_until_precise(next_frame);
+                    break;
+                }
+                sleep_until_precise(cur + cursor_step);
+                flush_cursor(&mut cursor, &mut pending_cursor_shape, &sources);
+            }
         }
     }
     Ok(())

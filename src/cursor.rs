@@ -24,11 +24,15 @@ struct XFixesCursorImage {
 type FnXFixesQueryExtension =
     unsafe extern "C" fn(*mut xlib::Display, *mut c_int, *mut c_int) -> c_int;
 type FnXFixesGetCursorImage = unsafe extern "C" fn(*mut xlib::Display) -> *mut XFixesCursorImage;
+type FnXFixesSelectCursorInput = unsafe extern "C" fn(*mut xlib::Display, c_ulong, c_ulong);
+
+const XFIXES_DISPLAY_CURSOR_NOTIFY_MASK: c_ulong = 1;
 
 struct XFixesApi {
     _lib: *mut c_void,
     query_extension: FnXFixesQueryExtension,
     get_cursor_image: FnXFixesGetCursorImage,
+    select_cursor_input: Option<FnXFixesSelectCursorInput>,
 }
 
 unsafe impl Send for XFixesApi {}
@@ -47,14 +51,21 @@ fn api() -> Result<&'static XFixesApi> {
         }
         let q = libc::dlsym(lib, c"XFixesQueryExtension".as_ptr());
         let g = libc::dlsym(lib, c"XFixesGetCursorImage".as_ptr());
+        let s = libc::dlsym(lib, c"XFixesSelectCursorInput".as_ptr());
         if q.is_null() || g.is_null() {
             libc::dlclose(lib);
             return Err("libXfixes.so.3 missing required symbols".into());
         }
+        let select_cursor_input = if s.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, FnXFixesSelectCursorInput>(s))
+        };
         Ok(XFixesApi {
             _lib: lib,
             query_extension: std::mem::transmute::<*mut c_void, FnXFixesQueryExtension>(q),
             get_cursor_image: std::mem::transmute::<*mut c_void, FnXFixesGetCursorImage>(g),
+            select_cursor_input,
         })
     });
     match res {
@@ -94,15 +105,29 @@ unsafe impl Send for CursorTracker {}
 
 impl CursorTracker {
     pub fn open() -> Result<Self> {
+        Self::open_named(None)
+    }
+
+    pub(crate) fn open_named(name: Option<&str>) -> Result<Self> {
         let xfixes = api()?;
         let x = xlib::Xlib::open().context("open libX11 for cursor tracker")?;
-        let display = unsafe { (x.XOpenDisplay)(ptr::null()) };
+        let cname = name.map(std::ffi::CString::new).transpose()?;
+        let display = unsafe {
+            (x.XOpenDisplay)(cname.as_ref().map_or(ptr::null(), |s| s.as_ptr()))
+        };
         ensure!(!display.is_null(), "XOpenDisplay failed for cursor tracker");
         let (mut ev_base, mut err_base) = (0, 0);
         let ok = unsafe { (xfixes.query_extension)(display, &mut ev_base, &mut err_base) };
         if ok == 0 {
             unsafe { (x.XCloseDisplay)(display) };
             anyhow::bail!("XFixes extension not available on X server");
+        }
+        if let Some(select) = xfixes.select_cursor_input {
+            unsafe {
+                let root = (x.XDefaultRootWindow)(display);
+                select(display, root, XFIXES_DISPLAY_CURSOR_NOTIFY_MASK);
+                (x.XFlush)(display);
+            }
         }
         Ok(Self {
             x,
@@ -120,6 +145,15 @@ impl CursorTracker {
 
     pub fn poll(&mut self, sources: &[Source]) -> Result<CursorPoll> {
         let xfixes = api()?;
+        // Drain any queued XFixesCursorNotify events so the connection buffer never backs up.
+        let mut cursor_notified = false;
+        unsafe {
+            while (self.x.XPending)(self.display) > 0 {
+                let mut ev: xlib::XEvent = std::mem::zeroed();
+                (self.x.XNextEvent)(self.display, &mut ev);
+                cursor_notified = true;
+            }
+        }
         let img_ptr = unsafe { (xfixes.get_cursor_image)(self.display) };
         if img_ptr.is_null() {
             return Ok(CursorPoll {
@@ -140,9 +174,20 @@ impl CursorTracker {
                         && cy < s.y + s.height as i32
                 });
 
-            let shape = if serial != self.last_serial && img.width > 0 && img.height > 0 {
+            let shape = if serial != self.last_serial || (cursor_notified && self.last_serial == 0)
+            {
                 self.last_serial = serial;
-                Some(convert_xfixes_pixels(img))
+                if img.width > 0 && img.height > 0 && !img.pixels.is_null() {
+                    Some(convert_xfixes_pixels(img))
+                } else {
+                    Some(CursorShapeData {
+                        width: 1,
+                        height: 1,
+                        xhot: 0,
+                        yhot: 0,
+                        rgba: vec![0, 0, 0, 0],
+                    })
+                }
             } else {
                 None
             };
@@ -202,6 +247,19 @@ unsafe fn convert_xfixes_pixels(img: &XFixesCursorImage) -> CursorShapeData {
     }
 }
 
+/// Convert premultiplied RGBA bytes (from `ServerMessage::CursorShape`) into host-endian
+/// premultiplied ARGB32 pixels expected by `XcursorImage.pixels`.
+pub fn rgba_to_xcursor_argb(rgba: &[u8]) -> Vec<u32> {
+    rgba.chunks_exact(4)
+        .map(|p| {
+            (u32::from(p[3]) << 24)
+                | (u32::from(p[0]) << 16)
+                | (u32::from(p[1]) << 8)
+                | u32::from(p[2])
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +296,10 @@ mod tests {
                 0x00, 0x00, 0x00, 0x00, //
                 0xFF, 0xFF, 0xFF, 0xFF, //
             ]
+        );
+        assert_eq!(
+            rgba_to_xcursor_argb(&converted.rgba),
+            vec![0xFF_AA_55_11, 0x80_40_20_10, 0x00_00_00_00, 0xFF_FF_FF_FF]
         );
     }
 }

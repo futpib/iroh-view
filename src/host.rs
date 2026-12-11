@@ -269,12 +269,26 @@ struct TrackMetrics {
 
 enum CaptureBackend {
     X11(x11::Capture),
-    Kms(crate::drm_kms::KmsCapture),
+    Kms {
+        capture: crate::drm_kms::KmsCapture,
+        mirror_guard: Option<crate::mirror_guard::X11MirrorGuard>,
+        placeholder: Option<ffmpeg_next::frame::Video>,
+        width: u32,
+        height: u32,
+        source_id: u64,
+        source_kind: String,
+    },
     PipeWire(crate::wayland::PipeWireCapture),
 }
 
 impl CaptureBackend {
-    fn open(source: &Source, fps: u32, gpu: bool, requested: &str) -> Result<Self> {
+    fn open(
+        source: &Source,
+        fps: u32,
+        gpu: bool,
+        requested: &str,
+        mirror_guard: bool,
+    ) -> Result<Self> {
         let env_cap = std::env::var("IROH_VIEW_CAPTURE").unwrap_or_default();
         let mode = if !requested.is_empty() && requested != "auto" {
             requested
@@ -287,23 +301,86 @@ impl CaptureBackend {
             return Ok(Self::PipeWire(crate::wayland::PipeWireCapture::open(fps)?));
         }
         if mode == "kms" {
-            if let Ok(kms) = crate::drm_kms::KmsCapture::open(source.width, source.height) {
-                return Ok(Self::Kms(kms));
-            }
-            if requested == "kms" {
-                return Ok(Self::Kms(crate::drm_kms::KmsCapture::open(
-                    source.width,
-                    source.height,
-                )?));
+            let kms_result = crate::drm_kms::KmsCapture::open(source.width, source.height);
+            let kms = match kms_result {
+                Ok(kms) => Some(kms),
+                Err(e) if requested == "kms" => return Err(e),
+                Err(_) => None,
+            };
+            if let Some(capture) = kms {
+                let guard = if mirror_guard {
+                    crate::mirror_guard::Rect::new(source.x, source.y, source.width, source.height)
+                        .and_then(|rect| crate::mirror_guard::X11MirrorGuard::open(rect).ok())
+                } else {
+                    None
+                };
+                return Ok(Self::Kms {
+                    capture,
+                    mirror_guard: guard,
+                    placeholder: None,
+                    width: source.width & !1,
+                    height: source.height & !1,
+                    source_id: source.id,
+                    source_kind: source.kind.clone(),
+                });
             }
         }
-        Ok(Self::X11(x11::Capture::new(source, gpu)?))
+        Ok(Self::X11(x11::Capture::new(source, gpu, mirror_guard)?))
     }
 
     fn frame(&mut self) -> Result<x11::CapturedFrame> {
         match self {
             Self::X11(c) => c.frame(),
-            Self::Kms(k) => Ok(x11::CapturedFrame::Gpu(k.capture()?)),
+            Self::Kms {
+                capture,
+                mirror_guard,
+                placeholder,
+                width,
+                height,
+                source_id,
+                source_kind,
+            } => {
+                if let Some(guard) = mirror_guard {
+                    let blocked = !guard.masks().is_empty();
+                    if let Some(active) = guard.take_transition() {
+                        if active {
+                            eprintln!(
+                                "Hall-of-mirrors guard: blanking KMS scanout while viewer overlaps {source_kind} 0x{source_id:x} (use --no-mirror-guard to disable)"
+                            );
+                        } else {
+                            eprintln!(
+                                "Hall-of-mirrors guard: resuming KMS scanout on {source_kind} 0x{source_id:x}"
+                            );
+                        }
+                    }
+                    if blocked {
+                        let buf = placeholder.get_or_insert_with(|| {
+                            let mut frame = ffmpeg_next::frame::Video::new(
+                                ffmpeg_next::format::Pixel::BGRA,
+                                *width,
+                                *height,
+                            );
+                            let stride = frame.stride(0);
+                            crate::mirror_guard::fill_bgra_placeholder(
+                                frame.data_mut(0),
+                                stride,
+                                *width,
+                                *height,
+                            );
+                            frame
+                        });
+                        let mut out = ffmpeg_next::frame::Video::empty();
+                        unsafe {
+                            ensure!(
+                                ffmpeg_next::ffi::av_frame_ref(out.as_mut_ptr(), buf.as_ptr()) >= 0,
+                                "failed to reference mirror-guard placeholder frame"
+                            );
+                        }
+                        return Ok(x11::CapturedFrame::Cpu(out));
+                    }
+                }
+                Ok(x11::CapturedFrame::Gpu(capture.capture()?))
+            }
             Self::PipeWire(pw) => pw.frame(),
         }
     }
@@ -317,7 +394,7 @@ impl CaptureBackend {
     fn name(&self) -> &'static str {
         match self {
             Self::X11(c) => c.name(),
-            Self::Kms(_) => "DRM KMS DMA-BUF",
+            Self::Kms { .. } => "DRM KMS DMA-BUF",
             Self::PipeWire(pw) => pw.name(),
         }
     }
@@ -349,6 +426,7 @@ impl Track {
         qp: Option<u8>,
         options: EncodeOptions,
         capture_choice: &str,
+        mirror_guard: bool,
         sequence: Arc<AtomicU64>,
         tx: mpsc::Sender<Output>,
     ) -> Result<Self> {
@@ -364,8 +442,13 @@ impl Track {
         let preparer = encoder
             .take_preparer()
             .context("encoder missing frame preparer")?;
-        let capture =
-            CaptureBackend::open(&source, fps, preparer.gpu_conversion(), capture_choice)?;
+        let capture = CaptureBackend::open(
+            &source,
+            fps,
+            preparer.gpu_conversion(),
+            capture_choice,
+            mirror_guard,
+        )?;
         let encoder_name = encoder.name.clone();
         let low_power = encoder.low_power;
         let actual_qp = encoder.qp;
@@ -556,6 +639,7 @@ fn capture(
     let mut initialized = false;
     let mut pending_sources: Option<Vec<Source>> = Some(initial_selected);
     let mut bitrate = request.bitrate;
+    let mirror_guard = crate::mirror_guard::is_enabled(request.mirror_guard);
     let mut measured = Instant::now();
     let mut cursor = crate::cursor::CursorTracker::open().ok();
     let period = Duration::from_secs_f64(1.0 / request.fps as f64);
@@ -597,6 +681,7 @@ fn capture(
                             quality: EncodeQuality::parse(&request.quality),
                         },
                         &request.capture,
+                        mirror_guard,
                         seq,
                         tx.clone(),
                     )?;
@@ -658,6 +743,7 @@ fn capture(
                                 quality: EncodeQuality::parse(&request.quality),
                             },
                             &request.capture,
+                            mirror_guard,
                             seq,
                             tx.clone(),
                         )?;

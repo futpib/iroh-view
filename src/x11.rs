@@ -314,10 +314,11 @@ pub struct Capture {
     info: Box<xshm::XShmSegmentInfo>,
     gpu: Option<crate::capture_gpu::Capture>,
     cpu_buffer: Option<ffmpeg_next::frame::Video>,
+    mirror_guard: Option<crate::mirror_guard::X11MirrorGuard>,
 }
 
 impl Capture {
-    pub fn new(source: &Source, gpu: bool) -> Result<Self> {
+    pub fn new(source: &Source, gpu: bool, mirror_guard: bool) -> Result<Self> {
         ensure!(
             source.width >= 2
                 && source.height >= 2
@@ -407,6 +408,18 @@ impl Capture {
             } else {
                 None
             };
+            let mirror_guard = if mirror_guard && pixmap == 0 {
+                crate::mirror_guard::Rect::new(source.x, source.y, source.width, source.height)
+                    .and_then(|rect| match crate::mirror_guard::X11MirrorGuard::open(rect) {
+                        Ok(guard) => Some(guard),
+                        Err(e) => {
+                            eprintln!("Hall-of-mirrors guard unavailable: {e:#}");
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
             Ok(Self {
                 display,
                 source: source.clone(),
@@ -417,14 +430,39 @@ impl Capture {
                 info,
                 gpu,
                 cpu_buffer: None,
+                mirror_guard,
             })
         }
     }
     pub fn frame(&mut self) -> Result<CapturedFrame> {
+        let empty = crate::mirror_guard::MaskRegions::default();
+        let masks = if let Some(guard) = &mut self.mirror_guard {
+            let regions = guard.masks();
+            let region_count = regions.fills.len();
+            if let Some(active) = guard.take_transition() {
+                if active {
+                    eprintln!(
+                        "Hall-of-mirrors guard: masking {region_count} viewer region(s) on {} 0x{:x} (use --no-mirror-guard to disable)",
+                        self.source.kind, self.source.id
+                    );
+                } else {
+                    eprintln!(
+                        "Hall-of-mirrors guard: cleared on {} 0x{:x}",
+                        self.source.kind, self.source.id
+                    );
+                }
+            }
+            guard.masks()
+        } else {
+            &empty
+        };
         if let Some(gpu) = &self.gpu {
-            match gpu.frame() {
+            match gpu.frame(masks) {
                 Ok(frame) => return Ok(CapturedFrame::Gpu(frame)),
-                Err(e) => self.disable_gpu(&e),
+                Err(e) => {
+                    eprintln!("DRI3 capture failed; using MIT-SHM: {e:#}");
+                    self.gpu = None;
+                }
             }
         }
         unsafe {
@@ -472,6 +510,7 @@ impl Capture {
                         .copy_from_slice(&src[row * src_stride..row * src_stride + row_bytes]);
                 }
             }
+            crate::mirror_guard::apply_bgra_masks(dst, stride, w, h, masks);
             let mut out = ffmpeg_next::frame::Video::empty();
             ensure!(
                 ffmpeg_next::ffi::av_frame_ref(out.as_mut_ptr(), buf.as_ptr()) >= 0,

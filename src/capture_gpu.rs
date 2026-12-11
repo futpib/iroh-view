@@ -27,6 +27,8 @@ struct Slot {
     connection: Arc<RustConnection>,
     pixmap: u32,
     gc: u32,
+    mask_gc: u32,
+    border_gc: u32,
     fence: u32,
     descriptor: ffi::AVDRMFrameDescriptor,
     fds: Vec<RawFdContainer>,
@@ -46,6 +48,8 @@ impl Slot {
             connection,
             pixmap: 0,
             gc: 0,
+            mask_gc: 0,
+            border_gc: 0,
             fence: 0,
             descriptor: unsafe { std::mem::zeroed() },
             fds: Vec::new(),
@@ -65,6 +69,37 @@ impl Slot {
         )?
         .check()?;
         slot.gc = gc;
+        let (fill_pixel, border_pixel) = if depth == 32 {
+            (
+                crate::mirror_guard::MASK_FILL_PIXEL_32,
+                crate::mirror_guard::MASK_BORDER_PIXEL_32,
+            )
+        } else {
+            (
+                crate::mirror_guard::MASK_FILL_PIXEL_24,
+                crate::mirror_guard::MASK_BORDER_PIXEL_24,
+            )
+        };
+        let mask_gc = c.generate_id()?;
+        c.create_gc(
+            mask_gc,
+            pixmap,
+            &CreateGCAux::new()
+                .graphics_exposures(0)
+                .foreground(fill_pixel),
+        )?
+        .check()?;
+        slot.mask_gc = mask_gc;
+        let border_gc = c.generate_id()?;
+        c.create_gc(
+            border_gc,
+            pixmap,
+            &CreateGCAux::new()
+                .graphics_exposures(0)
+                .foreground(border_pixel),
+        )?
+        .check()?;
+        slot.border_gc = border_gc;
         let fence = c.generate_id()?;
         c.sync_create_fence(pixmap, fence, true)?.check()?;
         slot.fence = fence;
@@ -112,6 +147,12 @@ impl Drop for Slot {
     fn drop(&mut self) {
         if self.fence != 0 {
             let _ = self.connection.sync_destroy_fence(self.fence);
+        }
+        if self.border_gc != 0 {
+            let _ = self.connection.free_gc(self.border_gc);
+        }
+        if self.mask_gc != 0 {
+            let _ = self.connection.free_gc(self.mask_gc);
         }
         if self.gc != 0 {
             let _ = self.connection.free_gc(self.gc);
@@ -204,7 +245,7 @@ impl Capture {
         })
     }
 
-    pub fn frame(&self) -> Result<GpuFrame> {
+    pub fn frame(&self, masks: &crate::mirror_guard::MaskRegions) -> Result<GpuFrame> {
         let slot = self
             .slots
             .iter()
@@ -227,12 +268,42 @@ impl Capture {
             self.width,
             self.height,
         )?;
+        let fill_cookie = if !masks.fills.is_empty() {
+            let rects: Vec<_> = masks.fills.iter().filter_map(|r| r.to_x11_rect()).collect();
+            if rects.is_empty() {
+                None
+            } else {
+                Some(c.poly_fill_rectangle(slot.pixmap, slot.mask_gc, &rects)?)
+            }
+        } else {
+            None
+        };
+        let border_cookie = if !masks.borders.is_empty() {
+            let rects: Vec<_> = masks
+                .borders
+                .iter()
+                .filter_map(|r| r.to_x11_rect())
+                .collect();
+            if rects.is_empty() {
+                None
+            } else {
+                Some(c.poly_fill_rectangle(slot.pixmap, slot.border_gc, &rects)?)
+            }
+        } else {
+            None
+        };
         let reset = c.sync_reset_fence(slot.fence)?;
         let trigger = c.sync_trigger_fence(slot.fence)?;
         let wait = c.sync_await_fence(&[slot.fence])?;
         // XSync's fence waits for rendering, not just X11 request processing.
         c.get_input_focus()?.reply()?;
         copy.check()?;
+        if let Some(fill) = fill_cookie {
+            fill.check()?;
+        }
+        if let Some(border) = border_cookie {
+            border.check()?;
+        }
         reset.check()?;
         trigger.check()?;
         wait.check()?;

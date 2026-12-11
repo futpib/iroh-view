@@ -11,6 +11,7 @@ mod drm_kms;
 mod graphics;
 mod host;
 mod metrics;
+mod mirror_guard;
 mod protocol;
 mod rate;
 mod vaapi;
@@ -102,6 +103,9 @@ enum Command {
         /// Forward keyboard and pointer input. Disabled by default for local mirroring.
         #[arg(long)]
         input: bool,
+        /// Disable the hall-of-mirrors guard that masks local IrohView windows during screen/layout capture.
+        #[arg(long)]
+        no_mirror_guard: bool,
         /// Exit after this many seconds for repeatable measurements.
         #[arg(long)]
         duration: Option<u64>,
@@ -180,6 +184,7 @@ async fn run(command: Command) -> Result<()> {
             quality,
             audio,
             input,
+            no_mirror_guard,
             duration,
             stats,
         } => {
@@ -216,6 +221,7 @@ async fn run(command: Command) -> Result<()> {
                 intra_refresh,
                 capture,
                 quality,
+                mirror_guard: !no_mirror_guard,
             };
             request.validate()?;
             let peer = connection::connect(&target).await?;

@@ -35,6 +35,10 @@ pub enum Selection {
     Layout,
 }
 
+fn default_mirror_guard() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamRequest {
     #[serde(default)]
@@ -63,6 +67,8 @@ pub struct StreamRequest {
     pub capture: String,
     #[serde(default)]
     pub quality: String,
+    #[serde(default = "default_mirror_guard")]
+    pub mirror_guard: bool,
 }
 
 impl StreamRequest {
@@ -487,6 +493,7 @@ mod tests {
         assert_eq!(request.qp, None);
         assert!(!request.adaptive_bitrate);
         assert_eq!(request.fec, 0);
+        assert!(request.mirror_guard);
         request.validate().unwrap();
     }
     #[test]
@@ -641,6 +648,7 @@ mod tests {
                 intra_refresh: false,
                 capture: String::new(),
                 quality: String::new(),
+                mirror_guard: true,
             };
             req.validate().unwrap();
         }

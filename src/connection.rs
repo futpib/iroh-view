@@ -22,20 +22,32 @@ use tokio::{
     process::{Child, Command},
 };
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct Target {
-    /// local, ssh:user@host, or iroh-ssh:user@ENDPOINT_ID
-    #[arg(default_value = "local")]
-    pub destination: String,
+    /// local, ssh:user@host, iroh-ssh:user@ENDPOINT_ID, or a [targets.<name>] preset from config.toml
+    pub destination: Option<String>,
     /// Published graphical session name; required remotely when there is more than one.
     #[arg(long)]
     pub session: Option<String>,
-    #[arg(long, default_value = "iroh-view")]
-    pub remote_binary: String,
+    /// Path to the iroh-view binary on the remote host (default: iroh-view).
+    #[arg(long)]
+    pub remote_binary: Option<String>,
     /// Additional OpenSSH -o setting, e.g. IdentityFile=/path/to/key.
     #[arg(long)]
     pub ssh_option: Vec<String>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "relay")]
+    pub no_relay: bool,
+    /// Allow Iroh relays (overrides no_relay = true in config.toml).
+    #[arg(long, conflicts_with = "no_relay")]
+    pub relay: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTarget {
+    pub destination: String,
+    pub session: Option<String>,
+    pub remote_binary: String,
+    pub ssh_option: Vec<String>,
     pub no_relay: bool,
 }
 
@@ -277,7 +289,7 @@ impl Peer {
     }
 }
 
-pub async fn connect(target: &Target) -> Result<Peer> {
+pub async fn connect(target: &ResolvedTarget) -> Result<Peer> {
     let local = target.destination == "local";
     let endpoint = endpoint(target.no_relay || local).await?;
     let request = BootstrapRequest {

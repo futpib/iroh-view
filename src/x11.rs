@@ -381,18 +381,23 @@ impl Display {
         Ok(selected)
     }
 
+    /// Parse `IROH_VIEW_SCALE` environment override if set and valid.
+    pub fn env_scale_override() -> Option<f32> {
+        std::env::var("IROH_VIEW_SCALE")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(1.0, 4.0))
+    }
+
     /// Detect the UI scale factor (1.0..=4.0, relative to 96 DPI) for a root-space rectangle.
     ///
     /// Priority: `IROH_VIEW_SCALE` env override -> X11 `RESOURCE_MANAGER` `Xft.dpi` ->
     /// `GDK_SCALE`/`QT_SCALE_FACTOR`/`QT_FONT_DPI` -> XRandR physical monitor DPI for the
     /// monitor containing `(x + w/2, y + h/2)` -> core X11 screen physical DPI -> `1.0`.
     pub fn dpi_scale_for_rect(&self, x: i32, y: i32, w: u32, h: u32) -> f32 {
-        if let Ok(raw) = std::env::var("IROH_VIEW_SCALE")
-            && let Ok(v) = raw.trim().parse::<f32>()
-            && v.is_finite()
-            && v > 0.0
-        {
-            return v.clamp(1.0, 4.0);
+        if let Some(scale) = Self::env_scale_override() {
+            return scale;
         }
         let resources = self.text(self.root(), "RESOURCE_MANAGER");
         if let Some(dpi) = parse_xft_dpi(&resources) {

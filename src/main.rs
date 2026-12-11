@@ -3,6 +3,7 @@ mod audio;
 mod bench_gpu;
 mod capture_gpu;
 mod codec;
+mod config;
 mod connection;
 mod cuda;
 mod cursor;
@@ -32,8 +33,28 @@ use std::path::PathBuf;
     about = "X11 windows, applications and displays over Iroh; SSH authentication"
 )]
 struct Cli {
+    /// Path to a TOML configuration file (default: $XDG_CONFIG_HOME/iroh-view/config.toml).
+    #[arg(long, global = true, conflicts_with = "no_config")]
+    config: Option<PathBuf>,
+    /// Ignore any configuration file and use built-in defaults.
+    #[arg(long, global = true, conflicts_with = "config")]
+    no_config: bool,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Print the active configuration file path (respecting --config and IROH_VIEW_CONFIG).
+    Path,
+    /// Write a commented starter config.toml at the active config path.
+    Init {
+        /// Overwrite an existing configuration file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Load, validate, and print the active configuration as TOML.
+    Show,
 }
 
 #[derive(Subcommand)]
@@ -42,8 +63,17 @@ enum Command {
     Host {
         #[arg(long)]
         session: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "relay")]
         no_relay: bool,
+        /// Allow Iroh relays (overrides no_relay = true in config.toml).
+        #[arg(long, conflicts_with = "no_relay")]
+        relay: bool,
+        /// Enable the hall-of-mirrors guard (overrides mirror_guard = false in config.toml).
+        #[arg(long, conflicts_with = "no_mirror_guard")]
+        mirror_guard: bool,
+        /// Disable the hall-of-mirrors guard on this host.
+        #[arg(long, conflicts_with = "mirror_guard")]
+        no_mirror_guard: bool,
     },
     /// List windows and monitors in a local or remote graphical session.
     Sources {
@@ -66,25 +96,32 @@ enum Command {
         #[arg(long, conflicts_with_all = ["window", "app", "screen", "layout"])]
         pick: bool,
         /// Present each source in a separate local window.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_separate")]
         separate: bool,
-        #[arg(long, default_value_t = 60)]
-        fps: u32,
-        /// Target kbit/s per active video track.
-        #[arg(long, default_value_t = 12000)]
-        bitrate: u32,
+        /// Present all sources in a single shared window (overrides separate = true in config.toml).
+        #[arg(long, conflicts_with = "separate")]
+        no_separate: bool,
+        /// Target frame rate (1..240; default: 60).
+        #[arg(long)]
+        fps: Option<u32>,
+        /// Target kbit/s per active video track (default: 12000).
+        #[arg(long)]
+        bitrate: Option<u32>,
         /// Reduce bitrate during congestion and recover up to the requested target.
-        #[arg(long, conflicts_with = "qp")]
+        #[arg(long, conflicts_with_all = ["qp", "no_adaptive_bitrate"])]
         adaptive_bitrate: bool,
-        /// Add video recovery shards as a percentage of data shards (0..50).
-        #[arg(long, default_value_t = 0)]
-        fec: u8,
+        /// Disable adaptive bitrate (overrides adaptive_bitrate = true in config.toml).
+        #[arg(long, conflicts_with = "adaptive_bitrate")]
+        no_adaptive_bitrate: bool,
+        /// Add video recovery shards as a percentage of data shards (0..50; default: 0).
+        #[arg(long)]
+        fec: Option<u8>,
         /// Use a fixed H264/HEVC quantizer (0..51; lower means higher quality) without a bitrate cap.
         #[arg(long, conflicts_with = "bitrate")]
         qp: Option<u8>,
-        /// Video encoder: auto, hevc, av1, h264_vaapi, hevc_vaapi, av1_vaapi, h264_qsv, hevc_qsv, av1_qsv, h264_nvenc, hevc_nvenc, av1_nvenc, or libx264.
-        #[arg(long, default_value = "auto")]
-        encoder: String,
+        /// Video encoder: auto (default), hevc, av1, h264_vaapi, hevc_vaapi, av1_vaapi, h264_qsv, hevc_qsv, av1_qsv, h264_nvenc, hevc_nvenc, av1_nvenc, or libx264.
+        #[arg(long)]
+        encoder: Option<String>,
         /// Encode and present 10-bit P010 video (HEVC/AV1).
         #[arg(long = "10bit", alias = "bit10")]
         bit10: bool,
@@ -95,14 +132,17 @@ enum Command {
         #[arg(long, conflicts_with_all = ["bit10", "hdr"])]
         yuv444: bool,
         /// Enable periodic intra-refresh (NVENC) to avoid IDR bitrate spikes.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_intra_refresh")]
         intra_refresh: bool,
-        /// Capture backend: auto, x11, kms, or pipewire.
-        #[arg(long, default_value = "auto")]
-        capture: String,
+        /// Disable periodic intra-refresh (overrides intra_refresh = true in config.toml).
+        #[arg(long, conflicts_with = "intra_refresh")]
+        no_intra_refresh: bool,
+        /// Capture backend: auto (default), x11, kms, or pipewire.
+        #[arg(long)]
+        capture: Option<String>,
         /// Quality preset: auto (default; adapts preset, bitrate, FEC, and intra-refresh to CPU/GPU load and network), fast, balanced, or high.
-        #[arg(long, default_value = "auto")]
-        quality: String,
+        #[arg(long)]
+        quality: Option<String>,
         /// Stream host desktop audio (enabled by default for remote hosts; disabled on local/loopback targets to avoid feedback loops).
         #[arg(long, conflicts_with = "no_audio")]
         audio: bool,
@@ -115,12 +155,18 @@ enum Command {
         /// Disable keyboard and pointer input forwarding (read-only view).
         #[arg(long, conflicts_with = "input")]
         no_input: bool,
+        /// Enable the hall-of-mirrors guard (overrides mirror_guard = false in config.toml).
+        #[arg(long, conflicts_with = "no_mirror_guard")]
+        mirror_guard: bool,
         /// Disable the hall-of-mirrors guard that masks local IrohView windows during screen/layout capture.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "mirror_guard")]
         no_mirror_guard: bool,
         /// Start the viewer window in fullscreen mode.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_fullscreen")]
         fullscreen: bool,
+        /// Start the viewer window windowed (overrides fullscreen = true in config.toml).
+        #[arg(long, conflicts_with = "fullscreen")]
+        no_fullscreen: bool,
         /// Viewer hotkey style: moonlight (default: Ctrl+Alt+Shift), looking-glass (escape key), both, or none.
         #[arg(long)]
         hotkey_style: Option<String>,
@@ -135,6 +181,11 @@ enum Command {
         duration: Option<u64>,
         #[arg(long)]
         stats: Option<PathBuf>,
+    },
+    /// Inspect or initialize the TOML configuration file.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
     },
     #[command(hide = true)]
     Bootstrap {
@@ -163,7 +214,19 @@ enum Command {
 
 fn main() -> Result<()> {
     vaapi::configure_process_env();
-    let command = Cli::parse().command;
+    let cli = Cli::parse();
+    if let Command::Config { action } = cli.command {
+        return run_config_command(action, cli.config.as_deref(), cli.no_config);
+    }
+    let cfg = if matches!(
+        cli.command,
+        Command::Host { .. } | Command::Sources { .. } | Command::View { .. }
+    ) {
+        config::load(cli.config.as_deref(), cli.no_config)?.0
+    } else {
+        config::Config::default()
+    };
+    let command = cli.command;
     if matches!(command, Command::Host { .. })
         || matches!(command, Command::Bootstrap { ref session, .. } if connection::needs_oneshot_host(session))
     {
@@ -175,18 +238,281 @@ fn main() -> Result<()> {
     }
     ffmpeg_next::init()?;
     ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Error);
-    tokio::runtime::Runtime::new()?.block_on(run(command))
+    tokio::runtime::Runtime::new()?.block_on(run(command, cfg))
 }
 
-async fn run(command: Command) -> Result<()> {
+fn run_config_command(
+    action: ConfigCommand,
+    cli_config: Option<&std::path::Path>,
+    cli_no_config: bool,
+) -> Result<()> {
+    match action {
+        ConfigCommand::Path => {
+            match config::resolve_path(cli_config, cli_no_config)? {
+                Some((path, _)) => println!("{}", path.display()),
+                None => println!("(disabled)"),
+            }
+            Ok(())
+        }
+        ConfigCommand::Init { force } => {
+            let Some((path, _)) = config::resolve_path(cli_config, cli_no_config)? else {
+                anyhow::bail!("cannot initialize config file when --no-config / IROH_VIEW_NO_CONFIG is active");
+            };
+            let written = config::init(&path, force)?;
+            println!("Wrote starter config to {}", written.display());
+            Ok(())
+        }
+        ConfigCommand::Show => {
+            let (cfg, loaded_path) = config::load(cli_config, cli_no_config)?;
+            match loaded_path {
+                Some(path) => println!("# source: {}", path.display()),
+                None if cli_no_config => println!("# source: built-in defaults (--no-config)"),
+                None => {
+                    let hint = config::resolve_path(cli_config, cli_no_config)
+                        .ok()
+                        .flatten()
+                        .map(|(p, _)| p.display().to_string())
+                        .unwrap_or_else(|| "none".into());
+                    println!("# source: built-in defaults (no file at {hint})");
+                }
+            }
+            print!("{}", toml::to_string_pretty(&cfg)?);
+            Ok(())
+        }
+    }
+}
+
+fn bool_override(pos: bool, neg: bool, cfg: Option<bool>, default: bool) -> bool {
+    if pos {
+        true
+    } else if neg {
+        false
+    } else {
+        cfg.unwrap_or(default)
+    }
+}
+
+fn cli_tri_state(pos: bool, neg: bool) -> Option<bool> {
+    if pos {
+        Some(true)
+    } else if neg {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_view_plan(
+    cfg: &config::Config,
+    target: &connection::Target,
+    window: Option<String>,
+    app: Option<String>,
+    screen: Option<String>,
+    layout: bool,
+    pick: bool,
+    separate: bool,
+    no_separate: bool,
+    fps: Option<u32>,
+    bitrate: Option<u32>,
+    adaptive_bitrate: bool,
+    no_adaptive_bitrate: bool,
+    fec: Option<u8>,
+    qp: Option<u8>,
+    encoder: Option<String>,
+    bit10: bool,
+    hdr: bool,
+    yuv444: bool,
+    intra_refresh: bool,
+    no_intra_refresh: bool,
+    capture: Option<String>,
+    quality: Option<String>,
+    audio: bool,
+    no_audio: bool,
+    input: bool,
+    no_input: bool,
+    mirror_guard: bool,
+    no_mirror_guard: bool,
+    fullscreen: bool,
+    no_fullscreen: bool,
+    hotkey_style: Option<String>,
+    hotkey_chord: Option<String>,
+    escape_key: Option<String>,
+) -> Result<(
+    connection::ResolvedTarget,
+    config::ConfiguredSelection,
+    StreamRequest,
+    viewer::ViewerOptions,
+)> {
+    let (resolved_target, matched) = cfg.resolve_target(target);
+    let preset = matched.map(|(_, t)| t);
+    let view_cfg = cfg.effective_view(preset);
+    let hotkeys_cfg = cfg.effective_hotkeys(preset);
+
+    let cli_selection = if pick {
+        Some(config::ConfiguredSelection::Pick)
+    } else if let Some(w) = window {
+        Some(config::ConfiguredSelection::Window(w))
+    } else if let Some(a) = app {
+        Some(config::ConfiguredSelection::App(a))
+    } else if let Some(s) = screen {
+        Some(config::ConfiguredSelection::Screen(s))
+    } else if layout {
+        Some(config::ConfiguredSelection::Layout)
+    } else {
+        None
+    };
+    let configured_selection = match cli_selection {
+        Some(sel) => sel,
+        None => view_cfg
+            .selection()?
+            .unwrap_or(config::ConfiguredSelection::Layout),
+    };
+
+    let provisional_selection = match &configured_selection {
+        config::ConfiguredSelection::Pick => Selection::Window(0),
+        config::ConfiguredSelection::Window(w) => Selection::Window(parse_window_id(w)?),
+        config::ConfiguredSelection::App(a) => Selection::App(a.clone()),
+        config::ConfiguredSelection::Screen(s) => Selection::Screen(s.clone()),
+        config::ConfiguredSelection::Layout => Selection::Layout,
+    };
+
+    let (effective_bitrate, effective_adaptive, effective_qp) = if qp.is_some() {
+        (12000, false, qp)
+    } else if bitrate.is_some() || adaptive_bitrate {
+        (
+            bitrate.or(view_cfg.bitrate).unwrap_or(12000),
+            bool_override(
+                adaptive_bitrate,
+                no_adaptive_bitrate,
+                view_cfg.adaptive_bitrate,
+                false,
+            ),
+            None,
+        )
+    } else {
+        (
+            view_cfg.bitrate.unwrap_or(12000),
+            bool_override(
+                adaptive_bitrate,
+                no_adaptive_bitrate,
+                view_cfg.adaptive_bitrate,
+                false,
+            ),
+            view_cfg.qp,
+        )
+    };
+
+    let (effective_bit10, effective_hdr, effective_yuv444) = if yuv444 {
+        (false, false, true)
+    } else if bit10 || hdr {
+        (bit10 || hdr, hdr, false)
+    } else {
+        let eff_hdr = view_cfg.hdr.unwrap_or(false);
+        let eff_bit10 = view_cfg.bit10.unwrap_or(false) || eff_hdr;
+        let eff_yuv444 = view_cfg.yuv444.unwrap_or(false);
+        (eff_bit10, eff_hdr, eff_yuv444)
+    };
+
+    let (effective_input, local_isolated_input) = resolve_input_mode(
+        &resolved_target.destination,
+        &provisional_selection,
+        cli_tri_state(input, no_input).or(view_cfg.input),
+    );
+    let local_host = local_hostname();
+    let effective_audio = resolve_audio_mode(
+        &resolved_target.destination,
+        local_host.as_deref(),
+        cli_tri_state(audio, no_audio).or(view_cfg.audio),
+    );
+
+    let request = StreamRequest {
+        profile: true,
+        selection: provisional_selection,
+        fps: fps.or(view_cfg.fps).unwrap_or(60),
+        bitrate: effective_bitrate,
+        adaptive_bitrate: effective_adaptive,
+        fec: fec.or(view_cfg.fec).unwrap_or(0),
+        qp: effective_qp,
+        encoder: encoder
+            .or(view_cfg.encoder)
+            .unwrap_or_else(|| "auto".into()),
+        audio: effective_audio,
+        input: effective_input,
+        local_isolated_input,
+        bit10: effective_bit10,
+        hdr: effective_hdr,
+        yuv444: effective_yuv444,
+        intra_refresh: bool_override(
+            intra_refresh,
+            no_intra_refresh,
+            view_cfg.intra_refresh,
+            false,
+        ),
+        capture: capture
+            .or(view_cfg.capture)
+            .unwrap_or_else(|| "auto".into()),
+        quality: quality
+            .or(view_cfg.quality)
+            .unwrap_or_else(|| "auto".into()),
+        mirror_guard: bool_override(mirror_guard, no_mirror_guard, view_cfg.mirror_guard, true),
+    };
+    request.validate()?;
+
+    let hotkeys = hotkeys::HotkeyConfig::resolve_with_config(
+        hotkey_style.as_deref(),
+        hotkey_chord.as_deref(),
+        escape_key.as_deref(),
+        hotkeys_cfg.style.as_deref(),
+        hotkeys_cfg.chord.as_deref(),
+        hotkeys_cfg.escape_key.as_deref(),
+    )?;
+
+    let options = viewer::ViewerOptions {
+        separate: bool_override(separate, no_separate, view_cfg.separate, false),
+        fullscreen: bool_override(fullscreen, no_fullscreen, view_cfg.fullscreen, false),
+        hotkeys,
+        scale_override: view_cfg.scale,
+        duration: None,
+        stats_path: None,
+    };
+
+    Ok((resolved_target, configured_selection, request, options))
+}
+
+fn parse_window_id(raw: &str) -> Result<u64> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+    } else {
+        raw.parse()
+    }
+    .context("invalid window ID")
+}
+
+async fn run(command: Command, cfg: config::Config) -> Result<()> {
     match command {
-        Command::Host { session, no_relay } => host::run(session, no_relay).await,
+        Command::Host {
+            session,
+            no_relay,
+            relay,
+            mirror_guard,
+            no_mirror_guard,
+        } => {
+            let effective_session = session.or(cfg.host.session);
+            let effective_no_relay = bool_override(no_relay, relay, cfg.host.no_relay, false);
+            let effective_mirror_guard =
+                bool_override(mirror_guard, no_mirror_guard, cfg.host.mirror_guard, true);
+            mirror_guard::set_host_default(effective_mirror_guard);
+            host::run(effective_session, effective_no_relay).await
+        }
         Command::Bootstrap { session, no_relay } => {
             connection::bootstrap_stdio(&session, no_relay).await
         }
         Command::ProbeDisplay => desktop::probe(),
+        Command::Config { .. } => unreachable!("handled before runtime startup"),
         Command::Sources { target } => {
-            let mut peer = connection::connect(&target).await?;
+            let (resolved, _) = cfg.resolve_target(&target);
+            let mut peer = connection::connect(&resolved).await?;
             protocol::write_message(&mut peer.send, &protocol::ClientMessage::List).await?;
             let response: protocol::ServerMessage = protocol::read_message(&mut peer.recv).await?;
             println!("{}", serde_json::to_string_pretty(&response)?);
@@ -198,12 +524,14 @@ async fn run(command: Command) -> Result<()> {
             window,
             app,
             screen,
-            layout: _,
+            layout,
             pick,
             separate,
+            no_separate,
             fps,
             bitrate,
             adaptive_bitrate,
+            no_adaptive_bitrate,
             fec,
             qp,
             encoder,
@@ -211,90 +539,72 @@ async fn run(command: Command) -> Result<()> {
             hdr,
             yuv444,
             intra_refresh,
+            no_intra_refresh,
             capture,
             quality,
             audio,
             no_audio,
             input,
             no_input,
+            mirror_guard,
             no_mirror_guard,
             fullscreen,
+            no_fullscreen,
             hotkey_style,
             hotkey_chord,
             escape_key,
             duration,
             stats,
         } => {
-            let selection = if pick {
+            let (resolved_target, configured_selection, mut request, mut options) =
+                resolve_view_plan(
+                    &cfg,
+                    &target,
+                    window,
+                    app,
+                    screen,
+                    layout,
+                    pick,
+                    separate,
+                    no_separate,
+                    fps,
+                    bitrate,
+                    adaptive_bitrate,
+                    no_adaptive_bitrate,
+                    fec,
+                    qp,
+                    encoder,
+                    bit10,
+                    hdr,
+                    yuv444,
+                    intra_refresh,
+                    no_intra_refresh,
+                    capture,
+                    quality,
+                    audio,
+                    no_audio,
+                    input,
+                    no_input,
+                    mirror_guard,
+                    no_mirror_guard,
+                    fullscreen,
+                    no_fullscreen,
+                    hotkey_style,
+                    hotkey_chord,
+                    escape_key,
+                )?;
+            if matches!(configured_selection, config::ConfiguredSelection::Pick) {
                 ensure!(
-                    target.destination == "local",
+                    resolved_target.destination == "local",
                     "--pick is only supported with the local target"
                 );
-                Selection::Window(tokio::task::spawn_blocking(x11::pick_window).await??)
-            } else if let Some(w) = window {
-                Selection::Window(
-                    if let Some(hex) = w.strip_prefix("0x") {
-                        u64::from_str_radix(hex, 16)
-                    } else {
-                        w.parse()
-                    }
-                    .context("invalid window ID")?,
-                )
-            } else if let Some(a) = app {
-                Selection::App(a)
-            } else if let Some(s) = screen {
-                Selection::Screen(s)
-            } else {
-                Selection::Layout
-            };
-            let (effective_input, local_isolated_input) =
-                resolve_input_mode(&target.destination, &selection, input, no_input);
-            let local_host = local_hostname();
-            let effective_audio = resolve_audio_mode(
-                &target.destination,
-                local_host.as_deref(),
-                audio,
-                no_audio,
-            );
-            let request = StreamRequest {
-                profile: true,
-                selection,
-                fps,
-                bitrate,
-                adaptive_bitrate,
-                fec,
-                qp,
-                encoder,
-                audio: effective_audio,
-                input: effective_input,
-                local_isolated_input,
-                bit10: bit10 || hdr,
-                hdr,
-                yuv444,
-                intra_refresh,
-                capture,
-                quality,
-                mirror_guard: !no_mirror_guard,
-            };
-            request.validate()?;
-            let hotkeys = hotkeys::HotkeyConfig::resolve(
-                hotkey_style.as_deref(),
-                hotkey_chord.as_deref(),
-                escape_key.as_deref(),
-            )?;
-            let peer = connection::connect(&target).await?;
-            viewer::run(
-                peer,
-                request,
-                viewer::ViewerOptions {
-                    separate,
-                    fullscreen,
-                    hotkeys,
-                    duration,
-                    stats_path: stats,
-                },
-            )
-            .await
+                request.selection =
+                    Selection::Window(tokio::task::spawn_blocking(x11::pick_window).await??);
+            }
+            options.duration = duration;
+            options.stats_path = stats;
+            let peer = connection::connect(&resolved_target).await?;
+            viewer::run(peer, request, options).await
         }
         Command::Fixture {
             parent,
@@ -309,18 +619,11 @@ async fn run(command: Command) -> Result<()> {
 fn resolve_input_mode(
     destination: &str,
     selection: &Selection,
-    input_flag: bool,
-    no_input_flag: bool,
+    explicit: Option<bool>,
 ) -> (bool, bool) {
     let is_local = destination == "local";
     let auto_input = !is_local || matches!(selection, Selection::Window(_) | Selection::App(_));
-    let enabled = if input_flag {
-        true
-    } else if no_input_flag {
-        false
-    } else {
-        auto_input
-    };
+    let enabled = explicit.unwrap_or(auto_input);
     let isolated = enabled && is_local;
     (enabled, isolated)
 }
@@ -379,16 +682,9 @@ fn is_same_machine_destination(destination: &str, local_hostname: Option<&str>) 
 fn resolve_audio_mode(
     destination: &str,
     local_hostname: Option<&str>,
-    audio_flag: bool,
-    no_audio_flag: bool,
+    explicit: Option<bool>,
 ) -> bool {
-    if audio_flag {
-        true
-    } else if no_audio_flag {
-        false
-    } else {
-        !is_same_machine_destination(destination, local_hostname)
-    }
+    explicit.unwrap_or_else(|| !is_same_machine_destination(destination, local_hostname))
 }
 
 #[cfg(test)]
@@ -398,51 +694,51 @@ mod tests {
     #[test]
     fn local_input_defaults_enable_isolated_mpx_only_for_window_and_app() {
         assert_eq!(
-            resolve_input_mode("local", &Selection::Window(0x42), false, false),
+            resolve_input_mode("local", &Selection::Window(0x42), None),
             (true, true)
         );
         assert_eq!(
-            resolve_input_mode("local", &Selection::App("Firefox".into()), false, false),
+            resolve_input_mode("local", &Selection::App("Firefox".into()), None),
             (true, true)
         );
         assert_eq!(
-            resolve_input_mode("local", &Selection::Window(0x42), false, true),
+            resolve_input_mode("local", &Selection::Window(0x42), Some(false)),
             (false, false)
         );
         assert_eq!(
-            resolve_input_mode("local", &Selection::Screen("DP-1".into()), false, false),
+            resolve_input_mode("local", &Selection::Screen("DP-1".into()), None),
             (false, false)
         );
         assert_eq!(
-            resolve_input_mode("local", &Selection::Layout, false, false),
+            resolve_input_mode("local", &Selection::Layout, None),
             (false, false)
         );
         assert_eq!(
-            resolve_input_mode("local", &Selection::Screen("DP-1".into()), true, false),
+            resolve_input_mode("local", &Selection::Screen("DP-1".into()), Some(true)),
             (true, true)
         );
         assert_eq!(
-            resolve_input_mode("local", &Selection::Layout, true, false),
+            resolve_input_mode("local", &Selection::Layout, Some(true)),
             (true, true)
         );
         assert_eq!(
-            resolve_input_mode("ssh:user@host", &Selection::Window(0x42), false, false),
+            resolve_input_mode("ssh:user@host", &Selection::Window(0x42), None),
             (true, false)
         );
         assert_eq!(
-            resolve_input_mode("ssh:user@host", &Selection::Screen("DP-0".into()), false, false),
+            resolve_input_mode("ssh:user@host", &Selection::Screen("DP-0".into()), None),
             (true, false)
         );
         assert_eq!(
-            resolve_input_mode("ssh:user@host", &Selection::Layout, false, false),
+            resolve_input_mode("ssh:user@host", &Selection::Layout, None),
             (true, false)
         );
         assert_eq!(
-            resolve_input_mode("ssh:user@host", &Selection::Screen("DP-0".into()), false, true),
+            resolve_input_mode("ssh:user@host", &Selection::Screen("DP-0".into()), Some(false)),
             (false, false)
         );
         assert_eq!(
-            resolve_input_mode("ssh:user@host", &Selection::Window(0x42), true, false),
+            resolve_input_mode("ssh:user@host", &Selection::Window(0x42), Some(true)),
             (true, false)
         );
     }
@@ -472,6 +768,13 @@ mod tests {
         assert!(Cli::try_parse_from(["iroh-view", "view", "--pick", "--window", "0x10"]).is_err());
         assert!(Cli::try_parse_from(["iroh-view", "view", "--input", "--no-input"]).is_err());
         assert!(Cli::try_parse_from(["iroh-view", "view", "--audio", "--no-audio"]).is_err());
+        assert!(
+            Cli::try_parse_from(["iroh-view", "view", "--fullscreen", "--no-fullscreen"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["iroh-view", "--config", "a.toml", "--no-config", "config", "show"])
+                .is_err()
+        );
         let parsed =
             Cli::try_parse_from(["iroh-view", "view", "ssh:alice@remote", "--no-audio"]).unwrap();
         assert!(matches!(
@@ -482,22 +785,243 @@ mod tests {
                 ..
             }
         ));
+        let parsed =
+            Cli::try_parse_from(["iroh-view", "config", "init", "--force"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Config {
+                action: ConfigCommand::Init { force: true }
+            }
+        ));
     }
 
     #[test]
     fn audio_defaults_enable_on_remote_hosts_and_avoid_same_machine_loops() {
         let local = Some("futpib-desktop");
-        assert!(!resolve_audio_mode("local", local, false, false));
-        assert!(resolve_audio_mode("local", local, true, false));
-        assert!(!resolve_audio_mode("ssh:futpib@localhost", local, false, false));
-        assert!(!resolve_audio_mode("ssh:futpib@127.0.0.1", local, false, false));
-        assert!(!resolve_audio_mode("ssh:futpib@[::1]:2222", local, false, false));
-        assert!(!resolve_audio_mode("ssh:futpib@futpib-desktop", local, false, false));
-        assert!(!resolve_audio_mode("ssh:futpib@futpib-desktop.local", local, false, false));
-        assert!(resolve_audio_mode("ssh:futpib@futpib-desktop", local, true, false));
-        assert!(resolve_audio_mode("ssh:futpib@other-box", local, false, false));
-        assert!(!resolve_audio_mode("ssh:futpib@other-box", local, false, true));
-        assert!(resolve_audio_mode("iroh-node-id-target", local, false, false));
-        assert!(!resolve_audio_mode("iroh-node-id-target", local, false, true));
+        assert!(!resolve_audio_mode("local", local, None));
+        assert!(resolve_audio_mode("local", local, Some(true)));
+        assert!(!resolve_audio_mode("ssh:futpib@localhost", local, None));
+        assert!(!resolve_audio_mode("ssh:futpib@127.0.0.1", local, None));
+        assert!(!resolve_audio_mode("ssh:futpib@[::1]:2222", local, None));
+        assert!(!resolve_audio_mode("ssh:futpib@futpib-desktop", local, None));
+        assert!(!resolve_audio_mode("ssh:futpib@futpib-desktop.local", local, None));
+        assert!(resolve_audio_mode("ssh:futpib@futpib-desktop", local, Some(true)));
+        assert!(resolve_audio_mode("ssh:futpib@other-box", local, None));
+        assert!(!resolve_audio_mode("ssh:futpib@other-box", local, Some(false)));
+        assert!(resolve_audio_mode("iroh-node-id-target", local, None));
+        assert!(!resolve_audio_mode("iroh-node-id-target", local, Some(false)));
+    }
+
+    #[test]
+    fn resolve_view_plan_merges_config_target_preset_and_cli_overrides() {
+        let cfg = config::Config::parse_toml(
+            r#"
+[hotkeys]
+style = "looking-glass"
+escape_key = "F12"
+
+[view]
+fps = 60
+bitrate = 15000
+fullscreen = true
+mirror_guard = false
+scale = 2.0
+
+[targets.work]
+destination = "ssh:alice@workstation"
+screen = "DP-0"
+bitrate = 30000
+audio = false
+"#,
+        )
+        .unwrap();
+
+        // Using the `work` preset with no CLI overrides inherits preset + `[view]` + `[hotkeys]`.
+        let parsed = Cli::try_parse_from(["iroh-view", "view", "work"]).unwrap();
+        let Command::View {
+            target,
+            window,
+            app,
+            screen,
+            layout,
+            pick,
+            separate,
+            no_separate,
+            fps,
+            bitrate,
+            adaptive_bitrate,
+            no_adaptive_bitrate,
+            fec,
+            qp,
+            encoder,
+            bit10,
+            hdr,
+            yuv444,
+            intra_refresh,
+            no_intra_refresh,
+            capture,
+            quality,
+            audio,
+            no_audio,
+            input,
+            no_input,
+            mirror_guard,
+            no_mirror_guard,
+            fullscreen,
+            no_fullscreen,
+            hotkey_style,
+            hotkey_chord,
+            escape_key,
+            ..
+        } = parsed.command
+        else {
+            panic!("expected View command");
+        };
+        let (resolved, _, req, opts) = resolve_view_plan(
+            &cfg,
+            &target,
+            window,
+            app,
+            screen,
+            layout,
+            pick,
+            separate,
+            no_separate,
+            fps,
+            bitrate,
+            adaptive_bitrate,
+            no_adaptive_bitrate,
+            fec,
+            qp,
+            encoder,
+            bit10,
+            hdr,
+            yuv444,
+            intra_refresh,
+            no_intra_refresh,
+            capture,
+            quality,
+            audio,
+            no_audio,
+            input,
+            no_input,
+            mirror_guard,
+            no_mirror_guard,
+            fullscreen,
+            no_fullscreen,
+            hotkey_style,
+            hotkey_chord,
+            escape_key,
+        )
+        .unwrap();
+        assert_eq!(resolved.destination, "ssh:alice@workstation");
+        assert_eq!(req.selection, Selection::Screen("DP-0".into()));
+        assert_eq!(req.bitrate, 30000);
+        assert!(!req.audio);
+        assert!(req.input);
+        assert!(!req.mirror_guard);
+        assert!(opts.fullscreen);
+        assert_eq!(opts.scale_override, Some(2.0));
+        assert_eq!(opts.hotkeys.style, hotkeys::HotkeyStyle::LookingGlass);
+        assert_eq!(opts.hotkeys.escape_key.unwrap().label, "F12");
+
+        // Explicit CLI flags override preset and config cleanly.
+        let parsed = Cli::try_parse_from([
+            "iroh-view",
+            "view",
+            "work",
+            "--layout",
+            "--no-fullscreen",
+            "--mirror-guard",
+            "--audio",
+            "--qp",
+            "26",
+            "--hotkey-style",
+            "moonlight",
+        ])
+        .unwrap();
+        let Command::View {
+            target,
+            window,
+            app,
+            screen,
+            layout,
+            pick,
+            separate,
+            no_separate,
+            fps,
+            bitrate,
+            adaptive_bitrate,
+            no_adaptive_bitrate,
+            fec,
+            qp,
+            encoder,
+            bit10,
+            hdr,
+            yuv444,
+            intra_refresh,
+            no_intra_refresh,
+            capture,
+            quality,
+            audio,
+            no_audio,
+            input,
+            no_input,
+            mirror_guard,
+            no_mirror_guard,
+            fullscreen,
+            no_fullscreen,
+            hotkey_style,
+            hotkey_chord,
+            escape_key,
+            ..
+        } = parsed.command
+        else {
+            panic!("expected View command");
+        };
+        let (_, _, req, opts) = resolve_view_plan(
+            &cfg,
+            &target,
+            window,
+            app,
+            screen,
+            layout,
+            pick,
+            separate,
+            no_separate,
+            fps,
+            bitrate,
+            adaptive_bitrate,
+            no_adaptive_bitrate,
+            fec,
+            qp,
+            encoder,
+            bit10,
+            hdr,
+            yuv444,
+            intra_refresh,
+            no_intra_refresh,
+            capture,
+            quality,
+            audio,
+            no_audio,
+            input,
+            no_input,
+            mirror_guard,
+            no_mirror_guard,
+            fullscreen,
+            no_fullscreen,
+            hotkey_style,
+            hotkey_chord,
+            escape_key,
+        )
+        .unwrap();
+        assert_eq!(req.selection, Selection::Layout);
+        assert_eq!(req.qp, Some(26));
+        assert!(req.audio);
+        assert!(req.mirror_guard);
+        assert!(!opts.fullscreen);
+        assert_eq!(opts.hotkeys.style, hotkeys::HotkeyStyle::Moonlight);
+        assert_eq!(opts.hotkeys.escape_key, None);
     }
 }

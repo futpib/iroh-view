@@ -212,27 +212,79 @@ impl Default for HotkeyConfig {
 impl HotkeyConfig {
     /// Resolve CLI arguments + environment variables (`IROH_VIEW_HOTKEY_STYLE`,
     /// `IROH_VIEW_HOTKEY_CHORD`, `IROH_VIEW_ESCAPE_KEY`). Defaults to Moonlight (`Ctrl+Alt+Shift`).
+    #[cfg(test)]
     pub fn resolve(
         style_arg: Option<&str>,
         chord_arg: Option<&str>,
         escape_arg: Option<&str>,
     ) -> Result<Self> {
+        Self::resolve_with_config(style_arg, chord_arg, escape_arg, None, None, None)
+    }
+
+    /// Resolve hotkeys with precedence: CLI flags > environment variables (`IROH_VIEW_HOTKEY_STYLE`,
+    /// `IROH_VIEW_HOTKEY_CHORD`, `IROH_VIEW_ESCAPE_KEY`) > config file > built-in defaults (Moonlight).
+    pub fn resolve_with_config(
+        style_arg: Option<&str>,
+        chord_arg: Option<&str>,
+        escape_arg: Option<&str>,
+        cfg_style: Option<&str>,
+        cfg_chord: Option<&str>,
+        cfg_escape: Option<&str>,
+    ) -> Result<Self> {
         let env_style = std::env::var("IROH_VIEW_HOTKEY_STYLE").ok();
         let env_chord = std::env::var("IROH_VIEW_HOTKEY_CHORD").ok();
         let env_escape = std::env::var("IROH_VIEW_ESCAPE_KEY").ok();
+        Self::resolve_layers(
+            style_arg,
+            chord_arg,
+            escape_arg,
+            env_style.as_deref(),
+            env_chord.as_deref(),
+            env_escape.as_deref(),
+            cfg_style,
+            cfg_chord,
+            cfg_escape,
+        )
+    }
 
-        let style = HotkeyStyle::parse(
-            style_arg
-                .or(env_style.as_deref())
-                .unwrap_or("moonlight"),
-        )?;
-        let chord_raw = chord_arg.or(env_chord.as_deref());
-        let escape_raw = escape_arg.or(env_escape.as_deref());
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_layers(
+        style_arg: Option<&str>,
+        chord_arg: Option<&str>,
+        escape_arg: Option<&str>,
+        env_style: Option<&str>,
+        env_chord: Option<&str>,
+        env_escape: Option<&str>,
+        cfg_style: Option<&str>,
+        cfg_chord: Option<&str>,
+        cfg_escape: Option<&str>,
+    ) -> Result<Self> {
+        fn pick<'a>(
+            cli: Option<&'a str>,
+            env: Option<&'a str>,
+            cfg: Option<&'a str>,
+        ) -> (Option<&'a str>, u8) {
+            if let Some(v) = cli {
+                (Some(v), 3)
+            } else if let Some(v) = env {
+                (Some(v), 2)
+            } else if let Some(v) = cfg {
+                (Some(v), 1)
+            } else {
+                (None, 0)
+            }
+        }
+        let (style_raw, style_level) = pick(style_arg, env_style, cfg_style);
+        let (chord_raw, chord_level) = pick(chord_arg, env_chord, cfg_chord);
+        let (escape_raw, escape_level) = pick(escape_arg, env_escape, cfg_escape);
+
+        let style = HotkeyStyle::parse(style_raw.unwrap_or("moonlight"))?;
 
         let chord = match style {
-            HotkeyStyle::None | HotkeyStyle::LookingGlass => match chord_raw {
-                Some(raw) => ChordMods::parse(raw)?,
-                None => None,
+            HotkeyStyle::None => None,
+            HotkeyStyle::LookingGlass => match chord_raw {
+                Some(raw) if chord_level >= style_level => ChordMods::parse(raw)?,
+                _ => None,
             },
             HotkeyStyle::Moonlight | HotkeyStyle::Both => match chord_raw {
                 Some(raw) => ChordMods::parse(raw)?,
@@ -243,8 +295,8 @@ impl HotkeyConfig {
         let escape_key = match style {
             HotkeyStyle::None => None,
             HotkeyStyle::Moonlight => match escape_raw {
-                Some(raw) => EscapeKey::parse(raw)?,
-                None => None,
+                Some(raw) if escape_level >= style_level => EscapeKey::parse(raw)?,
+                _ => None,
             },
             HotkeyStyle::LookingGlass | HotkeyStyle::Both => match escape_raw {
                 Some(raw) => EscapeKey::parse(raw)?,
@@ -584,5 +636,75 @@ mod tests {
         );
         assert_eq!(state.handle_key(0x6d, 58, 0, false), (true, None));
         assert_eq!(state.handle_key(f12, 96, 0, false), (true, None));
+    }
+
+    #[test]
+    fn hotkey_precedence_is_cli_over_env_over_config() {
+        // Config alone applies looking-glass + F12.
+        let from_cfg = HotkeyConfig::resolve_layers(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("looking-glass"),
+            None,
+            Some("F12"),
+        )
+        .unwrap();
+        assert_eq!(from_cfg.style, HotkeyStyle::LookingGlass);
+        assert_eq!(from_cfg.escape_key.unwrap().label, "F12");
+
+        // Env overrides config style & escape key.
+        let from_env = HotkeyConfig::resolve_layers(
+            None,
+            None,
+            None,
+            Some("both"),
+            Some("ctrl+alt"),
+            Some("Pause"),
+            Some("looking-glass"),
+            Some("super+shift"),
+            Some("F12"),
+        )
+        .unwrap();
+        assert_eq!(from_env.style, HotkeyStyle::Both);
+        assert_eq!(from_env.chord.unwrap().display(), "Ctrl+Alt");
+        assert_eq!(from_env.escape_key.unwrap().label, "Pause");
+
+        // CLI overrides both env and config (without needing `--escape-key none`).
+        let from_cli = HotkeyConfig::resolve_layers(
+            Some("moonlight"),
+            Some("super+shift"),
+            None,
+            Some("both"),
+            Some("ctrl+alt"),
+            Some("Pause"),
+            Some("looking-glass"),
+            None,
+            Some("F12"),
+        )
+        .unwrap();
+        assert_eq!(from_cli.style, HotkeyStyle::Moonlight);
+        assert_eq!(from_cli.chord.unwrap().display(), "Shift+Super");
+        assert_eq!(from_cli.escape_key, None);
+
+        // `--hotkey-style looking-glass` ignores lower-priority config chord.
+        let lg_cli = HotkeyConfig::resolve_layers(
+            Some("looking-glass"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("moonlight"),
+            Some("ctrl+alt"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(lg_cli.style, HotkeyStyle::LookingGlass);
+        assert_eq!(lg_cli.chord, None);
+        assert_eq!(lg_cli.escape_key, Some(EscapeKey::SCROLL_LOCK));
     }
 }

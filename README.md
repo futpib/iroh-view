@@ -81,6 +81,51 @@ Live display switching and viewer hotkeys work over the existing Iroh connection
 - `Ctrl+Alt+Shift+H` (hold `<Esc>`) — toggle the hotkey cheatsheet overlay (also shown while connecting and for ~1 s after the first remote frame)
 - `Ctrl+Alt+Shift+Q` (`<Esc>+Q`) — quit viewer
 
+## Configuration file
+
+`iroh-view` loads an optional TOML configuration file from `$XDG_CONFIG_HOME/iroh-view/config.toml` (falling back to `~/.config/iroh-view/config.toml`). Override or disable it with `--config <PATH>`, `IROH_VIEW_CONFIG=<PATH>`, `--no-config`, or `IROH_VIEW_NO_CONFIG=1`. Unknown keys are rejected loudly.
+
+```sh
+# Print the active config file path
+iroh-view config path
+
+# Write a commented starter config.toml (refuses to overwrite without --force)
+iroh-view config init
+
+# Validate and print the active configuration
+iroh-view config show
+```
+
+Supported sections are `[hotkeys]`, `[view]`, `[host]`, and named `[targets.<name>]` presets (invoked via `iroh-view view <name>` or `iroh-view sources <name>`). Precedence is **explicit CLI flags > environment variables > `[targets.<name>]` > `[view]` / `[hotkeys]` / `[host]` > built-in defaults**. Boolean config options can be reversed on the CLI with `--no-fullscreen`, `--no-separate`, `--no-adaptive-bitrate`, `--no-intra-refresh`, `--no-audio`, `--no-input`, `--mirror-guard` / `--no-mirror-guard`, and `--relay` / `--no-relay`.
+
+```toml
+[hotkeys]
+style = "moonlight"          # moonlight (default), looking-glass, both, or none
+chord = "ctrl+alt+shift"
+# escape_key = "F12"
+
+[view]
+fps = 60
+quality = "auto"
+# scale = 2.0                # UI/overlay DPI scale override (overridden by IROH_VIEW_SCALE)
+
+[host]
+# session = "desktop"
+# no_relay = false
+# mirror_guard = true
+
+[targets.work]
+destination = "ssh:alice@workstation"
+screen = "DP-0"
+fullscreen = true
+bitrate = 25000
+ssh_options = ["Port=2222"]
+
+[targets.work.hotkeys]
+style = "both"
+escape_key = "F12"
+```
+
 Input has a separate worker and is dispatched directly from the reliable control reader. Slow capture, encoding, and media sends do not hold keyboard and pointer events behind video work. Its queue is bounded, and disconnecting releases held inputs.
 
 Separate viewers redraw independently when their pixels, geometry, or exposure change. The viewer yields to window/input events after at most 32 complete media frames or once a batch has spent 4 ms processing. A single decode or GPU operation can exceed that budget; this is not a hard input-latency bound.

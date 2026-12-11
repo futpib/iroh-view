@@ -1,7 +1,10 @@
 use anyhow::Result;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use x11rb::{
@@ -485,9 +488,23 @@ pub fn fill_bgra_placeholder(
     );
 }
 
-/// Returns whether the hall-of-mirrors guard is enabled given the client request and host env.
+static HOST_MIRROR_GUARD: AtomicBool = AtomicBool::new(true);
+
+/// Configure the host-wide mirror guard default (from `[host].mirror_guard` or CLI flags).
+/// Still overridden by `IROH_VIEW_MIRROR_GUARD=0|1` in the environment.
+pub fn set_host_default(enabled: bool) {
+    HOST_MIRROR_GUARD.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether the hall-of-mirrors guard is enabled given the client request, host env,
+/// and host config default.
 pub fn is_enabled(requested: bool) -> bool {
-    requested && std::env::var("IROH_VIEW_MIRROR_GUARD").as_deref() != Ok("0")
+    let host_allowed = match std::env::var("IROH_VIEW_MIRROR_GUARD").ok().as_deref() {
+        Some("0") => false,
+        Some(_) => true,
+        None => HOST_MIRROR_GUARD.load(Ordering::Relaxed),
+    };
+    requested && host_allowed
 }
 
 /// Event-driven X11 tracker that maintains the exact visible mask regions of `IrohView` viewer

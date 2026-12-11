@@ -37,6 +37,7 @@ pub struct ViewerOptions {
     pub separate: bool,
     pub fullscreen: bool,
     pub hotkeys: HotkeyConfig,
+    pub scale_override: Option<f32>,
     pub duration: Option<u64>,
     pub stats_path: Option<PathBuf>,
 }
@@ -322,13 +323,14 @@ struct Canvas {
     overlay_hovered: Option<usize>,
     overlay_pressed: Option<usize>,
     overlay_opaque: bool,
+    scale_override: Option<f32>,
     dpi_scale: f32,
     dirty: bool,
     sw_nv12: SwNv12Converter,
 }
 
 impl Canvas {
-    fn new(title: &str, width: u32, height: u32) -> Result<Self> {
+    fn new(title: &str, width: u32, height: u32, scale_override: Option<f32>) -> Result<Self> {
         let window = GlWindow::new(
             title,
             "IrohView",
@@ -436,7 +438,12 @@ void main() {
             for param in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, param, glow::CLAMP_TO_EDGE as i32);
             }
-            let dpi_scale = window.display.window_dpi_scale(window.window);
+            let scale_override = scale_override
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.clamp(1.0, 4.0));
+            let dpi_scale = crate::x11::Display::env_scale_override()
+                .or(scale_override)
+                .unwrap_or_else(|| window.display.window_dpi_scale(window.window));
             Ok(Self {
                 window,
                 program,
@@ -454,6 +461,7 @@ void main() {
                 overlay_hovered: None,
                 overlay_pressed: None,
                 overlay_opaque: false,
+                scale_override,
                 dpi_scale,
                 dirty: true,
                 sw_nv12: SwNv12Converter::default(),
@@ -462,7 +470,9 @@ void main() {
     }
 
     fn refresh_dpi_scale(&mut self) {
-        let next = self.window.display.window_dpi_scale(self.window.window);
+        let next = crate::x11::Display::env_scale_override()
+            .or(self.scale_override)
+            .unwrap_or_else(|| self.window.display.window_dpi_scale(self.window.window));
         if (next - self.dpi_scale).abs() >= 0.05 {
             self.dpi_scale = next;
             self.dirty = true;
@@ -1598,6 +1608,7 @@ pub async fn run(
         separate,
         fullscreen,
         hotkeys,
+        scale_override,
         duration,
         stats_path,
     } = options;
@@ -1756,6 +1767,7 @@ pub async fn run(
             separate,
             fullscreen,
             hotkeys,
+            scale_override,
             duration,
         )
     });
@@ -1811,6 +1823,7 @@ fn ui(
     separate: bool,
     initial_fullscreen: bool,
     hotkey_config: HotkeyConfig,
+    scale_override: Option<f32>,
     duration: Option<u64>,
 ) -> Result<Stats> {
     let mut stats = Stats {
@@ -1889,7 +1902,7 @@ fn ui(
                         if !matches!(host_status, StreamStatus::Active) {
                             last_frame = Instant::now();
                             if drm_presenter.is_none() && canvases.is_empty() {
-                                let canvas = Canvas::new("IrohView", 1280, 720)?;
+                                let canvas = Canvas::new("IrohView", 1280, 720, scale_override)?;
                                 if fullscreen {
                                     canvas.window.set_fullscreen(true);
                                 }
@@ -1972,7 +1985,7 @@ fn ui(
                             && let std::collections::hash_map::Entry::Vacant(entry) =
                                 canvases.entry(0)
                         {
-                            let canvas = Canvas::new("IrohView", 1280, 720)?;
+                            let canvas = Canvas::new("IrohView", 1280, 720, scale_override)?;
                             if fullscreen {
                                 canvas.window.set_fullscreen(true);
                             }
@@ -1999,6 +2012,7 @@ fn ui(
                                 if separate { &source.title } else { "IrohView" },
                                 if separate { source.width } else { 1280 },
                                 if separate { source.height } else { 720 },
+                                scale_override,
                             )?;
                             if fullscreen {
                                 canvas.window.set_fullscreen(true);

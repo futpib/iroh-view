@@ -2,14 +2,17 @@ use crate::protocol::{Input, MAX_SOURCES, Selection, Source};
 use anyhow::{Result, bail, ensure};
 use glow::HasContext;
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     ffi::{CStr, CString},
     path::PathBuf,
     ptr,
-    sync::Once,
+    sync::{
+        Mutex, Once,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
-use x11_dl::{glx, xlib, xrandr, xshm, xtest};
+use x11_dl::{glx, xinput, xinput2, xlib, xrandr, xshm, xtest};
 
 pub fn init() -> Result<()> {
     static INIT: Once = Once::new();
@@ -44,8 +47,14 @@ pub struct Display {
 
 impl Display {
     pub fn open() -> Result<Self> {
+        Self::open_named(None)
+    }
+    pub(crate) fn open_named(name: Option<&str>) -> Result<Self> {
         let x = xlib::Xlib::open()?;
-        let raw = unsafe { (x.XOpenDisplay)(ptr::null()) };
+        let cname = name.map(CString::new).transpose()?;
+        let raw = unsafe {
+            (x.XOpenDisplay)(cname.as_ref().map_or(ptr::null(), |s| s.as_ptr()))
+        };
         ensure!(
             !raw.is_null(),
             "cannot open X11 display; check DISPLAY and XAUTHORITY"
@@ -288,6 +297,207 @@ impl Display {
             "more than {MAX_SOURCES} sources selected"
         );
         Ok(selected)
+    }
+
+    pub fn is_iroh_view_window(&self, window: u64) -> bool {
+        let class = self.text(window, "WM_CLASS");
+        class.split('\0').any(|part| part == "IrohView")
+    }
+
+    pub fn window_contains_iroh_view(&self, window: u64) -> bool {
+        if window == 0 || window == self.root() {
+            return false;
+        }
+        let mut queue = VecDeque::from([(window, 0usize)]);
+        let mut visited = 0usize;
+        while let Some((w, depth)) = queue.pop_front() {
+            if self.is_iroh_view_window(w) {
+                return true;
+            }
+            visited += 1;
+            if depth >= 4 || visited >= 64 {
+                continue;
+            }
+            unsafe {
+                let (mut root, mut parent, mut children, mut n) = (0, 0, ptr::null_mut(), 0);
+                if (self.x.XQueryTree)(self.raw, w, &mut root, &mut parent, &mut children, &mut n)
+                    != 0
+                    && !children.is_null()
+                {
+                    for &child in std::slice::from_raw_parts(children, n as usize) {
+                        queue.push_back((child, depth + 1));
+                    }
+                    (self.x.XFree)(children.cast());
+                }
+            }
+        }
+        false
+    }
+
+    pub fn top_level_frame(&self, window: u64) -> Option<u64> {
+        unsafe {
+            let mut frame = window;
+            for _ in 0..16 {
+                let (mut root, mut parent, mut children, mut count) = (0, 0, ptr::null_mut(), 0);
+                let found = (self.x.XQueryTree)(
+                    self.raw,
+                    frame,
+                    &mut root,
+                    &mut parent,
+                    &mut children,
+                    &mut count,
+                );
+                if !children.is_null() {
+                    (self.x.XFree)(children.cast());
+                }
+                if found == 0 {
+                    return None;
+                }
+                if parent == root || parent == 0 {
+                    return Some(frame);
+                }
+                frame = parent;
+            }
+            Some(frame)
+        }
+    }
+
+    pub fn topmost_root_child_at(&self, root_x: i32, root_y: i32) -> Option<u64> {
+        unsafe {
+            let (mut dx, mut dy, mut child) = (0, 0, 0u64);
+            let ok = (self.x.XTranslateCoordinates)(
+                self.raw,
+                self.root(),
+                self.root(),
+                root_x,
+                root_y,
+                &mut dx,
+                &mut dy,
+                &mut child,
+            );
+            if ok != 0 && child != 0 {
+                Some(child)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn is_occluded_by_viewer(&self, root_x: i32, root_y: i32) -> bool {
+        let Some(top) = self.topmost_root_child_at(root_x, root_y) else {
+            return false;
+        };
+        self.window_contains_iroh_view(top)
+    }
+
+    pub fn overlaps_any_viewer(&self, x: i32, y: i32, width: u32, height: u32) -> bool {
+        let x2 = i64::from(x) + i64::from(width);
+        let y2 = i64::from(y) + i64::from(height);
+        unsafe {
+            let (mut root, mut parent, mut children, mut n) = (0, 0, ptr::null_mut(), 0);
+            if (self.x.XQueryTree)(
+                self.raw,
+                self.root(),
+                &mut root,
+                &mut parent,
+                &mut children,
+                &mut n,
+            ) == 0
+                || children.is_null()
+            {
+                return false;
+            }
+            let list = std::slice::from_raw_parts(children, n as usize).to_vec();
+            (self.x.XFree)(children.cast());
+            for w in list {
+                let mut attr: xlib::XWindowAttributes = std::mem::zeroed();
+                if (self.x.XGetWindowAttributes)(self.raw, w, &mut attr) == 0
+                    || attr.map_state != xlib::IsViewable
+                {
+                    continue;
+                }
+                let wx1 = i64::from(attr.x);
+                let wy1 = i64::from(attr.y);
+                let wx2 = wx1 + i64::from(attr.width) + 2 * i64::from(attr.border_width);
+                let wy2 = wy1 + i64::from(attr.height) + 2 * i64::from(attr.border_width);
+                if wx1 < x2 && wx2 > i64::from(x) && wy1 < y2 && wy2 > i64::from(y)
+                    && self.window_contains_iroh_view(w)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn client_window_at(&self, root_x: i32, root_y: i32) -> Option<u64> {
+        let top = self.topmost_root_child_at(root_x, root_y)?;
+        if self.window_contains_iroh_view(top) {
+            return None;
+        }
+        if let Ok(win) = self.resolve_client_window(top) {
+            return Some(win);
+        }
+        Some(top)
+    }
+
+    pub fn resolve_client_window(&self, subwindow: u64) -> Result<u64> {
+        ensure!(
+            subwindow != 0 && subwindow != self.root(),
+            "no window selected (clicked desktop background)"
+        );
+        ensure!(
+            !self.window_contains_iroh_view(subwindow),
+            "cannot pick an IrohView viewer window"
+        );
+        let sources = self.sources()?;
+        let selectable: HashSet<u64> = sources
+            .iter()
+            .filter(|s| s.kind == "window")
+            .map(|s| s.id)
+            .collect();
+        if selectable.contains(&subwindow) {
+            return Ok(subwindow);
+        }
+        // Walk descendants (breadth-first) to unwrap reparenting WM frames.
+        let mut queue = VecDeque::from([(subwindow, 0usize)]);
+        let mut wm_state_fallback = None;
+        let mut visited = 0usize;
+        while let Some((w, depth)) = queue.pop_front() {
+            if selectable.contains(&w) {
+                return Ok(w);
+            }
+            if wm_state_fallback.is_none()
+                && w != subwindow
+                && !self.property(w, "WM_STATE").1.is_empty()
+                && self.geometry(w).is_ok()
+            {
+                wm_state_fallback = Some(w);
+            }
+            visited += 1;
+            if depth >= 6 || visited >= 128 {
+                continue;
+            }
+            unsafe {
+                let (mut root, mut parent, mut children, mut n) = (0, 0, ptr::null_mut(), 0);
+                if (self.x.XQueryTree)(self.raw, w, &mut root, &mut parent, &mut children, &mut n)
+                    != 0
+                    && !children.is_null()
+                {
+                    for &child in std::slice::from_raw_parts(children, n as usize) {
+                        queue.push_back((child, depth + 1));
+                    }
+                    (self.x.XFree)(children.cast());
+                }
+            }
+        }
+        if let Some(w) = wm_state_fallback {
+            return Ok(w);
+        }
+        if self.geometry(subwindow).is_ok() {
+            return Ok(subwindow);
+        }
+        bail!("selected window is no longer available")
     }
 }
 
@@ -550,39 +760,265 @@ impl Drop for Capture {
     }
 }
 
+const MPX_NAME_PREFIX: &str = "iroh-view-";
+static MPX_COUNTER: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_MPX_MASTERS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+fn parse_mpx_pid(device_name: &str) -> Option<i32> {
+    let rest = device_name.strip_prefix(MPX_NAME_PREFIX)?;
+    let digits = rest.split(['-', ' ']).next()?;
+    let pid: i32 = digits.parse().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+fn is_stale_mpx_master(device_name: &str, device_id: i32) -> bool {
+    let Some(pid) = parse_mpx_pid(device_name) else {
+        return false;
+    };
+    if pid == std::process::id() as i32 {
+        let active = ACTIVE_MPX_MASTERS.lock().unwrap_or_else(|e| e.into_inner());
+        return !active.contains(&device_id);
+    }
+    unsafe {
+        libc::kill(pid, 0) == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+}
+
+unsafe fn remove_mpx_master(display: &Display, xi2: &xinput2::XInput2, master_id: i32) {
+    unsafe {
+        let mut change = xinput2::XIAnyHierarchyChangeInfo::default();
+        let rem = &mut *change.remove();
+        rem._type = xinput2::XIRemoveMaster;
+        rem.deviceid = master_id;
+        rem.return_mode = xinput2::XIFloating;
+        rem.return_pointer = 0;
+        rem.return_keyboard = 0;
+        let _ = (xi2.XIChangeHierarchy)(display.raw, &mut change, 1);
+    }
+}
+
+/// Remove any MPX master devices still registered by this process (e.g. on SIGINT/SIGTERM).
+pub fn cleanup_active_mpx_masters() {
+    let ids: Vec<i32> = {
+        let mut active = ACTIVE_MPX_MASTERS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *active)
+    };
+    if ids.is_empty() {
+        return;
+    }
+    if let (Ok(display), Ok(xi2)) = (Display::open(), xinput2::XInput2::open()) {
+        unsafe {
+            for id in ids {
+                remove_mpx_master(&display, &xi2, id);
+            }
+            (display.x.XSync)(display.raw, 0);
+        }
+    }
+}
+
+/// Remove stale `iroh-view-*` MPX master devices left behind by dead processes.
+pub fn cleanup_stale_mpx_masters() {
+    if let (Ok(display), Ok(xi2)) = (Display::open(), xinput2::XInput2::open()) {
+        cleanup_stale_mpx_masters_on(&display, &xi2);
+    }
+}
+
+fn cleanup_stale_mpx_masters_on(display: &Display, xi2: &xinput2::XInput2) {
+    unsafe {
+        let mut count = 0;
+        let devs = (xi2.XIQueryDevice)(display.raw, xinput2::XIAllDevices, &mut count);
+        if devs.is_null() {
+            return;
+        }
+        let mut stale = Vec::new();
+        for dev in std::slice::from_raw_parts(devs, count.max(0) as usize) {
+            if dev._use == xinput2::XIMasterPointer && !dev.name.is_null() {
+                let name = CStr::from_ptr(dev.name).to_string_lossy();
+                if is_stale_mpx_master(&name, dev.deviceid) {
+                    stale.push(dev.deviceid);
+                }
+            }
+        }
+        (xi2.XIFreeDeviceInfo)(devs);
+        if !stale.is_empty() {
+            for id in stale {
+                remove_mpx_master(display, xi2, id);
+            }
+            (display.x.XSync)(display.raw, 0);
+        }
+    }
+}
+
+struct MpxDevice {
+    xi2: xinput2::XInput2,
+    xi1: xinput::XInput,
+    master_pointer_id: i32,
+    master_keyboard_id: i32,
+    slave_pointer: *mut xinput::XDevice,
+    slave_keyboard: *mut xinput::XDevice,
+}
+
+impl MpxDevice {
+    fn create(display: &Display) -> Result<Self> {
+        let xi2 = xinput2::XInput2::open()?;
+        let xi1 = xinput::XInput::open()?;
+        unsafe {
+            let (mut major, mut minor) = (2, 0);
+            let status = (xi2.XIQueryVersion)(display.raw, &mut major, &mut minor);
+            ensure!(
+                status == xlib::Success as i32 && major >= 2,
+                "XInput2 >= 2.0 unavailable"
+            );
+            cleanup_stale_mpx_masters_on(display, &xi2);
+
+            let base = format!(
+                "{MPX_NAME_PREFIX}{}-{}",
+                std::process::id(),
+                MPX_COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            let name_c = CString::new(base.as_str())?;
+            let mut change = xinput2::XIAnyHierarchyChangeInfo::default();
+            let add = &mut *change.add();
+            add._type = xinput2::XIAddMaster;
+            add.name = name_c.as_ptr().cast_mut();
+            add.send_core = 1;
+            add.enable = 1;
+            let status = (xi2.XIChangeHierarchy)(display.raw, &mut change, 1);
+            (display.x.XSync)(display.raw, 0);
+            ensure!(
+                status == 0,
+                "XIChangeHierarchy(XIAddMaster) failed with status {status}"
+            );
+
+            let expected_ptr = format!("{base} pointer");
+            let expected_kbd = format!("{base} keyboard");
+            let mut count = 0;
+            let devs = (xi2.XIQueryDevice)(display.raw, xinput2::XIAllDevices, &mut count);
+            ensure!(!devs.is_null(), "XIQueryDevice returned null");
+            let slice = std::slice::from_raw_parts(devs, count.max(0) as usize);
+
+            let mut master_pointer_id = None;
+            let mut master_keyboard_id = None;
+            for dev in slice {
+                if dev.name.is_null() {
+                    continue;
+                }
+                let name = CStr::from_ptr(dev.name).to_string_lossy();
+                if dev._use == xinput2::XIMasterPointer && name == expected_ptr {
+                    master_pointer_id = Some(dev.deviceid);
+                } else if dev._use == xinput2::XIMasterKeyboard && name == expected_kbd {
+                    master_keyboard_id = Some(dev.deviceid);
+                }
+            }
+
+            let mut slave_pointer_id = None;
+            let mut slave_keyboard_id = None;
+            if let (Some(mp), Some(mk)) = (master_pointer_id, master_keyboard_id) {
+                for dev in slice {
+                    let name = if dev.name.is_null() {
+                        std::borrow::Cow::Borrowed("")
+                    } else {
+                        CStr::from_ptr(dev.name).to_string_lossy()
+                    };
+                    if dev._use == xinput2::XISlavePointer && dev.attachment == mp {
+                        if name.contains("XTEST") || slave_pointer_id.is_none() {
+                            slave_pointer_id = Some(dev.deviceid);
+                        }
+                    } else if dev._use == xinput2::XISlaveKeyboard && dev.attachment == mk
+                        && (name.contains("XTEST") || slave_keyboard_id.is_none())
+                    {
+                        slave_keyboard_id = Some(dev.deviceid);
+                    }
+                }
+            }
+            (xi2.XIFreeDeviceInfo)(devs);
+
+            let (Some(mp), Some(mk), Some(sp), Some(sk)) = (
+                master_pointer_id,
+                master_keyboard_id,
+                slave_pointer_id,
+                slave_keyboard_id,
+            ) else {
+                if let Some(mp) = master_pointer_id {
+                    remove_mpx_master(display, &xi2, mp);
+                    (display.x.XSync)(display.raw, 0);
+                }
+                bail!("failed to discover XTEST slave devices for new MPX master {base}");
+            };
+
+            let slave_pointer = (xi1.XOpenDevice)(display.raw, sp as libc::c_ulong);
+            let slave_keyboard = (xi1.XOpenDevice)(display.raw, sk as libc::c_ulong);
+            if slave_pointer.is_null() || slave_keyboard.is_null() {
+                if !slave_pointer.is_null() {
+                    (xi1.XCloseDevice)(display.raw, slave_pointer);
+                }
+                if !slave_keyboard.is_null() {
+                    (xi1.XCloseDevice)(display.raw, slave_keyboard);
+                }
+                remove_mpx_master(display, &xi2, mp);
+                (display.x.XSync)(display.raw, 0);
+                bail!("XOpenDevice failed for MPX XTEST slaves ({sp}, {sk})");
+            }
+
+            ACTIVE_MPX_MASTERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(mp);
+
+            Ok(Self {
+                xi2,
+                xi1,
+                master_pointer_id: mp,
+                master_keyboard_id: mk,
+                slave_pointer,
+                slave_keyboard,
+            })
+        }
+    }
+
+    fn destroy(&mut self, display: &Display) {
+        unsafe {
+            if !self.slave_pointer.is_null() {
+                (self.xi1.XCloseDevice)(display.raw, self.slave_pointer);
+                self.slave_pointer = ptr::null_mut();
+            }
+            if !self.slave_keyboard.is_null() {
+                (self.xi1.XCloseDevice)(display.raw, self.slave_keyboard);
+                self.slave_keyboard = ptr::null_mut();
+            }
+            if self.master_pointer_id > 0 {
+                let id = self.master_pointer_id;
+                self.master_pointer_id = 0;
+                remove_mpx_master(display, &self.xi2, id);
+                (display.x.XSync)(display.raw, 0);
+                ACTIVE_MPX_MASTERS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|&active| active != id);
+            }
+        }
+    }
+}
+
 pub struct InputSink {
     display: Display,
     test: xtest::Xf86vmode,
+    mpx: Option<MpxDevice>,
+    isolated: bool,
+    last_pointer_pos: Option<(i32, i32)>,
+    last_motion_occluded: bool,
     keys: HashSet<u32>,
     buttons: HashSet<u32>,
 }
 
 impl InputSink {
     fn raise_window(&self, window: u64) -> bool {
+        let Some(frame) = self.display.top_level_frame(window) else {
+            return false;
+        };
         let d = &self.display;
         unsafe {
-            let mut frame = window;
-            for _ in 0..16 {
-                let (mut root, mut parent, mut children, mut count) = (0, 0, ptr::null_mut(), 0);
-                let found = (d.x.XQueryTree)(
-                    d.raw,
-                    frame,
-                    &mut root,
-                    &mut parent,
-                    &mut children,
-                    &mut count,
-                );
-                if !children.is_null() {
-                    (d.x.XFree)(children.cast());
-                }
-                if found == 0 {
-                    return false;
-                }
-                if parent == root || parent == 0 {
-                    break;
-                }
-                frame = parent;
-            }
             // Raise the WM frame as well as the client before XTest targets the root coordinates.
             (d.x.XRaiseWindow)(d.raw, frame);
             (d.x.XRaiseWindow)(d.raw, window);
@@ -590,14 +1026,50 @@ impl InputSink {
         }
         true
     }
-    pub fn new() -> Result<Self> {
+
+    pub fn new(isolated: bool) -> Result<Self> {
+        Self::new_on_display(None, isolated)
+    }
+
+    pub(crate) fn new_on_display(display_name: Option<&str>, isolated: bool) -> Result<Self> {
+        let display = Display::open_named(display_name)?;
+        let test = xtest::Xf86vmode::open()?;
+        let mpx = if isolated {
+            match MpxDevice::create(&display) {
+                Ok(dev) => {
+                    eprintln!(
+                        "Local isolated MPX input active (master pointer {}, master keyboard {})",
+                        dev.master_pointer_id, dev.master_keyboard_id
+                    );
+                    Some(dev)
+                }
+                Err(e) => {
+                    eprintln!("XInput2 MPX unavailable ({e:#}); falling back to core XTest input");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
-            display: Display::open()?,
-            test: xtest::Xf86vmode::open()?,
+            display,
+            test,
+            mpx,
+            isolated,
+            last_pointer_pos: None,
+            last_motion_occluded: false,
             keys: HashSet::new(),
             buttons: HashSet::new(),
         })
     }
+
+    #[cfg(test)]
+    pub fn mpx_master_ids(&self) -> Option<(i32, i32)> {
+        self.mpx
+            .as_ref()
+            .map(|m| (m.master_pointer_id, m.master_keyboard_id))
+    }
+
     pub fn apply(&mut self, input: &Input, sources: &[Source]) {
         unsafe {
             let source_id = match input {
@@ -610,7 +1082,8 @@ impl InputSink {
             if source_id.is_some() && source.is_none() {
                 return;
             }
-            if let Some(source) = source
+            if !self.isolated
+                && let Some(source) = source
                 && source.kind == "window"
                 && !self.raise_window(source.id)
             {
@@ -620,53 +1093,157 @@ impl InputSink {
             match input {
                 Input::Motion { x, y, .. } => {
                     let s = source.unwrap();
-                    (self.test.XTestFakeMotionEvent)(
-                        d.raw,
-                        d.screen,
-                        s.x + x.clamp(&0, &((s.width - 1) as i32)),
-                        s.y + y.clamp(&0, &((s.height - 1) as i32)),
-                        0,
-                    );
+                    let root_x = s.x + (*x).clamp(0, s.width.saturating_sub(1) as i32);
+                    let root_y = s.y + (*y).clamp(0, s.height.saturating_sub(1) as i32);
+                    self.last_pointer_pos = Some((root_x, root_y));
+                    if self.isolated {
+                        let occluded = d.is_occluded_by_viewer(root_x, root_y);
+                        self.last_motion_occluded = occluded;
+                        if occluded {
+                            return;
+                        }
+                    }
+                    if let Some(mpx) = &self.mpx {
+                        let mut axes = [root_x, root_y];
+                        (self.test.XTestFakeDeviceMotionEvent)(
+                            d.raw,
+                            mpx.slave_pointer,
+                            0,
+                            0,
+                            axes.as_mut_ptr(),
+                            2,
+                            0,
+                        );
+                    } else {
+                        (self.test.XTestFakeMotionEvent)(d.raw, d.screen, root_x, root_y, 0);
+                    }
                 }
                 Input::Button { button, down, .. } if (1..=9).contains(button) => {
                     let s = source.unwrap();
-                    if *down && s.kind == "window" {
-                        (d.x.XSetInputFocus)(
-                            d.raw,
-                            s.id,
-                            xlib::RevertToPointerRoot,
-                            xlib::CurrentTime,
-                        );
-                    }
-                    (self.test.XTestFakeButtonEvent)(d.raw, *button, i32::from(*down), 0);
                     if *down {
+                        if self.isolated {
+                            let occluded = self.last_motion_occluded
+                                || self
+                                    .last_pointer_pos
+                                    .is_some_and(|(rx, ry)| d.is_occluded_by_viewer(rx, ry));
+                            if occluded {
+                                return;
+                            }
+                        }
+                        if let Some(mpx) = &self.mpx {
+                            if s.kind == "window" {
+                                let obstructed = self.last_pointer_pos.is_some_and(|(rx, ry)| {
+                                    d.topmost_root_child_at(rx, ry) != d.top_level_frame(s.id)
+                                });
+                                if obstructed && !d.overlaps_any_viewer(s.x, s.y, s.width, s.height)
+                                {
+                                    self.raise_window(s.id);
+                                }
+                                (mpx.xi2.XISetFocus)(
+                                    d.raw,
+                                    mpx.master_keyboard_id,
+                                    s.id,
+                                    xlib::CurrentTime,
+                                );
+                            } else if let Some((rx, ry)) = self.last_pointer_pos
+                                && let Some(win) = d.client_window_at(rx, ry)
+                            {
+                                (mpx.xi2.XISetFocus)(
+                                    d.raw,
+                                    mpx.master_keyboard_id,
+                                    win,
+                                    xlib::CurrentTime,
+                                );
+                            }
+                            (self.test.XTestFakeDeviceButtonEvent)(
+                                d.raw,
+                                mpx.slave_pointer,
+                                *button,
+                                1,
+                                ptr::null_mut(),
+                                0,
+                                0,
+                            );
+                        } else {
+                            if s.kind == "window" {
+                                if self.isolated
+                                    && !d.overlaps_any_viewer(s.x, s.y, s.width, s.height)
+                                    && !self.raise_window(s.id)
+                                {
+                                    return;
+                                }
+                                (d.x.XSetInputFocus)(
+                                    d.raw,
+                                    s.id,
+                                    xlib::RevertToPointerRoot,
+                                    xlib::CurrentTime,
+                                );
+                            }
+                            (self.test.XTestFakeButtonEvent)(d.raw, *button, 1, 0);
+                        }
                         self.buttons.insert(*button);
                     } else {
+                        if self.isolated && !self.buttons.contains(button) {
+                            return;
+                        }
+                        if let Some(mpx) = &self.mpx {
+                            (self.test.XTestFakeDeviceButtonEvent)(
+                                d.raw,
+                                mpx.slave_pointer,
+                                *button,
+                                0,
+                                ptr::null_mut(),
+                                0,
+                                0,
+                            );
+                        } else {
+                            (self.test.XTestFakeButtonEvent)(d.raw, *button, 0, 0);
+                        }
                         self.buttons.remove(button);
                     }
                 }
                 Input::Key { keysym, down, .. } => {
                     let s = source.unwrap();
-                    if *down && s.kind == "window" {
-                        (d.x.XSetInputFocus)(
-                            d.raw,
-                            s.id,
-                            xlib::RevertToPointerRoot,
-                            xlib::CurrentTime,
-                        );
-                    }
                     let code = (d.x.XKeysymToKeycode)(d.raw, *keysym) as u32;
                     if code > 0 {
-                        if *down && !self.keys.contains(&code) {
-                            let mut keys = [0i8; 32];
-                            (d.x.XQueryKeymap)(d.raw, keys.as_mut_ptr());
-                            // A local viewer shares the originating device's pressed state.
-                            // Re-arm it so the focused source receives a fresh press.
-                            if keys[code as usize / 8] & (1 << (code % 8)) != 0 {
-                                (self.test.XTestFakeKeyEvent)(d.raw, code, 0, 0);
+                        if let Some(mpx) = &self.mpx {
+                            if *down && s.kind == "window" {
+                                (mpx.xi2.XISetFocus)(
+                                    d.raw,
+                                    mpx.master_keyboard_id,
+                                    s.id,
+                                    xlib::CurrentTime,
+                                );
                             }
+                            (self.test.XTestFakeDeviceKeyEvent)(
+                                d.raw,
+                                mpx.slave_keyboard,
+                                code,
+                                i32::from(*down),
+                                ptr::null_mut(),
+                                0,
+                                0,
+                            );
+                        } else {
+                            if *down && s.kind == "window" {
+                                (d.x.XSetInputFocus)(
+                                    d.raw,
+                                    s.id,
+                                    xlib::RevertToPointerRoot,
+                                    xlib::CurrentTime,
+                                );
+                            }
+                            if *down && !self.keys.contains(&code) {
+                                let mut keys = [0i8; 32];
+                                (d.x.XQueryKeymap)(d.raw, keys.as_mut_ptr());
+                                // A local viewer shares the originating device's pressed state.
+                                // Re-arm it so the focused source receives a fresh press.
+                                if keys[code as usize / 8] & (1 << (code % 8)) != 0 {
+                                    (self.test.XTestFakeKeyEvent)(d.raw, code, 0, 0);
+                                }
+                            }
+                            (self.test.XTestFakeKeyEvent)(d.raw, code, i32::from(*down), 0);
                         }
-                        (self.test.XTestFakeKeyEvent)(d.raw, code, i32::from(*down), 0);
                         if *down {
                             self.keys.insert(code);
                         } else {
@@ -676,10 +1253,34 @@ impl InputSink {
                 }
                 Input::ReleaseAll => {
                     for code in self.keys.drain() {
-                        (self.test.XTestFakeKeyEvent)(d.raw, code, 0, 0);
+                        if let Some(mpx) = &self.mpx {
+                            (self.test.XTestFakeDeviceKeyEvent)(
+                                d.raw,
+                                mpx.slave_keyboard,
+                                code,
+                                0,
+                                ptr::null_mut(),
+                                0,
+                                0,
+                            );
+                        } else {
+                            (self.test.XTestFakeKeyEvent)(d.raw, code, 0, 0);
+                        }
                     }
                     for b in self.buttons.drain() {
-                        (self.test.XTestFakeButtonEvent)(d.raw, b, 0, 0);
+                        if let Some(mpx) = &self.mpx {
+                            (self.test.XTestFakeDeviceButtonEvent)(
+                                d.raw,
+                                mpx.slave_pointer,
+                                b,
+                                0,
+                                ptr::null_mut(),
+                                0,
+                                0,
+                            );
+                        } else {
+                            (self.test.XTestFakeButtonEvent)(d.raw, b, 0, 0);
+                        }
                     }
                 }
                 _ => (),
@@ -691,7 +1292,134 @@ impl InputSink {
 impl Drop for InputSink {
     fn drop(&mut self) {
         self.apply(&Input::ReleaseAll, &[]);
+        if let Some(mut mpx) = self.mpx.take() {
+            mpx.destroy(&self.display);
+        }
     }
+}
+
+struct PickGrabGuard<'a> {
+    display: &'a Display,
+    cursor: u64,
+    escape_keycode: i32,
+}
+
+impl Drop for PickGrabGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            (self.display.x.XUngrabPointer)(self.display.raw, xlib::CurrentTime);
+            if self.escape_keycode > 0 {
+                (self.display.x.XUngrabKey)(
+                    self.display.raw,
+                    self.escape_keycode,
+                    xlib::AnyModifier,
+                    self.display.root(),
+                );
+            }
+            if self.cursor != 0 {
+                (self.display.x.XFreeCursor)(self.display.raw, self.cursor);
+            }
+            (self.display.x.XFlush)(self.display.raw);
+        }
+    }
+}
+
+/// Interactively pick a local X11 window with a crosshair cursor (`XGrabPointer`).
+pub fn pick_window() -> Result<u64> {
+    pick_window_on_display(None)
+}
+
+pub(crate) fn pick_window_on_display(display_name: Option<&str>) -> Result<u64> {
+    const XC_CROSSHAIR: u32 = 34;
+    const XK_ESCAPE: u64 = 0xff1b;
+    let display = Display::open_named(display_name)?;
+    let root = display.root();
+    let picked_subwindow = unsafe {
+        let cursor = (display.x.XCreateFontCursor)(display.raw, XC_CROSSHAIR);
+        let mut status = xlib::AlreadyGrabbed;
+        for _ in 0..20 {
+            status = (display.x.XGrabPointer)(
+                display.raw,
+                root,
+                0,
+                (xlib::ButtonPressMask | xlib::ButtonReleaseMask) as u32,
+                xlib::GrabModeSync,
+                xlib::GrabModeAsync,
+                0,
+                cursor,
+                xlib::CurrentTime,
+            );
+            if status == xlib::GrabSuccess {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if status != xlib::GrabSuccess {
+            if cursor != 0 {
+                (display.x.XFreeCursor)(display.raw, cursor);
+            }
+            bail!("could not grab X11 pointer to pick a window (status {status})");
+        }
+        let escape_keycode = (display.x.XKeysymToKeycode)(display.raw, XK_ESCAPE) as i32;
+        if escape_keycode > 0 {
+            (display.x.XGrabKey)(
+                display.raw,
+                escape_keycode,
+                xlib::AnyModifier,
+                root,
+                0,
+                xlib::GrabModeAsync,
+                xlib::GrabModeAsync,
+            );
+        }
+        let _guard = PickGrabGuard {
+            display: &display,
+            cursor,
+            escape_keycode,
+        };
+        eprintln!("Click a window to mirror (right-click or Esc to cancel)...");
+        let mut picked: Option<u64> = None;
+        let mut buttons_down = 0i32;
+        loop {
+            (display.x.XAllowEvents)(display.raw, xlib::SyncPointer, xlib::CurrentTime);
+            let mut event: xlib::XEvent = std::mem::zeroed();
+            (display.x.XMaskEvent)(
+                display.raw,
+                xlib::ButtonPressMask | xlib::ButtonReleaseMask | xlib::KeyPressMask,
+                &mut event,
+            );
+            match event.get_type() {
+                xlib::KeyPress => {
+                    let sym = (display.x.XLookupKeysym)(&mut event.key, 0);
+                    if sym == XK_ESCAPE {
+                        bail!("window selection cancelled");
+                    }
+                }
+                xlib::ButtonPress => {
+                    if event.button.button != 1 {
+                        bail!("window selection cancelled");
+                    }
+                    if picked.is_none() {
+                        picked = Some(event.button.subwindow);
+                    }
+                    buttons_down += 1;
+                }
+                xlib::ButtonRelease => {
+                    if buttons_down > 0 {
+                        buttons_down -= 1;
+                    }
+                    if buttons_down == 0 && picked.is_some() {
+                        break;
+                    }
+                }
+                _ => (),
+            }
+        }
+        picked.unwrap_or(0)
+    };
+    let window = display.resolve_client_window(picked_subwindow)?;
+    eprintln!("Picked window 0x{window:x}");
+    Ok(window)
 }
 
 pub struct GlWindow {
@@ -1081,5 +1809,432 @@ mod composite {
         pub fn XCompositeRedirectWindow(display: *mut xlib::Display, window: u64, update: i32);
         pub fn XCompositeNameWindowPixmap(display: *mut xlib::Display, window: u64) -> u64;
         pub fn XCompositeUnredirectWindow(display: *mut xlib::Display, window: u64, update: i32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+
+    struct XvfbGuard {
+        child: Child,
+        display: String,
+    }
+
+    impl Drop for XvfbGuard {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn spawn_xvfb() -> Option<XvfbGuard> {
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return None;
+        }
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        let mut cmd = Command::new("Xvfb");
+        cmd.args([
+            "-noreset",
+            "-screen",
+            "0",
+            "1280x720x24",
+            "-displayfd",
+            &write_fd.to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(write_fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn();
+        unsafe { libc::close(write_fd) };
+        let Ok(mut child) = child else {
+            unsafe { libc::close(read_fd) };
+            return None;
+        };
+        let mut reader = BufReader::new(unsafe { std::fs::File::from_raw_fd(read_fd) });
+        let mut buf = String::new();
+        let _ = reader.read_line(&mut buf);
+        let num = buf.trim();
+        if num.is_empty() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        Some(XvfbGuard {
+            child,
+            display: format!(":{num}"),
+        })
+    }
+
+    fn create_test_window(display: &Display, x: i32, y: i32, w: u32, h: u32, class: &str) -> u64 {
+        unsafe {
+            let win = (display.x.XCreateSimpleWindow)(
+                display.raw,
+                display.root(),
+                x,
+                y,
+                w,
+                h,
+                0,
+                0,
+                0,
+            );
+            (display.x.XSelectInput)(
+                display.raw,
+                win,
+                xlib::PointerMotionMask
+                    | xlib::ButtonPressMask
+                    | xlib::ButtonReleaseMask
+                    | xlib::KeyPressMask
+                    | xlib::KeyReleaseMask,
+            );
+            let class_c = CString::new(class).unwrap();
+            let mut hint = xlib::XClassHint {
+                res_name: class_c.as_ptr().cast_mut(),
+                res_class: class_c.as_ptr().cast_mut(),
+            };
+            (display.x.XSetClassHint)(display.raw, win, &mut hint);
+            (display.x.XMapWindow)(display.raw, win);
+            (display.x.XSync)(display.raw, 0);
+            win
+        }
+    }
+
+    fn list_mpx_master_names(display: &Display) -> Vec<String> {
+        let xi2 = xinput2::XInput2::open().unwrap();
+        unsafe {
+            let mut count = 0;
+            let devs = (xi2.XIQueryDevice)(display.raw, xinput2::XIAllDevices, &mut count);
+            assert!(!devs.is_null());
+            let mut names = Vec::new();
+            for dev in std::slice::from_raw_parts(devs, count.max(0) as usize) {
+                if dev._use == xinput2::XIMasterPointer && !dev.name.is_null() {
+                    names.push(CStr::from_ptr(dev.name).to_string_lossy().into_owned());
+                }
+            }
+            (xi2.XIFreeDeviceInfo)(devs);
+            names
+        }
+    }
+
+    #[test]
+    fn parse_mpx_pid_handles_current_and_legacy_names() {
+        assert_eq!(parse_mpx_pid("iroh-view-12345-1 pointer"), Some(12345));
+        assert_eq!(parse_mpx_pid("iroh-view-999 pointer"), Some(999));
+        assert_eq!(parse_mpx_pid("Virtual core pointer"), None);
+        assert_eq!(parse_mpx_pid("iroh-view-bad pointer"), None);
+    }
+
+    #[test]
+    fn mpx_isolated_input_and_occlusion_guard_on_xvfb() {
+        init().unwrap();
+        let Some(xvfb) = spawn_xvfb() else {
+            eprintln!("Xvfb not available; skipping live MPX test");
+            return;
+        };
+        let observer = Display::open_named(Some(&xvfb.display)).unwrap();
+
+        // Plant a stale iroh-view-* master from a dead PID to verify startup cleanup.
+        let xi2 = xinput2::XInput2::open().unwrap();
+        unsafe {
+            let stale_name = CString::new("iroh-view-99999999").unwrap();
+            let mut change = xinput2::XIAnyHierarchyChangeInfo::default();
+            let add = &mut *change.add();
+            add._type = xinput2::XIAddMaster;
+            add.name = stale_name.as_ptr().cast_mut();
+            add.send_core = 1;
+            add.enable = 1;
+            assert_eq!((xi2.XIChangeHierarchy)(observer.raw, &mut change, 1), 0);
+            (observer.x.XSync)(observer.raw, 0);
+        }
+        assert!(
+            list_mpx_master_names(&observer)
+                .iter()
+                .any(|n| n.starts_with("iroh-view-99999999")),
+            "stale master should exist before InputSink startup"
+        );
+
+        let target_win = create_test_window(&observer, 50, 50, 300, 200, "TargetApp");
+        let viewer_win = create_test_window(&observer, 450, 50, 300, 200, "IrohView");
+
+        // Park primary core pointer and keyboard focus on the viewer window.
+        let test_ext = xtest::Xf86vmode::open().unwrap();
+        unsafe {
+            (test_ext.XTestFakeMotionEvent)(observer.raw, observer.screen, 550, 150, 0);
+            (observer.x.XSetInputFocus)(
+                observer.raw,
+                viewer_win,
+                xlib::RevertToPointerRoot,
+                xlib::CurrentTime,
+            );
+            (observer.x.XSync)(observer.raw, 0);
+            // Drain initial events.
+            while (observer.x.XPending)(observer.raw) > 0 {
+                let mut e: xlib::XEvent = std::mem::zeroed();
+                (observer.x.XNextEvent)(observer.raw, &mut e);
+            }
+        }
+
+        let source = Source {
+            id: target_win,
+            title: "Target".into(),
+            app: "TargetApp".into(),
+            kind: "window".into(),
+            x: 50,
+            y: 50,
+            width: 300,
+            height: 200,
+            parent: None,
+        };
+
+        let mut sink = InputSink::new_on_display(Some(&xvfb.display), true).unwrap();
+        assert!(
+            sink.mpx_master_ids().is_some(),
+            "MPX master pair should be created on Xvfb"
+        );
+        assert!(
+            !list_mpx_master_names(&observer)
+                .iter()
+                .any(|n| n.starts_with("iroh-view-99999999")),
+            "stale iroh-view-* master should be cleaned up on startup"
+        );
+
+        // Send motion, click, and key press to target window via isolated MPX.
+        sink.apply(
+            &Input::Motion {
+                source: target_win,
+                x: 100,
+                y: 80,
+            },
+            std::slice::from_ref(&source),
+        );
+        sink.apply(
+            &Input::Button {
+                source: target_win,
+                button: 1,
+                down: true,
+            },
+            std::slice::from_ref(&source),
+        );
+        sink.apply(
+            &Input::Button {
+                source: target_win,
+                button: 1,
+                down: false,
+            },
+            std::slice::from_ref(&source),
+        );
+        sink.apply(
+            &Input::Key {
+                source: target_win,
+                keysym: b'a' as u64,
+                down: true,
+            },
+            std::slice::from_ref(&source),
+        );
+        sink.apply(
+            &Input::Key {
+                source: target_win,
+                keysym: b'a' as u64,
+                down: false,
+            },
+            std::slice::from_ref(&source),
+        );
+
+        std::thread::sleep(Duration::from_millis(50));
+        let mut target_clicks = Vec::new();
+        let mut target_keys = 0u32;
+        let mut viewer_events = 0u32;
+        unsafe {
+            (observer.x.XSync)(observer.raw, 0);
+            while (observer.x.XPending)(observer.raw) > 0 {
+                let mut e: xlib::XEvent = std::mem::zeroed();
+                (observer.x.XNextEvent)(observer.raw, &mut e);
+                match e.get_type() {
+                    xlib::ButtonPress => {
+                        if e.button.window == target_win {
+                            target_clicks.push((e.button.x, e.button.y));
+                        } else if e.button.window == viewer_win {
+                            viewer_events += 1;
+                        }
+                    }
+                    xlib::KeyPress => {
+                        if e.key.window == target_win {
+                            target_keys += 1;
+                        } else if e.key.window == viewer_win {
+                            viewer_events += 1;
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        assert_eq!(
+            target_clicks,
+            vec![(100, 80)],
+            "MPX click should land at exact target-local coordinates"
+        );
+        assert_eq!(target_keys, 1, "MPX key press should land on target window");
+        assert_eq!(viewer_events, 0, "viewer should not receive injected events");
+
+        // Verify primary core pointer did NOT warp and core keyboard focus stayed on viewer.
+        unsafe {
+            let (mut root_ret, mut child_ret) = (0u64, 0u64);
+            let (mut rx, mut ry, mut wx, mut wy, mut mask) = (0, 0, 0, 0, 0);
+            assert_ne!(
+                (observer.x.XQueryPointer)(
+                    observer.raw,
+                    observer.root(),
+                    &mut root_ret,
+                    &mut child_ret,
+                    &mut rx,
+                    &mut ry,
+                    &mut wx,
+                    &mut wy,
+                    &mut mask,
+                ),
+                0
+            );
+            assert_eq!(
+                (rx, ry),
+                (550, 150),
+                "primary core pointer must not warp out of viewer"
+            );
+            let (mut focus_win, mut revert) = (0u64, 0);
+            (observer.x.XGetInputFocus)(observer.raw, &mut focus_win, &mut revert);
+            assert_eq!(
+                focus_win, viewer_win,
+                "primary core keyboard focus must stay on viewer"
+            );
+        }
+
+        // Now drag viewer window directly over target window and verify occlusion guard drops clicks.
+        unsafe {
+            (observer.x.XMoveWindow)(observer.raw, viewer_win, 50, 50);
+            (observer.x.XRaiseWindow)(observer.raw, viewer_win);
+            (observer.x.XSync)(observer.raw, 0);
+            while (observer.x.XPending)(observer.raw) > 0 {
+                let mut e: xlib::XEvent = std::mem::zeroed();
+                (observer.x.XNextEvent)(observer.raw, &mut e);
+            }
+        }
+        assert!(observer.is_occluded_by_viewer(150, 130));
+        sink.apply(
+            &Input::Motion {
+                source: target_win,
+                x: 100,
+                y: 80,
+            },
+            std::slice::from_ref(&source),
+        );
+        sink.apply(
+            &Input::Button {
+                source: target_win,
+                button: 1,
+                down: true,
+            },
+            std::slice::from_ref(&source),
+        );
+        sink.apply(
+            &Input::Button {
+                source: target_win,
+                button: 1,
+                down: false,
+            },
+            std::slice::from_ref(&source),
+        );
+
+        std::thread::sleep(Duration::from_millis(50));
+        let mut occluded_clicks = 0u32;
+        unsafe {
+            (observer.x.XSync)(observer.raw, 0);
+            while (observer.x.XPending)(observer.raw) > 0 {
+                let mut e: xlib::XEvent = std::mem::zeroed();
+                (observer.x.XNextEvent)(observer.raw, &mut e);
+                if e.get_type() == xlib::ButtonPress {
+                    occluded_clicks += 1;
+                }
+            }
+        }
+        assert_eq!(
+            occluded_clicks, 0,
+            "occlusion guard must suppress clicks when viewer covers target"
+        );
+        assert_eq!(
+            observer.topmost_root_child_at(150, 130),
+            Some(viewer_win),
+            "target must not be raised above overlapping viewer"
+        );
+
+        // Verify resolve_client_window resolves target and rejects IrohView viewer window.
+        assert_eq!(observer.resolve_client_window(target_win).unwrap(), target_win);
+        assert!(observer.resolve_client_window(viewer_win).is_err());
+
+        // Drop sink and verify MPX master is completely removed.
+        drop(sink);
+        assert!(
+            !list_mpx_master_names(&observer)
+                .iter()
+                .any(|n| n.starts_with(MPX_NAME_PREFIX)),
+            "InputSink::drop must remove iroh-view-* MPX master device"
+        );
+    }
+
+    #[test]
+    fn pick_window_selects_clicked_window_and_cancels_on_right_click() {
+        init().unwrap();
+        let Some(xvfb) = spawn_xvfb() else {
+            eprintln!("Xvfb not available; skipping live pick_window test");
+            return;
+        };
+        let observer = Display::open_named(Some(&xvfb.display)).unwrap();
+        let target_win = create_test_window(&observer, 100, 100, 300, 200, "PickTarget");
+
+        // Case 1: Left-click on target_win picks its ID.
+        let disp_for_click = xvfb.display.clone();
+        let clicker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let d = Display::open_named(Some(&disp_for_click)).unwrap();
+            let xt = xtest::Xf86vmode::open().unwrap();
+            unsafe {
+                (xt.XTestFakeMotionEvent)(d.raw, d.screen, 200, 180, 0);
+                (xt.XTestFakeButtonEvent)(d.raw, 1, 1, 0);
+                (xt.XTestFakeButtonEvent)(d.raw, 1, 0, 0);
+                (d.x.XFlush)(d.raw);
+            }
+        });
+        let picked = pick_window_on_display(Some(&xvfb.display)).unwrap();
+        clicker.join().unwrap();
+        assert_eq!(picked, target_win);
+
+        // Case 2: Right-click cancels cleanly.
+        let disp_for_cancel = xvfb.display.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let d = Display::open_named(Some(&disp_for_cancel)).unwrap();
+            let xt = xtest::Xf86vmode::open().unwrap();
+            unsafe {
+                (xt.XTestFakeMotionEvent)(d.raw, d.screen, 200, 180, 0);
+                (xt.XTestFakeButtonEvent)(d.raw, 3, 1, 0);
+                (xt.XTestFakeButtonEvent)(d.raw, 3, 0, 0);
+                (d.x.XFlush)(d.raw);
+            }
+        });
+        let err = pick_window_on_display(Some(&xvfb.display)).unwrap_err();
+        canceller.join().unwrap();
+        assert!(err.to_string().contains("cancelled"), "{err:#}");
     }
 }

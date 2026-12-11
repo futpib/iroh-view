@@ -56,13 +56,15 @@ iroh-view view ssh:alice@host --app Firefox --separate
 iroh-view view ssh:alice@host --screen DP-1
 iroh-view view ssh:alice@host --layout --audio --input
 
-# Local mirroring uses the same Iroh media path.
+# Local mirroring uses the same Iroh media path; --pick grabs the pointer to select a window.
+iroh-view view local --pick
 iroh-view view local --app Firefox
+iroh-view view local --window 0x400002 --no-input
 ```
 
 `--app` matches `WM_CLASS` case-insensitively and includes windows linked by `WM_TRANSIENT_FOR`. It polls mapped windows, source geometry, and stacking changes about every 250 ms; at low video rates, polling waits for the capture loop. Minimized/unmapped windows are excluded. Apps that omit both class and transient relationships cannot be grouped reliably. Separate viewers display the remote windows; dragging or resizing a viewer does not reposition or resize the remote app. Closing any viewer window ends that connection.
 
-Input is opt-in. XTest injects into the remote desktop, so keyboard focus and the pointer are shared with anyone using that session. A window receiving input is raised to keep pointer events from hitting an occluding window. Local mirroring with input can move focus away from the viewer.
+For remote connections and local `--screen`/`--layout`, input is opt-in (`--input`). For local `--window`, `--app`, and `--pick`, input is enabled by default using an isolated XInput2 MPX master pointer and keyboard (`iroh-view-<pid>-<n>`) so the real cursor stays in the viewer and core keyboard focus is not stolen; pass `--no-input` for read-only local mirroring. An occlusion guard drops injected pointer events whenever an `IrohView` viewer window sits at the target coordinate to prevent click feedback loops, and stale/active MPX master devices are cleaned up on startup, disconnect, and `SIGINT`/`SIGTERM`. If XInput2 MPX is unavailable, local input falls back to core XTest. On remote desktops, XTest injects into the shared session and raises the target window to keep pointer events from hitting an occluding window.
 
 During `--screen` and `--layout` capture, a hall-of-mirrors guard is enabled by default: any visible `IrohView` viewer window overlapping the captured region is masked out in-place (directly on the DRI3 GPU pixmap or MIT-SHM buffer, respecting window stacking order so windows stacked above the viewer remain visible, and pausing/blanking KMS scanout while overlapped). Pass `--no-mirror-guard` (or set `IROH_VIEW_MIRROR_GUARD=0` on the host) to disable it.
 

@@ -56,6 +56,8 @@ pub struct StreamRequest {
     pub audio: bool,
     pub input: bool,
     #[serde(default)]
+    pub local_isolated_input: bool,
+    #[serde(default)]
     pub bit10: bool,
     #[serde(default)]
     pub hdr: bool,
@@ -494,6 +496,7 @@ mod tests {
         assert!(!request.adaptive_bitrate);
         assert_eq!(request.fec, 0);
         assert!(request.mirror_guard);
+        assert!(!request.local_isolated_input);
         request.validate().unwrap();
     }
     #[test]
@@ -642,6 +645,7 @@ mod tests {
                 encoder: encoder.into(),
                 audio: false,
                 input: false,
+                local_isolated_input: false,
                 bit10: false,
                 hdr: false,
                 yuv444: false,

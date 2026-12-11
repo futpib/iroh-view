@@ -90,6 +90,7 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
     };
     let display_name = display.name();
     drop(display);
+    x11::cleanup_stale_mpx_masters();
     let endpoint = connection::endpoint(no_relay).await?;
     if !no_relay {
         let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.online()).await;
@@ -144,6 +145,7 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
         }
     }
     endpoint.close().await;
+    x11::cleanup_active_mpx_masters();
     Ok(())
 }
 
@@ -544,8 +546,12 @@ enum CaptureCommand {
     Bitrate(u32),
 }
 
-fn input(commands: std::sync::mpsc::Receiver<InputCommand>, stop: Arc<AtomicBool>) -> Result<()> {
-    let mut sink = x11::InputSink::new()?;
+fn input(
+    commands: std::sync::mpsc::Receiver<InputCommand>,
+    stop: Arc<AtomicBool>,
+    isolated: bool,
+) -> Result<()> {
+    let mut sink = x11::InputSink::new(isolated)?;
     let mut sources: Vec<Source> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         match commands.recv_timeout(Duration::from_millis(100)) {
@@ -938,22 +944,23 @@ async fn serve(conn: Connection) -> Result<()> {
     let _stop = Stop(stop.clone());
     let (tx, mut rx) = mpsc::channel(8);
     let (commands, command_rx) = std::sync::mpsc::sync_channel(256);
-    let input_tx = if request.input {
+    let (input_tx, input_thread) = if request.input {
         let (input_tx, input_rx) = std::sync::mpsc::sync_channel(256);
         let stop = stop.clone();
         let tx = tx.clone();
-        std::thread::Builder::new()
+        let isolated = request.local_isolated_input;
+        let handle = std::thread::Builder::new()
             .name("remote-input".into())
             .spawn(move || {
-                if let Err(e) = input(input_rx, stop) {
+                if let Err(e) = input(input_rx, stop, isolated) {
                     let _ = tx.blocking_send(Output::Control(ServerMessage::Error(format!(
                         "input: {e:#}"
                     ))));
                 }
             })?;
-        Some(input_tx)
+        (Some(input_tx), Some(handle))
     } else {
-        None
+        (None, None)
     };
     if request.audio {
         let tx = tx.clone();
@@ -1184,6 +1191,13 @@ async fn serve(conn: Connection) -> Result<()> {
         }
     }
     drop(reader);
+    stop.store(true, Ordering::Relaxed);
+    if let Some(handle) = input_thread {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = handle.join();
+        })
+        .await;
+    }
     conn.close(0u32.into(), b"stream ended");
     Ok(())
 }

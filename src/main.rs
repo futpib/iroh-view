@@ -19,7 +19,7 @@ mod viewer;
 mod wayland;
 mod x11;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use protocol::{Selection, StreamRequest};
 use std::path::PathBuf;
@@ -52,14 +52,17 @@ enum Command {
     View {
         #[command(flatten)]
         target: connection::Target,
-        #[arg(long, conflicts_with_all = ["app", "screen", "layout"])]
+        #[arg(long, conflicts_with_all = ["app", "screen", "layout", "pick"])]
         window: Option<String>,
-        #[arg(long, conflicts_with_all = ["window", "screen", "layout"])]
+        #[arg(long, conflicts_with_all = ["window", "screen", "layout", "pick"])]
         app: Option<String>,
-        #[arg(long, conflicts_with_all = ["window", "app", "layout"])]
+        #[arg(long, conflicts_with_all = ["window", "app", "layout", "pick"])]
         screen: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["window", "app", "screen", "pick"])]
         layout: bool,
+        /// Interactively pick a local X11 window by clicking it with a crosshair cursor.
+        #[arg(long, conflicts_with_all = ["window", "app", "screen", "layout"])]
+        pick: bool,
         /// Present each source in a separate local window.
         #[arg(long)]
         separate: bool,
@@ -100,9 +103,12 @@ enum Command {
         quality: String,
         #[arg(long)]
         audio: bool,
-        /// Forward keyboard and pointer input. Disabled by default for local mirroring.
-        #[arg(long)]
+        /// Forward keyboard and pointer input (auto-enabled with isolated MPX for local --window/--app/--pick).
+        #[arg(long, conflicts_with = "no_input")]
         input: bool,
+        /// Disable keyboard and pointer input forwarding (opt out of local auto-enabled input).
+        #[arg(long, conflicts_with = "input")]
+        no_input: bool,
         /// Disable the hall-of-mirrors guard that masks local IrohView windows during screen/layout capture.
         #[arg(long)]
         no_mirror_guard: bool,
@@ -169,6 +175,7 @@ async fn run(command: Command) -> Result<()> {
             app,
             screen,
             layout: _,
+            pick,
             separate,
             fps,
             bitrate,
@@ -184,11 +191,18 @@ async fn run(command: Command) -> Result<()> {
             quality,
             audio,
             input,
+            no_input,
             no_mirror_guard,
             duration,
             stats,
         } => {
-            let selection = if let Some(w) = window {
+            let selection = if pick {
+                ensure!(
+                    target.destination == "local",
+                    "--pick is only supported with the local target"
+                );
+                Selection::Window(tokio::task::spawn_blocking(x11::pick_window).await??)
+            } else if let Some(w) = window {
                 Selection::Window(
                     if let Some(hex) = w.strip_prefix("0x") {
                         u64::from_str_radix(hex, 16)
@@ -204,6 +218,8 @@ async fn run(command: Command) -> Result<()> {
             } else {
                 Selection::Layout
             };
+            let (effective_input, local_isolated_input) =
+                resolve_input_mode(&target.destination, &selection, input, no_input);
             let request = StreamRequest {
                 profile: true,
                 selection,
@@ -214,7 +230,8 @@ async fn run(command: Command) -> Result<()> {
                 qp,
                 encoder,
                 audio,
-                input,
+                input: effective_input,
+                local_isolated_input,
                 bit10: bit10 || hdr,
                 hdr,
                 yuv444,
@@ -234,5 +251,95 @@ async fn run(command: Command) -> Result<()> {
             duration,
             stress,
         } => x11::fixture(windows, report, duration, parent, stress),
+    }
+}
+
+fn resolve_input_mode(
+    destination: &str,
+    selection: &Selection,
+    input_flag: bool,
+    no_input_flag: bool,
+) -> (bool, bool) {
+    let is_local = destination == "local";
+    let auto_input = is_local && matches!(selection, Selection::Window(_) | Selection::App(_));
+    let enabled = if input_flag {
+        true
+    } else if no_input_flag {
+        false
+    } else {
+        auto_input
+    };
+    let isolated = enabled && is_local;
+    (enabled, isolated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_input_defaults_enable_isolated_mpx_only_for_window_and_app() {
+        assert_eq!(
+            resolve_input_mode("local", &Selection::Window(0x42), false, false),
+            (true, true)
+        );
+        assert_eq!(
+            resolve_input_mode("local", &Selection::App("Firefox".into()), false, false),
+            (true, true)
+        );
+        assert_eq!(
+            resolve_input_mode("local", &Selection::Window(0x42), false, true),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_input_mode("local", &Selection::Screen("DP-1".into()), false, false),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_input_mode("local", &Selection::Layout, false, false),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_input_mode("local", &Selection::Screen("DP-1".into()), true, false),
+            (true, true)
+        );
+        assert_eq!(
+            resolve_input_mode("local", &Selection::Layout, true, false),
+            (true, true)
+        );
+        assert_eq!(
+            resolve_input_mode("ssh:user@host", &Selection::Window(0x42), false, false),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_input_mode("ssh:user@host", &Selection::Window(0x42), true, false),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn cli_accepts_pick_and_no_input_and_rejects_conflicts() {
+        let parsed = Cli::try_parse_from(["iroh-view", "view", "--pick"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::View {
+                pick: true,
+                input: false,
+                no_input: false,
+                ..
+            }
+        ));
+        let parsed =
+            Cli::try_parse_from(["iroh-view", "view", "--window", "0x10", "--no-input"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::View {
+                no_input: true,
+                input: false,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["iroh-view", "view", "--pick", "--window", "0x10"]).is_err());
+        assert!(Cli::try_parse_from(["iroh-view", "view", "--input", "--no-input"]).is_err());
     }
 }

@@ -1951,6 +1951,7 @@ mod tests {
                 width: 3840,
                 height: 2160,
                 parent: None,
+                primary: true,
             },
             Source {
                 id: 2,
@@ -1962,6 +1963,7 @@ mod tests {
                 width: 3840,
                 height: 2160,
                 parent: None,
+                primary: false,
             },
         ];
         let (sw_rgba, sw_hits) = render_switcher_rgba(

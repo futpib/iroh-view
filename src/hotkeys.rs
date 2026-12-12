@@ -331,6 +331,16 @@ impl HotkeyConfig {
         }
     }
 
+    /// Short human-readable label for the active display-switcher hotkey (for toast prompts).
+    pub fn switcher_shortcut_hint(&self) -> String {
+        match (self.chord, self.escape_key) {
+            (Some(c), Some(e)) => format!("{}+M or {}+M", c.display(), e.label),
+            (Some(c), None) => format!("{}+M", c.display()),
+            (None, Some(e)) => format!("{}+M", e.label),
+            (None, None) => "disabled".into(),
+        }
+    }
+
     /// Return `(action_label, shortcut_text)` rows for the full hotkey cheatsheet modal.
     pub fn cheatsheet_rows(&self) -> Vec<(String, String)> {
         let mut rows = Vec::new();

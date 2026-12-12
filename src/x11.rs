@@ -239,6 +239,7 @@ impl Display {
             width,
             height,
             parent: None,
+            primary: false,
         }];
         unsafe {
             if let Ok(randr) = xrandr::Xrandr::open() {
@@ -264,6 +265,7 @@ impl Display {
                             width: m.width as u32,
                             height: m.height as u32,
                             parent: None,
+                            primary: m.primary != 0,
                         });
                     }
                     (randr.XRRFreeMonitors)(monitors);
@@ -341,6 +343,7 @@ impl Display {
                 width,
                 height,
                 parent,
+                primary: false,
             });
         }
         Ok(out)
@@ -378,8 +381,13 @@ impl Display {
                 .collect();
             screens.sort_by(|a, b| (a.x, a.y, &a.title).cmp(&(b.x, b.y, &b.title)));
             if name.eq_ignore_ascii_case("primary") {
-                if let Some(first) = screens.into_iter().next() {
-                    selected.push(first);
+                if let Some(primary) = screens
+                    .iter()
+                    .find(|s| s.primary)
+                    .cloned()
+                    .or_else(|| screens.into_iter().next())
+                {
+                    selected.push(primary);
                 }
             } else if let Ok(index) = name.parse::<usize>()
                 && index >= 1
@@ -2802,6 +2810,7 @@ mod tests {
             width: 300,
             height: 200,
             parent: None,
+            primary: false,
         };
 
         let mut sink = InputSink::new_on_display(Some(&xvfb.display), true).unwrap();
@@ -3047,6 +3056,7 @@ mod tests {
             width: 300,
             height: 200,
             parent: None,
+            primary: false,
         };
 
         // Run two full open -> input -> close cycles; Qt 6 must survive both without SIGSEGV.
@@ -3312,6 +3322,7 @@ mod tests {
             width: 240,
             height: 180,
             parent: None,
+            primary: false,
         };
 
         // Move core pointer inside `win` so XFixes reports `win`'s defined cursor.

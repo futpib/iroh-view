@@ -377,12 +377,11 @@ fn resolve_view_plan(
     } else {
         None
     };
-    let configured_selection = match cli_selection {
-        Some(sel) => sel,
-        None => view_cfg
-            .selection()?
-            .unwrap_or(config::ConfiguredSelection::Layout),
-    };
+    let config_selection = view_cfg.selection()?;
+    let auto_pick_display = cli_selection.is_none() && config_selection.is_none();
+    let configured_selection = cli_selection
+        .or(config_selection)
+        .unwrap_or(config::ConfiguredSelection::Layout);
 
     let provisional_selection = match &configured_selection {
         config::ConfiguredSelection::Pick => Selection::Window(0),
@@ -487,6 +486,7 @@ fn resolve_view_plan(
         separate: bool_override(separate, no_separate, view_cfg.separate, false),
         fullscreen: bool_override(fullscreen, no_fullscreen, view_cfg.fullscreen, false),
         grab: bool_override(grab, no_grab, view_cfg.grab, false),
+        auto_pick_display,
         hotkeys,
         scale_override: view_cfg.scale,
         duration: None,
@@ -1054,7 +1054,117 @@ audio = false
         assert!(req.mirror_guard);
         assert!(!opts.fullscreen);
         assert!(!opts.grab);
+        assert!(!opts.auto_pick_display);
         assert_eq!(opts.hotkeys.style, hotkeys::HotkeyStyle::Moonlight);
         assert_eq!(opts.hotkeys.escape_key, None);
+    }
+
+    #[test]
+    fn auto_pick_display_is_enabled_only_when_no_selection_is_explicit() {
+        let cfg = config::Config::default();
+        let resolve = |args: &[&str], cfg: &config::Config| {
+            let parsed = Cli::try_parse_from(args).unwrap();
+            let Command::View {
+                target,
+                window,
+                app,
+                screen,
+                layout,
+                pick,
+                separate,
+                no_separate,
+                fps,
+                bitrate,
+                adaptive_bitrate,
+                no_adaptive_bitrate,
+                fec,
+                qp,
+                encoder,
+                bit10,
+                hdr,
+                yuv444,
+                intra_refresh,
+                no_intra_refresh,
+                capture,
+                quality,
+                audio,
+                no_audio,
+                input,
+                no_input,
+                mirror_guard,
+                no_mirror_guard,
+                fullscreen,
+                no_fullscreen,
+                grab,
+                no_grab,
+                hotkey_style,
+                hotkey_chord,
+                escape_key,
+                ..
+            } = parsed.command
+            else {
+                panic!("expected View");
+            };
+            resolve_view_plan(
+                cfg,
+                &target,
+                window,
+                app,
+                screen,
+                layout,
+                pick,
+                separate,
+                no_separate,
+                fps,
+                bitrate,
+                adaptive_bitrate,
+                no_adaptive_bitrate,
+                fec,
+                qp,
+                encoder,
+                bit10,
+                hdr,
+                yuv444,
+                intra_refresh,
+                no_intra_refresh,
+                capture,
+                quality,
+                audio,
+                no_audio,
+                input,
+                no_input,
+                mirror_guard,
+                no_mirror_guard,
+                fullscreen,
+                no_fullscreen,
+                grab,
+                no_grab,
+                hotkey_style,
+                hotkey_chord,
+                escape_key,
+            )
+            .unwrap()
+            .3
+            .auto_pick_display
+        };
+        assert!(resolve(&["iroh-view", "view", "ssh:alice@host"], &cfg));
+        assert!(resolve(&["iroh-view", "view"], &cfg));
+        assert!(!resolve(
+            &["iroh-view", "view", "ssh:alice@host", "--layout"],
+            &cfg
+        ));
+        assert!(!resolve(
+            &["iroh-view", "view", "ssh:alice@host", "--screen", "DP-1"],
+            &cfg
+        ));
+        assert!(!resolve(
+            &["iroh-view", "view", "ssh:alice@host", "--window", "0x10"],
+            &cfg
+        ));
+        let cfg_with_layout: config::Config = toml::from_str("[view]\nlayout = true\n").unwrap();
+        assert!(!resolve(
+            &["iroh-view", "view", "ssh:alice@host"],
+            &cfg_with_layout
+        ));
     }
 }

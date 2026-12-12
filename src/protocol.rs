@@ -25,6 +25,8 @@ pub struct Source {
     pub width: u32,
     pub height: u32,
     pub parent: Option<u64>,
+    #[serde(default)]
+    pub primary: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

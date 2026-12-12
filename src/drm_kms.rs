@@ -622,6 +622,10 @@ impl DrmPresenter {
         self.atomic_async
     }
 
+    pub fn size(&self) -> (u32, u32) {
+        (self.crtc_w.max(1), self.crtc_h.max(1))
+    }
+
     pub fn present_dmabuf(&mut self, dma: &Video) -> Result<()> {
         let lib = drm()?;
         let fd = self.file.as_raw_fd();

@@ -37,6 +37,7 @@ pub struct ViewerOptions {
     pub separate: bool,
     pub fullscreen: bool,
     pub grab: bool,
+    pub auto_pick_display: bool,
     pub hotkeys: HotkeyConfig,
     pub scale_override: Option<f32>,
     pub duration: Option<u64>,
@@ -1683,6 +1684,7 @@ pub async fn run(
         separate,
         fullscreen,
         grab,
+        auto_pick_display,
         hotkeys,
         scale_override,
         duration,
@@ -1878,6 +1880,7 @@ pub async fn run(
             separate,
             fullscreen,
             grab,
+            auto_pick_display,
             hotkeys,
             scale_override,
             duration,
@@ -1935,6 +1938,7 @@ fn ui(
     separate: bool,
     initial_fullscreen: bool,
     initial_grab: bool,
+    auto_pick_display: bool,
     hotkey_config: HotkeyConfig,
     scale_override: Option<f32>,
     duration: Option<u64>,
@@ -1969,6 +1973,10 @@ fn ui(
     let mut last_cursor_pos: Option<(i32, i32, bool)> = None;
     let mut sources: Vec<Source> = Vec::new();
     let mut monitors: Vec<Source> = Vec::new();
+    let mut monitors_received = false;
+    let mut auto_pick_pending = auto_pick_display;
+    let mut window_mapped_at: Option<Instant> = None;
+    let mut last_configure_at: Option<Instant> = None;
     let mut active_selection = request.selection.clone();
     let input_allowed = request.input;
     let mut input_active = request.input;
@@ -2021,6 +2029,10 @@ fn ui(
                 ServerMessage::Performance(timing) => stats.host_timing = timing,
                 ServerMessage::Error(e) => bail!(e),
                 ServerMessage::Monitors(next_monitors) => {
+                    monitors_received = true;
+                    if next_monitors.len() <= 1 {
+                        auto_pick_pending = false;
+                    }
                     if monitors != next_monitors {
                         monitors = next_monitors;
                         if matches!(modal, ModalOverlay::Switcher { .. }) {
@@ -2048,6 +2060,9 @@ fn ui(
                                     &export_vaapi_flag,
                                 );
                                 current_gl_canvas = Some(0);
+                                if window_mapped_at.is_none() {
+                                    window_mapped_at = Some(Instant::now());
+                                }
                                 canvases.insert(0, canvas);
                             }
                         }
@@ -2137,6 +2152,9 @@ fn ui(
                                 &export_vaapi_flag,
                             );
                             current_gl_canvas = Some(0);
+                            if window_mapped_at.is_none() {
+                                window_mapped_at = Some(Instant::now());
+                            }
                             entry.insert(canvas);
                         }
                     }
@@ -2172,6 +2190,9 @@ fn ui(
                                 &export_vaapi_flag,
                             );
                             current_gl_canvas = Some(id);
+                            if window_mapped_at.is_none() {
+                                window_mapped_at = Some(Instant::now());
+                            }
                             entry.insert(canvas);
                         }
                     }
@@ -2280,6 +2301,9 @@ fn ui(
                 if kind == xlib::Expose || kind == xlib::ConfigureNotify {
                     if kind == xlib::ConfigureNotify {
                         canvas.refresh_dpi_scale();
+                        if auto_pick_pending {
+                            last_configure_at = Some(Instant::now());
+                        }
                     }
                     canvas.dirty = true;
                 }
@@ -2495,6 +2519,7 @@ fn ui(
                     }
                     let _ = commands.try_send(ClientMessage::SetSelection(selection.clone()));
                     active_selection = selection.clone();
+                    auto_pick_pending = false;
                     modal = ModalOverlay::None;
                     last_frame = Instant::now();
                     toast = Some(selection_toast(&selection, &monitors));
@@ -2657,6 +2682,80 @@ fn ui(
                 canvas.overlay_pressed = None;
                 canvas.window.set_pointer_hand(false);
                 canvas.dirty = true;
+            }
+        }
+
+        // 2b. Once initially (when no explicit selector was given), decide whether a single
+        // remote monitor or the full multi-monitor layout fits the viewer's actual window size
+        // and local monitor setup better.
+        if auto_pick_pending && monitors_received {
+            let ready_viewport = if let Some(drm) = &drm_presenter {
+                let (dw, dh) = drm.size();
+                Some((dw, dh, false))
+            } else if let Some(canvas) = canvases.values().next() {
+                let settled = last_configure_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(40))
+                    || window_mapped_at
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(120));
+                if settled {
+                    let win_rect = canvas
+                        .window
+                        .display
+                        .geometry(canvas.window.window)
+                        .unwrap_or((0, 0, canvas.window.width, canvas.window.height));
+                    let local_monitors = canvas.window.display.monitors().unwrap_or_default();
+                    let spans_multi = window_spans_multiple_monitors(win_rect, &local_monitors);
+                    Some((canvas.window.width, canvas.window.height, spans_multi))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((vw, vh, spans_multi)) = ready_viewport {
+                auto_pick_pending = false;
+                let chosen = choose_initial_display_selection(&monitors, vw, vh, spans_multi);
+                if chosen != active_selection {
+                    if input_active {
+                        let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
+                    }
+                    let _ = commands.try_send(ClientMessage::SetSelection(chosen.clone()));
+                    active_selection = chosen.clone();
+                    if let Selection::Screen(ref name) = chosen {
+                        let detail = monitors
+                            .iter()
+                            .find(|m| &m.title == name)
+                            .map(|m| format!("{name} ({}x{})", m.width, m.height))
+                            .unwrap_or_else(|| name.clone());
+                        eprintln!(
+                            "Auto-selected single display {detail} for {vw}x{vh} viewer ({} remote monitors available; use --layout or display switcher for all)",
+                            monitors.len()
+                        );
+                        let hint = if hotkey_state.config.is_enabled() {
+                            format!(
+                                "{detail}  |  {} to switch",
+                                hotkey_state.config.switcher_shortcut_hint()
+                            )
+                        } else {
+                            detail
+                        };
+                        toast = Some((
+                            "AUTO-SELECTED DISPLAY".into(),
+                            hint,
+                            Accent::Blue,
+                            Instant::now(),
+                        ));
+                    }
+                    for canvas in canvases.values_mut() {
+                        canvas.dirty = true;
+                    }
+                } else if monitors.len() >= 2 {
+                    let (lw, lh) = monitors_bounding_box(&monitors);
+                    eprintln!(
+                        "Auto-selected full layout ({} monitors, {lw}x{lh}) for {vw}x{vh} viewer",
+                        monitors.len()
+                    );
+                }
             }
         }
 
@@ -3029,6 +3128,106 @@ fn selection_toast(selection: &Selection, monitors: &[Source]) -> (String, Strin
     }
 }
 
+fn viewport_fill(src_w: u32, src_h: u32, view_w: u32, view_h: u32) -> (f64, f64) {
+    let sw = f64::from(src_w.max(1));
+    let sh = f64::from(src_h.max(1));
+    let vw = f64::from(view_w.max(1));
+    let vh = f64::from(view_h.max(1));
+    let scale = (vw / sw).min(vh / sh);
+    let fill = (sw * scale * sh * scale) / (vw * vh);
+    (fill, scale)
+}
+
+fn monitors_bounding_box(monitors: &[Source]) -> (u32, u32) {
+    let min_x = monitors.iter().map(|m| i64::from(m.x)).min().unwrap_or(0);
+    let min_y = monitors.iter().map(|m| i64::from(m.y)).min().unwrap_or(0);
+    let max_x = monitors
+        .iter()
+        .map(|m| i64::from(m.x) + i64::from(m.width))
+        .max()
+        .unwrap_or(1);
+    let max_y = monitors
+        .iter()
+        .map(|m| i64::from(m.y) + i64::from(m.height))
+        .max()
+        .unwrap_or(1);
+    (
+        (max_x - min_x).max(1) as u32,
+        (max_y - min_y).max(1) as u32,
+    )
+}
+
+fn window_spans_multiple_monitors(
+    win_rect: (i32, i32, u32, u32),
+    local_monitors: &[Source],
+) -> bool {
+    if local_monitors.len() < 2 {
+        return false;
+    }
+    let (wx, wy, ww, wh) = win_rect;
+    let wx1 = i64::from(wx);
+    let wy1 = i64::from(wy);
+    let wx2 = wx1 + i64::from(ww.max(1));
+    let wy2 = wy1 + i64::from(wh.max(1));
+    let min_overlap_w = (i64::from(ww) / 10).max(1);
+    let min_overlap_h = (i64::from(wh) / 10).max(1);
+    let covered = local_monitors
+        .iter()
+        .filter(|m| {
+            let mx1 = i64::from(m.x);
+            let my1 = i64::from(m.y);
+            let mx2 = mx1 + i64::from(m.width);
+            let my2 = my1 + i64::from(m.height);
+            let ow = wx2.min(mx2) - wx1.max(mx1);
+            let oh = wy2.min(my2) - wy1.max(my1);
+            ow >= min_overlap_w && oh >= min_overlap_h
+        })
+        .count();
+    covered >= 2
+}
+
+/// Choose once at startup whether to show a single remote monitor (`Selection::Screen`)
+/// or the full multi-monitor layout (`Selection::Layout`) based on the viewer's initial
+/// window dimensions and whether it spans multiple local monitors.
+fn choose_initial_display_selection(
+    remote_monitors: &[Source],
+    view_w: u32,
+    view_h: u32,
+    spans_multiple_local_monitors: bool,
+) -> Selection {
+    if remote_monitors.len() <= 1 || view_w == 0 || view_h == 0 {
+        return Selection::Layout;
+    }
+    let (layout_w, layout_h) = monitors_bounding_box(remote_monitors);
+    let (layout_fill, layout_scale) = viewport_fill(layout_w, layout_h, view_w, view_h);
+
+    let best_single = remote_monitors
+        .iter()
+        .max_by(|a, b| {
+            let (fa, _) = viewport_fill(a.width, a.height, view_w, view_h);
+            let (fb, _) = viewport_fill(b.width, b.height, view_w, view_h);
+            let sa = fa + if a.primary { 0.06 } else { 0.0 };
+            let sb = fb + if b.primary { 0.06 } else { 0.0 };
+            sa.total_cmp(&sb)
+                .then_with(|| {
+                    (u64::from(a.width) * u64::from(a.height))
+                        .cmp(&(u64::from(b.width) * u64::from(b.height)))
+                })
+                .then_with(|| (b.x, b.y).cmp(&(a.x, a.y)))
+        })
+        .unwrap();
+    let (single_fill, _) = viewport_fill(best_single.width, best_single.height, view_w, view_h);
+
+    let prefer_layout = (spans_multiple_local_monitors && layout_fill >= 0.70)
+        || layout_fill > single_fill * 1.25
+        || (layout_fill >= single_fill * 0.95 && layout_scale >= 0.45);
+    if prefer_layout {
+        Selection::Layout
+    } else {
+        Selection::Screen(best_single.title.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3065,5 +3264,102 @@ mod tests {
         let (mat709, _, hdr709) = color_params(&frame);
         assert!(!hdr709);
         assert!((mat709[6] - 1.792741).abs() < 1e-4);
+    }
+
+    fn monitor(id: u64, title: &str, x: i32, y: i32, w: u32, h: u32, primary: bool) -> Source {
+        Source {
+            id,
+            title: title.into(),
+            app: String::new(),
+            kind: "screen".into(),
+            x,
+            y,
+            width: w,
+            height: h,
+            parent: None,
+            primary,
+        }
+    }
+
+    #[test]
+    fn initial_display_auto_pick_matches_single_vs_multi_screen_geometries() {
+        // 1. Single remote monitor always keeps Layout.
+        let one = vec![monitor(1, "DP-0", 0, 0, 3840, 2160, true)];
+        assert_eq!(
+            choose_initial_display_selection(&one, 1920, 1080, false),
+            Selection::Layout
+        );
+
+        // 2. Dual 4K side-by-side (7680x2160) on a 16:9 laptop/window picks primary single monitor.
+        let dual_4k = vec![
+            monitor(1, "DP-0", 0, 0, 3840, 2160, false),
+            monitor(2, "DP-2", 3840, 0, 3840, 2160, true),
+        ];
+        assert_eq!(
+            choose_initial_display_selection(&dual_4k, 1920, 1080, false),
+            Selection::Screen("DP-2".into())
+        );
+        assert_eq!(
+            choose_initial_display_selection(&dual_4k, 1280, 720, false),
+            Selection::Screen("DP-2".into())
+        );
+        assert_eq!(
+            choose_initial_display_selection(&dual_4k, 3840, 2160, false),
+            Selection::Screen("DP-2".into())
+        );
+
+        // 3. Dual 4K / dual 1440p on a 32:9 ultrawide viewer picks full multi-screen Layout.
+        assert_eq!(
+            choose_initial_display_selection(&dual_4k, 5120, 1440, false),
+            Selection::Layout
+        );
+        let dual_1440p = vec![
+            monitor(1, "DP-0", 0, 0, 2560, 1440, true),
+            monitor(2, "DP-1", 2560, 0, 2560, 1440, false),
+        ];
+        assert_eq!(
+            choose_initial_display_selection(&dual_1440p, 3840, 1080, false),
+            Selection::Layout
+        );
+
+        // 4. Asymmetric landscape + vertical monitors match viewer orientation.
+        let mixed = vec![
+            monitor(1, "DP-0", 0, 0, 1920, 1080, true),
+            monitor(2, "HDMI-0", 1920, 0, 1080, 1920, false),
+        ];
+        assert_eq!(
+            choose_initial_display_selection(&mixed, 1080, 1920, false),
+            Selection::Screen("HDMI-0".into())
+        );
+        assert_eq!(
+            choose_initial_display_selection(&mixed, 1920, 1080, false),
+            Selection::Screen("DP-0".into())
+        );
+
+        // 5. Stacked dual 1080p (1920x2160): Layout on tall/square viewer, single on landscape.
+        let stacked = vec![
+            monitor(1, "DP-0", 0, 0, 1920, 1080, true),
+            monitor(2, "DP-1", 0, 1080, 1920, 1080, false),
+        ];
+        assert_eq!(
+            choose_initial_display_selection(&stacked, 1080, 1200, false),
+            Selection::Layout
+        );
+        assert_eq!(
+            choose_initial_display_selection(&stacked, 1920, 1080, false),
+            Selection::Screen("DP-0".into())
+        );
+
+        // 6. Multi-monitor spanning detection ignores 2px border spillover, detects real span.
+        let local_dual = vec![
+            monitor(10, "eDP-1", 0, 0, 1920, 1080, true),
+            monitor(11, "DP-1", 1920, 0, 1920, 1080, false),
+        ];
+        assert!(!window_spans_multiple_monitors((0, 0, 1922, 1080), &local_dual));
+        assert!(window_spans_multiple_monitors((0, 0, 3840, 1080), &local_dual));
+        assert_eq!(
+            choose_initial_display_selection(&dual_1440p, 3840, 1080, true),
+            Selection::Layout
+        );
     }
 }

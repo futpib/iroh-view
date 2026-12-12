@@ -17,6 +17,7 @@ mod mirror_guard;
 mod overlay;
 mod protocol;
 mod rate;
+mod uinput;
 mod vaapi;
 mod viewer;
 mod wayland;

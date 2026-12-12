@@ -243,7 +243,7 @@ impl StatusCard {
                 } else {
                     format!("Screen locker active ({locker})")
                 },
-                hint: "Unlock the host desktop to view live video".into(),
+                hint: "Waiting for lock screen video - wake display if asleep".into(),
                 buttons: vec![CardButton {
                     label: "WAKE SCREEN".into(),
                     action: CardAction::Host(HostAction::WakeDisplay),
@@ -256,7 +256,7 @@ impl StatusCard {
                 accent: Accent::Amber,
                 title: "HOST DISPLAY ASLEEP".into(),
                 subtitle: "Host monitor is in DPMS power-saving mode".into(),
-                hint: "Wake the host display to resume live video".into(),
+                hint: "Click Wake Display or press any key to wake".into(),
                 buttons: vec![CardButton {
                     label: "WAKE DISPLAY".into(),
                     action: CardAction::Host(HostAction::WakeDisplay),

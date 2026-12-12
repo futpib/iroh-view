@@ -1673,10 +1673,40 @@ impl MpxDevice {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputBackendMode {
+    Auto,
+    ForceUinput,
+    ForceXTest,
+}
+
+impl InputBackendMode {
+    fn from_env() -> Self {
+        match std::env::var("IROH_VIEW_INPUT")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "uinput" | "kernel" => Self::ForceUinput,
+            "xtest" | "x11" => Self::ForceXTest,
+            _ => Self::Auto,
+        }
+    }
+}
+
 pub struct InputSink {
     display: Display,
     test: xtest::Xf86vmode,
     mpx: Option<MpxDevice>,
+    uinput: Option<crate::uinput::UinputSink>,
+    uinput_attempted: bool,
+    uinput_mode: InputBackendMode,
+    always_uinput: bool,
+    using_uinput: bool,
+    screen_locked: bool,
+    display_asleep: bool,
+    last_dpms_wake: Option<Instant>,
     isolated: bool,
     last_pointer_pos: Option<(i32, i32)>,
     last_motion_occluded: bool,
@@ -1699,13 +1729,27 @@ impl InputSink {
         true
     }
 
+    #[allow(dead_code)]
     pub fn new(isolated: bool) -> Result<Self> {
-        Self::new_on_display(None, isolated)
+        Self::new_with_options(isolated, false)
     }
 
-    pub(crate) fn new_on_display(display_name: Option<&str>, isolated: bool) -> Result<Self> {
+    pub fn new_with_options(isolated: bool, prefer_uinput: bool) -> Result<Self> {
+        Self::new_on_display(None, isolated, prefer_uinput)
+    }
+
+    pub(crate) fn new_on_display(
+        display_name: Option<&str>,
+        isolated: bool,
+        prefer_uinput: bool,
+    ) -> Result<Self> {
         let display = Display::open_named(display_name)?;
         let test = xtest::Xf86vmode::open()?;
+        unsafe {
+            // Remain impervious to XGrabServer calls from screen lockers or window managers.
+            (test.XTestGrabControl)(display.raw, 1);
+            (display.x.XFlush)(display.raw);
+        }
         let mpx = if isolated {
             match MpxDevice::acquire(&display) {
                 Ok(dev) => {
@@ -1723,16 +1767,125 @@ impl InputSink {
         } else {
             None
         };
+        let uinput_mode = if display_name.is_some() {
+            InputBackendMode::ForceXTest
+        } else {
+            InputBackendMode::from_env()
+        };
+        let always_uinput = !isolated
+            && (uinput_mode == InputBackendMode::ForceUinput
+                || (uinput_mode == InputBackendMode::Auto && prefer_uinput));
+        let mut uinput = None;
+        let mut uinput_attempted = false;
+        if always_uinput {
+            uinput_attempted = true;
+            match crate::uinput::UinputSink::open() {
+                Ok(dev) => {
+                    eprintln!("Kernel /dev/uinput input backend active");
+                    uinput = Some(dev);
+                }
+                Err(e) => {
+                    eprintln!("Kernel /dev/uinput unavailable ({e:#}); using XTest input");
+                }
+            }
+        }
+        let using_uinput = always_uinput && uinput.is_some();
         Ok(Self {
             display,
             test,
             mpx,
+            uinput,
+            uinput_attempted,
+            uinput_mode,
+            always_uinput,
+            using_uinput,
+            screen_locked: false,
+            display_asleep: false,
+            last_dpms_wake: None,
             isolated,
             last_pointer_pos: None,
             last_motion_occluded: false,
             keys: HashSet::new(),
             buttons: HashSet::new(),
         })
+    }
+
+    fn should_use_uinput(&self) -> bool {
+        !self.isolated
+            && self.uinput.is_some()
+            && (self.always_uinput || self.screen_locked || self.display_asleep)
+    }
+
+    fn release_xtest_all(&mut self) {
+        let d = &self.display;
+        unsafe {
+            for code in self.keys.drain() {
+                if let Some(mpx) = &self.mpx {
+                    (self.test.XTestFakeDeviceKeyEvent)(
+                        d.raw,
+                        mpx.slave_keyboard,
+                        code,
+                        0,
+                        ptr::null_mut(),
+                        0,
+                        0,
+                    );
+                } else {
+                    (self.test.XTestFakeKeyEvent)(d.raw, code, 0, 0);
+                }
+            }
+            for b in self.buttons.drain() {
+                if let Some(mpx) = &self.mpx {
+                    (self.test.XTestFakeDeviceButtonEvent)(
+                        d.raw,
+                        mpx.slave_pointer,
+                        b,
+                        0,
+                        ptr::null_mut(),
+                        0,
+                        0,
+                    );
+                } else {
+                    (self.test.XTestFakeButtonEvent)(d.raw, b, 0, 0);
+                }
+            }
+            (d.x.XFlush)(d.raw);
+        }
+    }
+
+    pub fn set_stream_status(&mut self, status: &StreamStatus) {
+        self.screen_locked = matches!(status, StreamStatus::ScreenLocked { .. });
+        self.display_asleep = matches!(status, StreamStatus::DisplayAsleep);
+        if !self.isolated
+            && self.screen_locked
+            && self.uinput_mode != InputBackendMode::ForceXTest
+            && self.uinput.is_none()
+            && !self.uinput_attempted
+        {
+            self.uinput_attempted = true;
+            match crate::uinput::UinputSink::open() {
+                Ok(dev) => {
+                    eprintln!("Lock screen active: enabled /dev/uinput kernel input backend");
+                    self.uinput = Some(dev);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Lock screen active: /dev/uinput unavailable ({e:#}); using XTest with XTestGrabControl"
+                    );
+                }
+            }
+        }
+        let want_uinput = self.should_use_uinput();
+        if want_uinput != self.using_uinput {
+            if self.using_uinput {
+                if let Some(u) = &mut self.uinput {
+                    u.release_all();
+                }
+            } else {
+                self.release_xtest_all();
+            }
+            self.using_uinput = want_uinput;
+        }
     }
 
     #[cfg(test)]
@@ -1743,18 +1896,97 @@ impl InputSink {
     }
 
     pub fn apply(&mut self, input: &Input, sources: &[Source]) {
-        unsafe {
-            let source_id = match input {
-                Input::Motion { source, .. }
-                | Input::Button { source, .. }
-                | Input::Key { source, .. } => Some(*source),
-                Input::ReleaseAll => None,
+        if matches!(input, Input::ReleaseAll) {
+            if let Some(u) = &mut self.uinput {
+                u.release_all();
+            }
+            self.release_xtest_all();
+            return;
+        }
+        if self.display_asleep
+            && self
+                .last_dpms_wake
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            let _ = self.display.wake_display();
+            self.last_dpms_wake = Some(Instant::now());
+        }
+        let source_id = match input {
+            Input::Motion { source, .. }
+            | Input::Button { source, .. }
+            | Input::Key { source, .. } => Some(*source),
+            Input::ReleaseAll => None,
+        };
+        let source = source_id.and_then(|id| sources.iter().find(|s| s.id == id));
+        if source_id.is_some() && source.is_none() {
+            return;
+        }
+        let use_uinput = self.should_use_uinput();
+        if use_uinput != self.using_uinput {
+            if self.using_uinput {
+                if let Some(u) = &mut self.uinput {
+                    u.release_all();
+                }
+            } else {
+                self.release_xtest_all();
+            }
+            self.using_uinput = use_uinput;
+        }
+        if use_uinput {
+            let mut uinput_err: Option<anyhow::Error> = None;
+            let (root_w, root_h) = unsafe {
+                (
+                    (self.display.x.XDisplayWidth)(self.display.raw, self.display.screen).max(1)
+                        as u32,
+                    (self.display.x.XDisplayHeight)(self.display.raw, self.display.screen).max(1)
+                        as u32,
+                )
             };
-            let source = source_id.and_then(|id| sources.iter().find(|s| s.id == id));
-            if source_id.is_some() && source.is_none() {
+            match input {
+                Input::Motion { x, y, .. } => {
+                    let s = source.unwrap();
+                    let root_x = s.x + (*x).clamp(0, s.width.saturating_sub(1) as i32);
+                    let root_y = s.y + (*y).clamp(0, s.height.saturating_sub(1) as i32);
+                    self.last_pointer_pos = Some((root_x, root_y));
+                    if let Some(u) = &mut self.uinput
+                        && let Err(e) = u.move_abs(root_x, root_y, root_w, root_h)
+                    {
+                        uinput_err = Some(e);
+                    }
+                }
+                Input::Button { button, down, .. } if (1..=9).contains(button) => {
+                    if let Some(u) = &mut self.uinput
+                        && let Err(e) = u.button(*button, *down)
+                    {
+                        uinput_err = Some(e);
+                    }
+                }
+                Input::Key { keysym, down, .. } => {
+                    let x11_code =
+                        unsafe { (self.display.x.XKeysymToKeycode)(self.display.raw, *keysym) }
+                            as u32;
+                    let evdev = crate::uinput::x11_keycode_to_evdev(x11_code)
+                        .or_else(|| crate::uinput::keysym_to_evdev(*keysym));
+                    if let Some(code) = evdev
+                        && let Some(u) = &mut self.uinput
+                        && let Err(e) = u.key(code, *down)
+                    {
+                        uinput_err = Some(e);
+                    }
+                }
+                _ => (),
+            }
+            if let Some(e) = uinput_err {
+                eprintln!("/dev/uinput injection failed ({e:#}); falling back to XTest");
+                self.uinput = None;
+                self.using_uinput = false;
+            } else {
                 return;
             }
+        }
+        unsafe {
             if !self.isolated
+                && !self.screen_locked
                 && let Some(source) = source
                 && source.kind == "window"
                 && !self.raise_window(source.id)
@@ -1920,38 +2152,6 @@ impl InputSink {
                             self.keys.insert(code);
                         } else {
                             self.keys.remove(&code);
-                        }
-                    }
-                }
-                Input::ReleaseAll => {
-                    for code in self.keys.drain() {
-                        if let Some(mpx) = &self.mpx {
-                            (self.test.XTestFakeDeviceKeyEvent)(
-                                d.raw,
-                                mpx.slave_keyboard,
-                                code,
-                                0,
-                                ptr::null_mut(),
-                                0,
-                                0,
-                            );
-                        } else {
-                            (self.test.XTestFakeKeyEvent)(d.raw, code, 0, 0);
-                        }
-                    }
-                    for b in self.buttons.drain() {
-                        if let Some(mpx) = &self.mpx {
-                            (self.test.XTestFakeDeviceButtonEvent)(
-                                d.raw,
-                                mpx.slave_pointer,
-                                b,
-                                0,
-                                ptr::null_mut(),
-                                0,
-                                0,
-                            );
-                        } else {
-                            (self.test.XTestFakeButtonEvent)(d.raw, b, 0, 0);
                         }
                     }
                 }
@@ -2813,7 +3013,7 @@ mod tests {
             primary: false,
         };
 
-        let mut sink = InputSink::new_on_display(Some(&xvfb.display), true).unwrap();
+        let mut sink = InputSink::new_on_display(Some(&xvfb.display), true, false).unwrap();
         let first_ids = sink
             .mpx_master_ids()
             .expect("MPX master pair should be created on Xvfb");
@@ -3004,7 +3204,7 @@ mod tests {
             1,
             "persistent iroh-view master should remain for reuse"
         );
-        let sink2 = InputSink::new_on_display(Some(&xvfb.display), true).unwrap();
+        let sink2 = InputSink::new_on_display(Some(&xvfb.display), true, false).unwrap();
         assert_eq!(
             sink2.mpx_master_ids(),
             Some(first_ids),
@@ -3061,7 +3261,7 @@ mod tests {
 
         // Run two full open -> input -> close cycles; Qt 6 must survive both without SIGSEGV.
         for cycle in 0..2 {
-            let mut sink = InputSink::new_on_display(Some(&xvfb.display), true).unwrap();
+            let mut sink = InputSink::new_on_display(Some(&xvfb.display), true, false).unwrap();
             assert!(sink.mpx_master_ids().is_some());
             sink.apply(
                 &Input::Motion {
@@ -3416,5 +3616,82 @@ mod tests {
         );
         // Immediately after take_dirty() subtracts damage, a static poll returns false again.
         assert!(!left_tracker.take_dirty());
+    }
+
+    #[test]
+    fn lock_screen_detection_and_grabbed_input_delivery_on_xvfb() {
+        init().unwrap();
+        let Some(xvfb) = spawn_xvfb() else {
+            eprintln!("Xvfb not available; skipping live lock-screen test");
+            return;
+        };
+        let locker = Display::open_named(Some(&xvfb.display)).unwrap();
+        let screen_w = unsafe { (locker.x.XDisplayWidth)(locker.raw, locker.screen) as u32 };
+        let screen_h = unsafe { (locker.x.XDisplayHeight)(locker.raw, locker.screen) as u32 };
+        // Fullscreen locker window named "i3lock" holding active keyboard + pointer grabs.
+        let lock_win = create_test_window(&locker, 0, 0, screen_w, screen_h, "i3lock");
+        locker.grab_window_input(lock_win).unwrap();
+
+        let layout = locker.select(&Selection::Layout).unwrap();
+        assert_eq!(layout.len(), 1);
+        let status = locker.inspect_selection_status(&Selection::Layout, &layout);
+        assert_eq!(
+            status,
+            StreamStatus::ScreenLocked {
+                locker: "i3lock".into(),
+            }
+        );
+
+        let mut sink = InputSink::new_on_display(Some(&xvfb.display), false, false).unwrap();
+        sink.set_stream_status(&status);
+
+        // Drain any pre-existing events on the locker connection.
+        unsafe {
+            (locker.x.XSync)(locker.raw, 0);
+            while (locker.x.XPending)(locker.raw) > 0 {
+                let mut e: xlib::XEvent = std::mem::zeroed();
+                (locker.x.XNextEvent)(locker.raw, &mut e);
+            }
+        }
+
+        // Inject a password character ('p') and Return through InputSink into the grabbed locker.
+        let source_id = layout[0].id;
+        for &sym in &[b'p' as u64, 0xff0du64] {
+            sink.apply(
+                &Input::Key {
+                    source: source_id,
+                    keysym: sym,
+                    down: true,
+                },
+                &layout,
+            );
+            sink.apply(
+                &Input::Key {
+                    source: source_id,
+                    keysym: sym,
+                    down: false,
+                },
+                &layout,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+
+        let mut received_syms = Vec::new();
+        unsafe {
+            (locker.x.XSync)(locker.raw, 0);
+            while (locker.x.XPending)(locker.raw) > 0 {
+                let mut e: xlib::XEvent = std::mem::zeroed();
+                (locker.x.XNextEvent)(locker.raw, &mut e);
+                if e.get_type() == xlib::KeyPress {
+                    received_syms.push((locker.x.XLookupKeysym)(&mut e.key, 0));
+                }
+            }
+        }
+        locker.ungrab_window_input();
+        assert_eq!(
+            received_syms,
+            vec![b'p' as u64, 0xff0du64],
+            "grabbed X11 screen locker must receive injected unlock keystrokes"
+        );
     }
 }

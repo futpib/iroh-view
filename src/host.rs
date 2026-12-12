@@ -641,6 +641,7 @@ impl Drop for Track {
 
 enum InputCommand {
     Sources(Vec<Source>),
+    Status(StreamStatus),
     Event(Input),
 }
 
@@ -697,8 +698,9 @@ fn input(
     commands: std::sync::mpsc::Receiver<InputCommand>,
     stop: Arc<AtomicBool>,
     isolated: bool,
+    prefer_uinput: bool,
 ) -> Result<()> {
-    let mut sink = x11::InputSink::new(isolated)?;
+    let mut sink = x11::InputSink::new_with_options(isolated, prefer_uinput)?;
     let mut sources: Vec<Source> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         match commands.recv_timeout(Duration::from_millis(100)) {
@@ -711,6 +713,7 @@ fn input(
                 }
                 sources = selected;
             }
+            Ok(InputCommand::Status(status)) => sink.set_stream_status(&status),
             Ok(InputCommand::Event(event)) => sink.apply(&event, &sources),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -945,6 +948,9 @@ fn capture(
             }
             if reported_status.as_ref() != Some(&selection_status) {
                 reported_status = Some(selection_status.clone());
+                if let Some(input) = &input {
+                    let _ = input.send(InputCommand::Status(selection_status.clone()));
+                }
                 tx.blocking_send(Output::Control(ServerMessage::Status(
                     selection_status.clone(),
                 )))?;
@@ -1321,10 +1327,17 @@ async fn serve(conn: Connection) -> Result<()> {
         let stop = stop.clone();
         let tx = tx.clone();
         let isolated = request.local_isolated_input;
+        let env_capture = std::env::var("IROH_VIEW_CAPTURE").unwrap_or_default();
+        let effective_capture = if !request.capture.is_empty() && request.capture != "auto" {
+            request.capture.as_str()
+        } else {
+            env_capture.as_str()
+        };
+        let prefer_uinput = matches!(effective_capture, "kms" | "pipewire");
         let handle = std::thread::Builder::new()
             .name("remote-input".into())
             .spawn(move || {
-                if let Err(e) = input(input_rx, stop, isolated) {
+                if let Err(e) = input(input_rx, stop, isolated, prefer_uinput) {
                     let _ = tx.blocking_send(Output::Control(ServerMessage::Error(format!(
                         "input: {e:#}"
                     ))));

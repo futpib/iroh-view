@@ -1,0 +1,485 @@
+//! Kernel-level virtual keyboard and absolute pointer via Linux `/dev/uinput`.
+//!
+//! Unlike XTest (which injects inside the X11 server and can be blocked by Wayland
+//! compositors, VT switches, or restrictive lockers), `/dev/uinput` feeds events
+//! directly into the kernel evdev/libinput stack — the same path Sunshine uses so
+//! remote input works seamlessly on lock screens, login managers, and KMS/Wayland
+//! sessions.
+
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::HashSet,
+    ffi::CStr,
+    fs::{File, OpenOptions},
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+};
+
+const UINPUT_PATH: &str = "/dev/uinput";
+
+// Verified against <linux/uinput.h> and <linux/input-event-codes.h> on Linux x86_64/aarch64.
+const UI_DEV_CREATE: libc::Ioctl = 0x5501;
+const UI_DEV_DESTROY: libc::Ioctl = 0x5502;
+const UI_DEV_SETUP: libc::Ioctl = 0x405c_5503;
+const UI_ABS_SETUP: libc::Ioctl = 0x401c_5504;
+const UI_SET_EVBIT: libc::Ioctl = 0x4004_5564;
+const UI_SET_KEYBIT: libc::Ioctl = 0x4004_5565;
+const UI_SET_RELBIT: libc::Ioctl = 0x4004_5566;
+const UI_SET_ABSBIT: libc::Ioctl = 0x4004_5567;
+const UI_SET_PROPBIT: libc::Ioctl = 0x4004_556e;
+
+const EV_SYN: u16 = 0x00;
+const EV_KEY: u16 = 0x01;
+const EV_REL: u16 = 0x02;
+const EV_ABS: u16 = 0x03;
+
+const SYN_REPORT: u16 = 0x00;
+
+const REL_HWHEEL: u16 = 0x06;
+const REL_WHEEL: u16 = 0x08;
+
+const ABS_X: u16 = 0x00;
+const ABS_Y: u16 = 0x01;
+
+const INPUT_PROP_DIRECT: u16 = 0x01;
+
+const BTN_LEFT: u16 = 0x110;
+const BTN_RIGHT: u16 = 0x111;
+const BTN_MIDDLE: u16 = 0x112;
+const BTN_SIDE: u16 = 0x113;
+const BTN_EXTRA: u16 = 0x114;
+
+const BUS_VIRTUAL: u16 = 0x06;
+const UINPUT_MAX_NAME_SIZE: usize = 80;
+pub const ABS_MAX: i32 = 65_535;
+
+/// Evdev keycode range registered on the virtual keyboard (`KEY_ESC..=KEY_MICMUTE`).
+const MAX_KEYBOARD_KEYCODE: u16 = 248;
+
+#[repr(C)]
+struct UinputSetup {
+    id: libc::input_id,
+    name: [libc::c_char; UINPUT_MAX_NAME_SIZE],
+    ff_effects_max: u32,
+}
+
+#[repr(C)]
+struct UinputAbsSetup {
+    code: u16,
+    _pad: u16,
+    absinfo: libc::input_absinfo,
+}
+
+fn make_setup(name: &CStr, product: u16) -> UinputSetup {
+    let mut name_buf = [0 as libc::c_char; UINPUT_MAX_NAME_SIZE];
+    let bytes = name.to_bytes();
+    let len = bytes.len().min(UINPUT_MAX_NAME_SIZE - 1);
+    for (dst, &b) in name_buf.iter_mut().zip(&bytes[..len]) {
+        *dst = b as libc::c_char;
+    }
+    UinputSetup {
+        id: libc::input_id {
+            bustype: BUS_VIRTUAL,
+            vendor: 0x1d6b,
+            product,
+            version: 1,
+        },
+        name: name_buf,
+        ff_effects_max: 0,
+    }
+}
+
+fn ioctl_int(fd: i32, req: libc::Ioctl, val: libc::c_int) -> Result<()> {
+    let rc = unsafe { libc::ioctl(fd, req, val) };
+    ensure!(
+        rc >= 0,
+        "uinput ioctl 0x{req:x} failed: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
+fn open_uinput_fd() -> Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(UINPUT_PATH)
+        .with_context(|| format!("failed to open {UINPUT_PATH}"))
+}
+
+fn write_events(file: &File, events: &[libc::input_event]) -> Result<()> {
+    let byte_len = std::mem::size_of_val(events);
+    let ptr = events.as_ptr().cast::<libc::c_void>();
+    let n = unsafe { libc::write(file.as_raw_fd(), ptr, byte_len) };
+    ensure!(
+        n as usize == byte_len,
+        "uinput write failed: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
+fn ev(type_: u16, code: u16, value: i32) -> libc::input_event {
+    libc::input_event {
+        time: libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        },
+        type_,
+        code,
+        value,
+    }
+}
+
+fn syn_report() -> libc::input_event {
+    ev(EV_SYN, SYN_REPORT, 0)
+}
+
+fn create_keyboard() -> Result<File> {
+    let file = open_uinput_fd()?;
+    let fd = file.as_raw_fd();
+    ioctl_int(fd, UI_SET_EVBIT, EV_SYN as i32)?;
+    ioctl_int(fd, UI_SET_EVBIT, EV_KEY as i32)?;
+    for code in 1..=MAX_KEYBOARD_KEYCODE {
+        ioctl_int(fd, UI_SET_KEYBIT, code as i32)?;
+    }
+    let setup = make_setup(c"iroh-view virtual keyboard", 0x0101);
+    let rc = unsafe { libc::ioctl(fd, UI_DEV_SETUP, &setup) };
+    ensure!(
+        rc >= 0,
+        "UI_DEV_SETUP (keyboard) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let rc = unsafe { libc::ioctl(fd, UI_DEV_CREATE) };
+    ensure!(
+        rc >= 0,
+        "UI_DEV_CREATE (keyboard) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(file)
+}
+
+fn create_pointer() -> Result<File> {
+    let file = open_uinput_fd()?;
+    let fd = file.as_raw_fd();
+    ioctl_int(fd, UI_SET_EVBIT, EV_SYN as i32)?;
+    ioctl_int(fd, UI_SET_EVBIT, EV_KEY as i32)?;
+    ioctl_int(fd, UI_SET_EVBIT, EV_ABS as i32)?;
+    ioctl_int(fd, UI_SET_EVBIT, EV_REL as i32)?;
+    ioctl_int(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT as i32)?;
+    for btn in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA] {
+        ioctl_int(fd, UI_SET_KEYBIT, btn as i32)?;
+    }
+    for rel in [REL_WHEEL, REL_HWHEEL] {
+        ioctl_int(fd, UI_SET_RELBIT, rel as i32)?;
+    }
+    for axis in [ABS_X, ABS_Y] {
+        ioctl_int(fd, UI_SET_ABSBIT, axis as i32)?;
+        let abs = UinputAbsSetup {
+            code: axis,
+            _pad: 0,
+            absinfo: libc::input_absinfo {
+                value: 0,
+                minimum: 0,
+                maximum: ABS_MAX,
+                fuzz: 0,
+                flat: 0,
+                resolution: 0,
+            },
+        };
+        let rc = unsafe { libc::ioctl(fd, UI_ABS_SETUP, &abs) };
+        ensure!(
+            rc >= 0,
+            "UI_ABS_SETUP (axis {axis}) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let setup = make_setup(c"iroh-view virtual pointer", 0x0102);
+    let rc = unsafe { libc::ioctl(fd, UI_DEV_SETUP, &setup) };
+    ensure!(
+        rc >= 0,
+        "UI_DEV_SETUP (pointer) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let rc = unsafe { libc::ioctl(fd, UI_DEV_CREATE) };
+    ensure!(
+        rc >= 0,
+        "UI_DEV_CREATE (pointer) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(file)
+}
+
+/// Normalize a root-screen pixel coordinate into `0..=ABS_MAX` for `EV_ABS`.
+pub fn normalize_abs(pos: i32, extent: u32) -> i32 {
+    if extent <= 1 {
+        return 0;
+    }
+    let max_px = (extent - 1) as i64;
+    let clamped = i64::from(pos).clamp(0, max_px);
+    ((clamped * i64::from(ABS_MAX) + max_px / 2) / max_px).clamp(0, i64::from(ABS_MAX)) as i32
+}
+
+/// Convert an X11 evdev keycode (`9..=255`) to its Linux evdev keycode (`1..=247`).
+pub fn x11_keycode_to_evdev(x11_keycode: u32) -> Option<u16> {
+    if (9..=u32::from(MAX_KEYBOARD_KEYCODE) + 8).contains(&x11_keycode) {
+        Some((x11_keycode - 8) as u16)
+    } else {
+        None
+    }
+}
+
+/// Fallback mapping from common X11 keysyms to Linux evdev keycodes (US layout) when
+/// X11 keycode lookup is unavailable.
+pub fn keysym_to_evdev(keysym: u64) -> Option<u16> {
+    // Map uppercase ASCII letters to lowercase before lookup (Shift is sent separately).
+    let sym = if (b'A' as u64..=b'Z' as u64).contains(&keysym) {
+        keysym + 32
+    } else {
+        keysym
+    };
+    Some(match sym {
+        0xff1b => 1,  // KEY_ESC
+        0x0031 | 0x0021 => 2,  // 1 !
+        0x0032 | 0x0040 => 3,  // 2 @
+        0x0033 | 0x0023 => 4,  // 3 #
+        0x0034 | 0x0024 => 5,  // 4 $
+        0x0035 | 0x0025 => 6,  // 5 %
+        0x0036 | 0x005e => 7,  // 6 ^
+        0x0037 | 0x0026 => 8,  // 7 &
+        0x0038 | 0x002a => 9,  // 8 *
+        0x0039 | 0x0028 => 10, // 9 (
+        0x0030 | 0x0029 => 11, // 0 )
+        0x002d | 0x005f => 12, // - _
+        0x003d | 0x002b => 13, // = +
+        0xff08 => 14, // KEY_BACKSPACE
+        0xff09 | 0xfe20 => 15, // KEY_TAB / ISO_Left_Tab
+        0x0071 => 16, // q
+        0x0077 => 17, // w
+        0x0065 => 18, // e
+        0x0072 => 19, // r
+        0x0074 => 20, // t
+        0x0079 => 21, // y
+        0x0075 => 22, // u
+        0x0069 => 23, // i
+        0x006f => 24, // o
+        0x0070 => 25, // p
+        0x005b | 0x007b => 26, // [ {
+        0x005d | 0x007d => 27, // ] }
+        0xff0d => 28, // KEY_ENTER
+        0xffe3 => 29, // KEY_LEFTCTRL
+        0x0061 => 30, // a
+        0x0073 => 31, // s
+        0x0064 => 32, // d
+        0x0066 => 33, // f
+        0x0067 => 34, // g
+        0x0068 => 35, // h
+        0x006a => 36, // j
+        0x006b => 37, // k
+        0x006c => 38, // l
+        0x003b | 0x003a => 39, // ; :
+        0x0027 | 0x0022 => 40, // ' "
+        0x0060 | 0x007e => 41, // ` ~
+        0xffe1 => 42, // KEY_LEFTSHIFT
+        0x005c | 0x007c => 43, // \ |
+        0x007a => 44, // z
+        0x0078 => 45, // x
+        0x0063 => 46, // c
+        0x0076 => 47, // v
+        0x0062 => 48, // b
+        0x006e => 49, // n
+        0x006d => 50, // m
+        0x002c | 0x003c => 51, // , <
+        0x002e | 0x003e => 52, // . >
+        0x002f | 0x003f => 53, // / ?
+        0xffe2 => 54, // KEY_RIGHTSHIFT
+        0xffe9 => 56, // KEY_LEFTALT
+        0x0020 => 57, // KEY_SPACE
+        0xffe5 => 58, // KEY_CAPSLOCK
+        0xffbe => 59, // F1
+        0xffbf => 60, // F2
+        0xffc0 => 61, // F3
+        0xffc1 => 62, // F4
+        0xffc2 => 63, // F5
+        0xffc3 => 64, // F6
+        0xffc4 => 65, // F7
+        0xffc5 => 66, // F8
+        0xffc6 => 67, // F9
+        0xffc7 => 68, // F10
+        0xffc8 => 87, // F11
+        0xffc9 => 88, // F12
+        0xff8d => 96, // KEY_KPENTER
+        0xffe4 => 97, // KEY_RIGHTCTRL
+        0xffea | 0xfe03 => 100, // KEY_RIGHTALT / ISO_Level3_Shift
+        0xff50 => 102, // KEY_HOME
+        0xff52 => 103, // KEY_UP
+        0xff55 => 104, // KEY_PAGEUP
+        0xff51 => 105, // KEY_LEFT
+        0xff53 => 106, // KEY_RIGHT
+        0xff57 => 107, // KEY_END
+        0xff54 => 108, // KEY_DOWN
+        0xff56 => 109, // KEY_PAGEDOWN
+        0xff63 => 110, // KEY_INSERT
+        0xffff => 111, // KEY_DELETE
+        0xffeb => 125, // KEY_LEFTMETA
+        0xffec => 126, // KEY_RIGHTMETA
+        _ => return None,
+    })
+}
+
+pub struct UinputSink {
+    keyboard: File,
+    pointer: File,
+    keys: HashSet<u16>,
+    buttons: HashSet<u16>,
+}
+
+impl UinputSink {
+    pub fn open() -> Result<Self> {
+        let keyboard = create_keyboard()?;
+        let pointer = match create_pointer() {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe { libc::ioctl(keyboard.as_raw_fd(), UI_DEV_DESTROY) };
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            keyboard,
+            pointer,
+            keys: HashSet::new(),
+            buttons: HashSet::new(),
+        })
+    }
+
+    pub fn move_abs(&mut self, root_x: i32, root_y: i32, root_w: u32, root_h: u32) -> Result<()> {
+        let ax = normalize_abs(root_x, root_w);
+        let ay = normalize_abs(root_y, root_h);
+        write_events(
+            &self.pointer,
+            &[ev(EV_ABS, ABS_X, ax), ev(EV_ABS, ABS_Y, ay), syn_report()],
+        )
+    }
+
+    pub fn button(&mut self, x11_button: u32, down: bool) -> Result<()> {
+        match x11_button {
+            1 => self.pointer_button(BTN_LEFT, down),
+            2 => self.pointer_button(BTN_MIDDLE, down),
+            3 => self.pointer_button(BTN_RIGHT, down),
+            4 if down => write_events(&self.pointer, &[ev(EV_REL, REL_WHEEL, 1), syn_report()]),
+            5 if down => write_events(&self.pointer, &[ev(EV_REL, REL_WHEEL, -1), syn_report()]),
+            6 if down => write_events(&self.pointer, &[ev(EV_REL, REL_HWHEEL, -1), syn_report()]),
+            7 if down => write_events(&self.pointer, &[ev(EV_REL, REL_HWHEEL, 1), syn_report()]),
+            4..=7 => Ok(()),
+            8 => self.pointer_button(BTN_SIDE, down),
+            9 => self.pointer_button(BTN_EXTRA, down),
+            _ => Ok(()),
+        }
+    }
+
+    fn pointer_button(&mut self, code: u16, down: bool) -> Result<()> {
+        write_events(
+            &self.pointer,
+            &[ev(EV_KEY, code, i32::from(down)), syn_report()],
+        )?;
+        if down {
+            self.buttons.insert(code);
+        } else {
+            self.buttons.remove(&code);
+        }
+        Ok(())
+    }
+
+    pub fn key(&mut self, evdev_code: u16, down: bool) -> Result<()> {
+        if evdev_code == 0 || evdev_code > MAX_KEYBOARD_KEYCODE {
+            return Ok(());
+        }
+        write_events(
+            &self.keyboard,
+            &[ev(EV_KEY, evdev_code, i32::from(down)), syn_report()],
+        )?;
+        if down {
+            self.keys.insert(evdev_code);
+        } else {
+            self.keys.remove(&evdev_code);
+        }
+        Ok(())
+    }
+
+    pub fn release_all(&mut self) {
+        if !self.keys.is_empty() {
+            let mut batch: Vec<libc::input_event> =
+                self.keys.drain().map(|c| ev(EV_KEY, c, 0)).collect();
+            batch.push(syn_report());
+            let _ = write_events(&self.keyboard, &batch);
+        }
+        if !self.buttons.is_empty() {
+            let mut batch: Vec<libc::input_event> =
+                self.buttons.drain().map(|b| ev(EV_KEY, b, 0)).collect();
+            batch.push(syn_report());
+            let _ = write_events(&self.pointer, &batch);
+        }
+    }
+}
+
+impl Drop for UinputSink {
+    fn drop(&mut self) {
+        self.release_all();
+        unsafe {
+            libc::ioctl(self.keyboard.as_raw_fd(), UI_DEV_DESTROY);
+            libc::ioctl(self.pointer.as_raw_fd(), UI_DEV_DESTROY);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_uinput_abi_struct_sizes_match_linux_headers() {
+        assert_eq!(std::mem::size_of::<UinputSetup>(), 92);
+        assert_eq!(std::mem::size_of::<UinputAbsSetup>(), 28);
+        assert_eq!(std::mem::offset_of!(UinputAbsSetup, absinfo), 4);
+        assert_eq!(std::mem::size_of::<libc::input_event>(), 24);
+    }
+
+    #[test]
+    fn normalize_abs_maps_endpoints_and_midpoint() {
+        assert_eq!(normalize_abs(0, 1920), 0);
+        assert_eq!(normalize_abs(1919, 1920), ABS_MAX);
+        assert_eq!(normalize_abs(-50, 1920), 0);
+        assert_eq!(normalize_abs(5000, 1920), ABS_MAX);
+        assert_eq!(normalize_abs(960, 1920), 32_785);
+        assert_eq!(normalize_abs(0, 0), 0);
+        assert_eq!(normalize_abs(0, 1), 0);
+    }
+
+    #[test]
+    fn x11_keycode_and_keysym_to_evdev_mappings() {
+        assert_eq!(x11_keycode_to_evdev(8), None);
+        assert_eq!(x11_keycode_to_evdev(9), Some(1)); // KEY_ESC
+        assert_eq!(x11_keycode_to_evdev(36), Some(28)); // KEY_ENTER
+        assert_eq!(x11_keycode_to_evdev(38), Some(30)); // KEY_A
+        assert_eq!(x11_keycode_to_evdev(300), None);
+
+        assert_eq!(keysym_to_evdev(0x0061), Some(30)); // 'a'
+        assert_eq!(keysym_to_evdev(0x0041), Some(30)); // 'A'
+        assert_eq!(keysym_to_evdev(0xff0d), Some(28)); // Return
+        assert_eq!(keysym_to_evdev(0xffe1), Some(42)); // Shift_L
+        assert_eq!(keysym_to_evdev(0xff1b), Some(1)); // Escape
+        assert_eq!(keysym_to_evdev(0x0020), Some(57)); // space
+    }
+
+    #[test]
+    fn live_uinput_device_lifecycle_smoke() {
+        let Ok(mut sink) = UinputSink::open() else {
+            eprintln!("/dev/uinput not writable in this environment; skipping live uinput test");
+            return;
+        };
+        // Exercise safe no-op paths and clean UI_DEV_DESTROY without warping a live desktop cursor.
+        sink.button(4, false).unwrap();
+        sink.key(0, false).unwrap();
+        sink.release_all();
+        drop(sink);
+    }
+}

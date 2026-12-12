@@ -93,6 +93,75 @@ impl OverlaySpec {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_canvas_overlay(
+    host_status: &StreamStatus,
+    has_any_frame: bool,
+    stalled_secs: Option<u64>,
+    modal_overlay: Option<OverlaySpec>,
+    top_banner: Option<OverlaySpec>,
+    first_source_title: Option<&str>,
+    hotkeys: &HotkeyConfig,
+    input_forwarding: bool,
+) -> Option<OverlaySpec> {
+    if let Some(modal) = modal_overlay {
+        return Some(modal);
+    }
+    if let StreamStatus::ScreenLocked { locker } = host_status {
+        if has_any_frame {
+            // Keep the live lock-screen video visible and interactive instead of obscuring it
+            // with an opaque card; surface a non-blocking banner unless a toast is active.
+            if let Some(banner) = top_banner {
+                return Some(banner);
+            }
+            let who = if locker.is_empty() {
+                "Host session is locked".to_owned()
+            } else {
+                format!("Screen locker active ({locker})")
+            };
+            let action = if input_forwarding {
+                "type or click to unlock"
+            } else {
+                "input is read-only"
+            };
+            return Some(OverlaySpec::TopBanner {
+                title: "HOST SCREEN LOCKED".into(),
+                lines: vec![format!("{who}  |  {action}")],
+                accent: Accent::Amber,
+            });
+        }
+        if let Some(card) = crate::overlay::StatusCard::from_status(host_status) {
+            return Some(OverlaySpec::Card {
+                card,
+                transparent: false,
+            });
+        }
+    }
+    if let Some(card) = crate::overlay::StatusCard::from_status(host_status) {
+        Some(OverlaySpec::Card {
+            card,
+            transparent: false,
+        })
+    } else if !has_any_frame {
+        let card = if let Some(secs) = stalled_secs {
+            crate::overlay::StatusCard::stalled(secs)
+        } else {
+            crate::overlay::StatusCard::connecting(first_source_title, Some(hotkeys))
+        };
+        Some(OverlaySpec::Card {
+            card,
+            transparent: false,
+        })
+    } else if let Some(secs) = stalled_secs {
+        Some(OverlaySpec::Card {
+            card: crate::overlay::StatusCard::stalled(secs),
+            transparent: true,
+        })
+    } else {
+        top_banner
+    }
+}
+
 #[derive(Default, Serialize)]
 struct Stats {
     seconds: f64,
@@ -981,34 +1050,16 @@ void main() {
             .sources
             .iter()
             .any(|s| self.textures.get(&s.id).is_some_and(|t| t.has_frame));
-        let overlay_spec = if let Some(modal) = modal_overlay {
-            Some(modal)
-        } else if let Some(card) = crate::overlay::StatusCard::from_status(host_status) {
-            Some(OverlaySpec::Card {
-                card,
-                transparent: false,
-            })
-        } else if !has_any_frame {
-            let card = if let Some(secs) = stalled_secs {
-                crate::overlay::StatusCard::stalled(secs)
-            } else {
-                crate::overlay::StatusCard::connecting(
-                    self.sources.first().map(|s| s.title.as_str()),
-                    Some(hotkeys),
-                )
-            };
-            Some(OverlaySpec::Card {
-                card,
-                transparent: false,
-            })
-        } else if let Some(secs) = stalled_secs {
-            Some(OverlaySpec::Card {
-                card: crate::overlay::StatusCard::stalled(secs),
-                transparent: true,
-            })
-        } else {
-            top_banner
-        };
+        let overlay_spec = resolve_canvas_overlay(
+            host_status,
+            has_any_frame,
+            stalled_secs,
+            modal_overlay,
+            top_banner,
+            self.sources.first().map(|s| s.title.as_str()),
+            hotkeys,
+            self.input_forwarding,
+        );
         let opaque_overlay = overlay_spec
             .as_ref()
             .is_some_and(OverlaySpec::is_opaque_full);
@@ -2009,6 +2060,7 @@ fn ui(
     let mut post_connect_banner_was_active = false;
     let mut toast: Option<(String, String, Accent, Instant)> = None;
     let mut host_status = StreamStatus::Active;
+    let mut last_auto_wake: Option<Instant> = None;
     let mut last_stalled_secs: Option<u64> = None;
     let mut upload_time = crate::metrics::Samples::default();
     let mut present_time = crate::metrics::Samples::default();
@@ -2456,6 +2508,14 @@ fn ui(
                 if !input_active {
                     continue;
                 }
+                if kind == xlib::KeyPress
+                    && matches!(host_status, StreamStatus::DisplayAsleep)
+                    && last_auto_wake
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                {
+                    let _ = commands.try_send(ClientMessage::Action(HostAction::WakeDisplay));
+                    last_auto_wake = Some(Instant::now());
+                }
                 let input = unsafe {
                     match kind {
                         xlib::MotionNotify => {
@@ -2901,7 +2961,9 @@ fn ui(
                 },
                 accent,
             })
-        } else if post_connect_banner_active {
+        } else if post_connect_banner_active
+            && !matches!(host_status, StreamStatus::ScreenLocked { .. })
+        {
             Some(OverlaySpec::TopBanner {
                 title: format!("HOTKEYS ({})", hotkey_state.config.style.label()),
                 lines: hotkey_state.config.compact_cheatsheet_lines(),
@@ -3361,5 +3423,87 @@ mod tests {
             choose_initial_display_selection(&dual_1440p, 3840, 1080, true),
             Selection::Layout
         );
+    }
+
+    #[test]
+    fn screen_locked_shows_live_non_blocking_banner_when_frames_arrive() {
+        let hotkeys = HotkeyConfig::default();
+        let locked = StreamStatus::ScreenLocked {
+            locker: "i3lock".into(),
+        };
+
+        // Once frames are present, live lock-screen video stays visible & interactive.
+        let spec = resolve_canvas_overlay(&locked, true, None, None, None, Some("DP-0"), &hotkeys, true)
+            .expect("lock banner should display");
+        assert!(!spec.is_opaque_full(), "lock banner must not hide live video");
+        assert!(
+            !spec.blocks_remote_input(),
+            "lock banner must let keyboard and pointer unlock the host"
+        );
+        match spec {
+            OverlaySpec::TopBanner { title, lines, accent } => {
+                assert_eq!(title, "HOST SCREEN LOCKED");
+                assert_eq!(accent, Accent::Amber);
+                assert!(lines[0].contains("i3lock"));
+                assert!(lines[0].contains("type or click to unlock"));
+            }
+            other => panic!("expected TopBanner, got {other:?}"),
+        }
+
+        // Read-only mode tells the user input is read-only.
+        let ro = resolve_canvas_overlay(&locked, true, None, None, None, Some("DP-0"), &hotkeys, false)
+            .unwrap();
+        if let OverlaySpec::TopBanner { lines, .. } = ro {
+            assert!(lines[0].contains("input is read-only"));
+        } else {
+            panic!("expected TopBanner");
+        }
+
+        // Before the first frame arrives, show the opaque status card with WAKE SCREEN button.
+        let pre_frame = resolve_canvas_overlay(
+            &locked,
+            false,
+            None,
+            None,
+            None,
+            Some("DP-0"),
+            &hotkeys,
+            true,
+        )
+        .unwrap();
+        assert!(pre_frame.is_opaque_full());
+        assert!(pre_frame.blocks_remote_input());
+
+        // An explicit toast temporarily overrides the lock banner without blocking video.
+        let toast = OverlaySpec::TopBanner {
+            title: "INPUT GRABBED".into(),
+            lines: Vec::new(),
+            accent: Accent::Blue,
+        };
+        let with_toast = resolve_canvas_overlay(
+            &locked,
+            true,
+            None,
+            None,
+            Some(toast.clone()),
+            Some("DP-0"),
+            &hotkeys,
+            true,
+        );
+        assert_eq!(with_toast, Some(toast));
+
+        // DisplayAsleep still renders the opaque wake card until DPMS wakes up.
+        let asleep = resolve_canvas_overlay(
+            &StreamStatus::DisplayAsleep,
+            true,
+            None,
+            None,
+            None,
+            Some("DP-0"),
+            &hotkeys,
+            true,
+        )
+        .unwrap();
+        assert!(asleep.is_opaque_full());
     }
 }

@@ -23,7 +23,12 @@ use tokio::{
     sync::{Semaphore, mpsc},
 };
 
-type Grants = Arc<Mutex<HashMap<EndpointId, Instant>>>;
+struct PeerGrant {
+    issued: Instant,
+    app_version: Option<String>,
+    capabilities: Vec<String>,
+}
+type Grants = Arc<Mutex<HashMap<EndpointId, PeerGrant>>>;
 struct Published {
     socket: PathBuf,
     info: PathBuf,
@@ -222,7 +227,7 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
     let grants: Grants = Arc::default();
     let limit = Arc::new(Semaphore::new(8));
     eprintln!(
-        "Publishing session {name}; {display_kind} {display_name}; endpoint {}",
+        "Publishing session {name}; {display_kind} {display_name}; version {APP_VERSION}; endpoint {}",
         endpoint.id()
     );
     eprintln!("Host ready: waiting for an authenticated viewer; video has not started.");
@@ -240,13 +245,16 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
                     let _permit = permit;
                     let result: Result<()> = async {
                         let request: BootstrapRequest = tokio::time::timeout(Duration::from_secs(5), read_message(&mut socket)).await??;
-                        ensure!(request.version == VERSION, "incompatible protocol");
                         {
-                            let mut grants = grants.lock().unwrap(); grants.retain(|_, t| t.elapsed() < Duration::from_secs(30));
+                            let mut grants = grants.lock().unwrap(); grants.retain(|_, g| g.issued.elapsed() < Duration::from_secs(30));
                             ensure!(grants.len() < 64, "too many pending authorizations");
-                            grants.insert(request.client, Instant::now());
+                            grants.insert(request.client, PeerGrant {
+                                issued: Instant::now(),
+                                app_version: request.app_version,
+                                capabilities: request.capabilities,
+                            });
                         }
-                        write_message(&mut socket, &BootstrapReply { version: VERSION, addr: endpoint.addr(), session: name }).await
+                        write_message(&mut socket, &BootstrapReply::new(endpoint.addr(), name)).await
                     }.await;
                     if let Err(e) = result { eprintln!("bootstrap: {e:#}"); }
                 });
@@ -259,9 +267,9 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
                     let _permit = permit;
                     let result: Result<()> = async {
                         let conn = tokio::time::timeout(Duration::from_secs(10), incoming).await??;
-                        let authorized = grants.lock().unwrap().remove(&conn.remote_id()).is_some_and(|t| t.elapsed() < Duration::from_secs(30));
-                        if !authorized { conn.close(1u32.into(), b"SSH or local bootstrap required"); return Ok(()); }
-                        serve(conn).await
+                        let grant = grants.lock().unwrap().remove(&conn.remote_id()).filter(|g| g.issued.elapsed() < Duration::from_secs(30));
+                        let Some(grant) = grant else { conn.close(1u32.into(), b"SSH or local bootstrap required"); return Ok(()); };
+                        serve(conn, grant.app_version, grant.capabilities).await
                     }.await;
                     if let Err(e) = result { eprintln!("client: {e:#}"); }
                 });
@@ -276,7 +284,12 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
 /// persistent host session is published on the remote machine. Authorizes only the
 /// SSH-authenticated `authorized_client`, writes `BootstrapReply` to stdout, serves
 /// that single connection (`List` or `Subscribe`), and exits as soon as it ends.
-pub async fn run_oneshot(authorized_client: EndpointId, no_relay: bool) -> Result<()> {
+pub async fn run_oneshot(
+    authorized_client: EndpointId,
+    viewer_version: Option<String>,
+    viewer_capabilities: Vec<String>,
+    no_relay: bool,
+) -> Result<()> {
     let display = HostSession::open()?;
     let display_name = display.name();
     let display_kind = if display.is_wayland() {
@@ -289,14 +302,10 @@ pub async fn run_oneshot(authorized_client: EndpointId, no_relay: bool) -> Resul
     if !no_relay {
         let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.online()).await;
     }
-    let reply = BootstrapReply {
-        version: VERSION,
-        addr: endpoint.addr(),
-        session: "oneshot".into(),
-    };
+    let reply = BootstrapReply::new(endpoint.addr(), "oneshot".into());
     write_message(&mut tokio::io::stdout(), &reply).await?;
     eprintln!(
-        "One-shot host ready; {display_kind} {display_name}; endpoint {}; waiting for {authorized_client}",
+        "One-shot host ready; {display_kind} {display_name}; version {APP_VERSION}; endpoint {}; waiting for {authorized_client}",
         endpoint.id()
     );
 
@@ -346,7 +355,7 @@ pub async fn run_oneshot(authorized_client: EndpointId, no_relay: bool) -> Resul
 
     if let Some(conn) = authorized_conn {
         tokio::select! {
-            result = serve(conn) => {
+            result = serve(conn, viewer_version, viewer_capabilities) => {
                 if let Err(e) = result {
                     eprintln!("client: {e:#}");
                 }
@@ -492,7 +501,7 @@ enum CaptureBackend {
         source_id: u64,
         source_kind: String,
     },
-    PipeWire(crate::wayland::PipeWireCapture),
+    PipeWire(crate::wayland::WaylandCapture),
 }
 
 impl CaptureBackend {
@@ -522,12 +531,19 @@ impl CaptureBackend {
         let env_cap = std::env::var("IROH_VIEW_CAPTURE").unwrap_or_default();
         let mode = Self::resolve_mode(requested, &env_cap);
         if mode == "pipewire" || (mode == "auto" && crate::desktop::is_wayland_host()) {
-            let pw = if let Ok(wl) = crate::wayland::WaylandDisplay::open() {
-                crate::wayland::PipeWireCapture::open_for_source(&wl, source, fps, gpu)?
+            let force_pipewire = mode == "pipewire";
+            let wl_cap = if let Ok(wl) = crate::wayland::WaylandDisplay::open() {
+                crate::wayland::WaylandCapture::open_for_source(
+                    &wl,
+                    source,
+                    fps,
+                    gpu,
+                    force_pipewire,
+                )?
             } else {
-                crate::wayland::PipeWireCapture::open(fps)?
+                crate::wayland::WaylandCapture::open_portal(fps)?
             };
-            return Ok(Self::PipeWire(pw));
+            return Ok(Self::PipeWire(wl_cap));
         }
         if mode == "kms" {
             let kms_result = crate::drm_kms::KmsCapture::open(source.width, source.height);
@@ -1508,8 +1524,21 @@ fn capture(
     Ok(())
 }
 
-async fn serve(conn: Connection) -> Result<()> {
+async fn serve(
+    conn: Connection,
+    peer_version: Option<String>,
+    peer_capabilities: Vec<String>,
+) -> Result<()> {
     let _connection = ConnectionGuard(conn.clone());
+    let client = conn.remote_id();
+    let caps = NegotiatedCapabilities::for_peer(&peer_capabilities);
+    log_version_exchange(
+        "host",
+        "viewer",
+        Some(&format!("Viewer {client}")),
+        peer_version.as_deref(),
+        &caps,
+    );
     let (mut send, mut recv) =
         tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await??;
     let first = tokio::time::timeout(
@@ -1517,7 +1546,7 @@ async fn serve(conn: Connection) -> Result<()> {
         read_message::<_, ClientMessage>(&mut recv),
     )
     .await??;
-    let request = match first {
+    let mut request = match first {
         ClientMessage::List => {
             let sources = tokio::task::spawn_blocking(|| HostSession::open()?.sources()).await??;
             write_message(&mut send, &ServerMessage::Sources(sources)).await?;
@@ -1528,8 +1557,9 @@ async fn serve(conn: Connection) -> Result<()> {
         ClientMessage::Subscribe(request) => request,
         _ => anyhow::bail!("expected list or subscribe"),
     };
-    request.validate()?;
-    let client = conn.remote_id();
+    for warning in request.sanitize_for_host(&caps)? {
+        eprintln!("WARNING: Viewer {client}: {warning}");
+    }
     let quality_label = if request.quality.is_empty() {
         "balanced"
     } else {
@@ -1637,7 +1667,10 @@ async fn serve(conn: Connection) -> Result<()> {
         })?;
     let (control_tx, mut control_rx) = mpsc::channel(32);
     let reader = ReaderGuard(tokio::spawn(async move {
-        while let Ok(message) = read_message::<_, ClientMessage>(&mut recv).await {
+        while let Ok(maybe_message) = read_message_best_effort::<_, ClientMessage>(&mut recv).await {
+            let Some(message) = maybe_message else {
+                continue;
+            };
             // Input must not wait for capture, encoding, or a congested media send.
             if let ClientMessage::Input(event) = message {
                 if let Some(input) = &input_tx
@@ -1772,7 +1805,7 @@ async fn serve(conn: Connection) -> Result<()> {
                 let Some(output) = output else { break };
                 match output {
                     Output::Control(mut message) => {
-                        match &mut message {
+                        let send_allowed = match &mut message {
                             ServerMessage::Sources(sources) => {
                                 active_tracks = sources.len();
                                 if sources.is_empty() {
@@ -1781,6 +1814,7 @@ async fn serve(conn: Connection) -> Result<()> {
                                     );
                                 }
                                 delivery.retain(|id, _| *id == 0 || sources.iter().any(|s| s.id == *id));
+                                true
                             }
                             ServerMessage::Encoder {
                                 source,
@@ -1793,9 +1827,11 @@ async fn serve(conn: Connection) -> Result<()> {
                                 eprintln!(
                                     "Viewer {client}: source 0x{source:x} uses {name}; capture={capture}"
                                 );
+                                true
                             }
                             ServerMessage::Error(error) => {
                                 eprintln!("Viewer {client}: stream error: {error}");
+                                true
                             }
                             ServerMessage::Performance(metrics) => {
                                 for timing in metrics {
@@ -1809,18 +1845,23 @@ async fn serve(conn: Connection) -> Result<()> {
                                         timing.dependent_drops = sent.dependent;
                                     }
                                 }
+                                true
                             }
                             ServerMessage::Status(status) => {
                                 if !matches!(status, StreamStatus::Active) {
                                     eprintln!("Viewer {client}: stream status: {status:?}");
                                 }
+                                caps.has(cap::STATUS)
                             }
-                            ServerMessage::Monitors(_)
-                            | ServerMessage::Apps(_)
-                            | ServerMessage::CursorShape { .. }
-                            | ServerMessage::CursorPos { .. } => (),
+                            ServerMessage::Monitors(_) => caps.has(cap::MONITORS),
+                            ServerMessage::Apps(_) => caps.has(cap::APPS),
+                            ServerMessage::CursorShape { .. } | ServerMessage::CursorPos { .. } => {
+                                caps.has(cap::CURSOR)
+                            }
+                        };
+                        if send_allowed {
+                            write_message(&mut send, &message).await?;
                         }
-                        write_message(&mut send, &message).await?;
                     }
                     Output::Frame(frame, captured, enqueued) => {
                         let state = delivery.entry(frame.source).or_default();

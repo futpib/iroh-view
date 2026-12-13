@@ -882,8 +882,11 @@ struct WlInner {
     configured: bool,
     logical_width: u32,
     logical_height: u32,
+    saved_windowed_w: u32,
+    saved_windowed_h: u32,
     pending_logical_w: u32,
     pending_logical_h: u32,
+    pending_size_zero: bool,
     physical_width: u32,
     physical_height: u32,
     dpi_scale: f32,
@@ -1133,6 +1136,22 @@ unsafe extern "C" fn on_registry_global(
         }
         "wp_cursor_shape_manager_v1" if st.cursor_shape_mgr.is_null() => {
             st.cursor_shape_mgr = bind(&CURSOR_SHAPE_MGR_INTERFACE, version.min(1));
+            if !st.cursor_shape_mgr.is_null()
+                && !st.pointer.is_null()
+                && st.cursor_shape_dev.is_null()
+            {
+                let mut cargs = [WlArg { o: ptr::null_mut() }, WlArg { o: st.pointer }];
+                st.cursor_shape_dev = unsafe {
+                    (lib.proxy_marshal_array_flags)(
+                        st.cursor_shape_mgr,
+                        1, // get_pointer
+                        &CURSOR_SHAPE_DEVICE_INTERFACE,
+                        1,
+                        0,
+                        cargs.as_mut_ptr(),
+                    )
+                };
+            }
         }
         "zwp_keyboard_shortcuts_inhibit_manager_v1" if st.shortcuts_inhibit_mgr.is_null() => {
             st.shortcuts_inhibit_mgr = bind(&SHORTCUTS_MGR_INTERFACE, version.min(1));
@@ -1220,7 +1239,20 @@ unsafe extern "C" fn on_xdg_surface_configure(data: *mut c_void, xdg_surface: *m
     if st.pending_logical_w > 0 && st.pending_logical_h > 0 {
         st.logical_width = st.pending_logical_w;
         st.logical_height = st.pending_logical_h;
+        st.pending_logical_w = 0;
+        st.pending_logical_h = 0;
+        st.pending_size_zero = false;
         st.needs_resize = true;
+    } else if st.pending_size_zero {
+        st.pending_size_zero = false;
+        if st.saved_windowed_w > 0
+            && st.saved_windowed_h > 0
+            && (st.logical_width != st.saved_windowed_w || st.logical_height != st.saved_windowed_h)
+        {
+            st.logical_width = st.saved_windowed_w;
+            st.logical_height = st.saved_windowed_h;
+            st.needs_resize = true;
+        }
     }
     st.configured = true;
     st.update_physical_size();
@@ -1242,6 +1274,11 @@ unsafe extern "C" fn on_xdg_toplevel_configure(
     if width > 0 && height > 0 {
         st.pending_logical_w = width as u32;
         st.pending_logical_h = height as u32;
+        st.pending_size_zero = false;
+    } else {
+        st.pending_logical_w = 0;
+        st.pending_logical_h = 0;
+        st.pending_size_zero = true;
     }
 }
 
@@ -1626,8 +1663,11 @@ impl WaylandWindow {
             configured: false,
             logical_width: width.max(64),
             logical_height: height.max(64),
+            saved_windowed_w: width.max(64),
+            saved_windowed_h: height.max(64),
             pending_logical_w: 0,
             pending_logical_h: 0,
+            pending_size_zero: false,
             physical_width: width.max(64),
             physical_height: height.max(64),
             dpi_scale: 1.0,
@@ -1947,6 +1987,10 @@ impl WaylandWindow {
     pub fn set_fullscreen(&mut self, fullscreen: bool) {
         if self.inner.xdg_toplevel.is_null() {
             return;
+        }
+        if fullscreen {
+            self.inner.saved_windowed_w = self.inner.logical_width;
+            self.inner.saved_windowed_h = self.inner.logical_height;
         }
         unsafe {
             let ver = (self.inner.lib.proxy_get_version)(self.inner.xdg_toplevel);

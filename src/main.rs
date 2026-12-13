@@ -31,8 +31,8 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    version,
-    about = "X11 windows, applications and displays over Iroh; SSH authentication"
+    version = protocol::APP_VERSION,
+    about = "X11 and Wayland windows, applications and displays over Iroh; SSH authentication"
 )]
 struct Cli {
     /// Path to a TOML configuration file (default: $XDG_CONFIG_HOME/iroh-view/config.toml).

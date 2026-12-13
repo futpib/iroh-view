@@ -166,6 +166,9 @@ fn resolve_canvas_overlay(
 
 #[derive(Default, Serialize)]
 struct Stats {
+    viewer_version: String,
+    host_version: Option<String>,
+    negotiated_capabilities: Vec<String>,
     seconds: f64,
     frames: u64,
     rendered: u64,
@@ -1931,7 +1934,7 @@ fn decode_worker(
 
 pub async fn run(
     mut peer: Peer,
-    request: StreamRequest,
+    mut request: StreamRequest,
     options: ViewerOptions,
 ) -> Result<()> {
     let ViewerOptions {
@@ -1944,6 +1947,11 @@ pub async fn run(
         duration,
         stats_path,
     } = options;
+    for warning in peer.capabilities.clamp_request(&mut request) {
+        eprintln!("WARNING: {warning}");
+    }
+    let host_version = peer.host_version.clone();
+    let negotiated_capabilities = peer.capabilities.list();
     write_message(&mut peer.send, &ClientMessage::Subscribe(request.clone())).await?;
     let wake = Arc::new(WakeFd::new()?);
     let stop = Arc::new(AtomicBool::new(false));
@@ -2023,8 +2031,9 @@ pub async fn run(
     // Each reliable stream has one persistent reader: cancellation mid-message loses framing.
     let control = tokio::spawn(async move {
         loop {
-            let message: ServerMessage = match read_message(&mut peer.recv).await {
-                Ok(m) => m,
+            let message = match read_message_best_effort::<_, ServerMessage>(&mut peer.recv).await {
+                Ok(Some(m)) => m,
+                Ok(None) => continue,
                 Err(e) => {
                     let _ =
                         control_tx.try_send(ServerMessage::Error(format!("connection ended: {e}")));
@@ -2166,6 +2175,9 @@ pub async fn run(
         let _ = audio.join();
     }
     let mut stats = result?;
+    stats.viewer_version = APP_VERSION.to_owned();
+    stats.host_version = host_version;
+    stats.negotiated_capabilities = negotiated_capabilities;
     stats.fec_recovered_frames = recovered.load(Ordering::Relaxed);
     stats.audio_packets = audio_packets.load(Ordering::Relaxed);
     if let Some((kind, rtt)) = path {
@@ -2365,18 +2377,21 @@ fn ui(
                     adaptive_bitrate,
                     fec,
                 } => {
-                    ensure!(
-                        qp == request.qp,
-                        "server did not select the requested quantizer mode; update the host"
-                    );
-                    ensure!(
-                        !request.adaptive_bitrate || adaptive_bitrate,
-                        "host does not support adaptive bitrate; update the host"
-                    );
-                    ensure!(
-                        fec == request.fec || (request.quality == "auto" && fec >= request.fec),
-                        "host did not select the requested FEC; update the host"
-                    );
+                    if qp != request.qp {
+                        eprintln!(
+                            "WARNING: host did not select requested quantizer mode (requested={:?}, active={:?})",
+                            request.qp, qp
+                        );
+                    }
+                    if request.adaptive_bitrate && !adaptive_bitrate {
+                        eprintln!("WARNING: host did not enable requested adaptive bitrate");
+                    }
+                    if fec != request.fec && !(request.quality == "auto" && fec >= request.fec) {
+                        eprintln!(
+                            "WARNING: host selected FEC {fec}% instead of requested {}%",
+                            request.fec
+                        );
+                    }
                     stats.encoders.insert(source, name);
                     stats.capture = capture;
                 }

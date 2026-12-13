@@ -34,6 +34,9 @@ struct WaylandCandidate {
     runtime_dir: PathBuf,
     dbus_address: Option<OsString>,
     current_desktop: Option<OsString>,
+    hyprland_sig: Option<OsString>,
+    swaysock: Option<OsString>,
+    niri_socket: Option<OsString>,
 }
 
 #[derive(Default)]
@@ -44,6 +47,9 @@ struct ManagerEnv {
     runtime_dir: Option<PathBuf>,
     dbus_address: Option<OsString>,
     current_desktop: Option<OsString>,
+    hyprland_sig: Option<OsString>,
+    swaysock: Option<OsString>,
+    niri_socket: Option<OsString>,
 }
 
 #[derive(Default)]
@@ -134,6 +140,18 @@ fn manager_environment() -> Result<ManagerEnv> {
             && !val.is_empty()
         {
             env_info.current_desktop = Some(OsString::from(val));
+        } else if let Some(val) = entry.strip_prefix("HYPRLAND_INSTANCE_SIGNATURE=")
+            && !val.is_empty()
+        {
+            env_info.hyprland_sig = Some(OsString::from(val));
+        } else if let Some(val) = entry.strip_prefix("SWAYSOCK=")
+            && !val.is_empty()
+        {
+            env_info.swaysock = Some(OsString::from(val));
+        } else if let Some(val) = entry.strip_prefix("NIRI_SOCKET=")
+            && !val.is_empty()
+        {
+            env_info.niri_socket = Some(OsString::from(val));
         }
     }
     let authority = std::env::var_os("XAUTHORITY").filter(|value| !value.is_empty());
@@ -353,6 +371,9 @@ fn wayland_candidate_from_environ(environment: &[u8]) -> Option<WaylandCandidate
     let mut runtime_dir = None;
     let mut dbus_address = None;
     let mut current_desktop = None;
+    let mut hyprland_sig = None;
+    let mut swaysock = None;
+    let mut niri_socket = None;
     for entry in environment.split(|&b| b == 0) {
         if let Some(v) = entry.strip_prefix(b"WAYLAND_DISPLAY=")
             && !v.is_empty()
@@ -370,6 +391,18 @@ fn wayland_candidate_from_environ(environment: &[u8]) -> Option<WaylandCandidate
             && !v.is_empty()
         {
             current_desktop = Some(OsString::from_vec(v.to_vec()));
+        } else if let Some(v) = entry.strip_prefix(b"HYPRLAND_INSTANCE_SIGNATURE=")
+            && !v.is_empty()
+        {
+            hyprland_sig = Some(OsString::from_vec(v.to_vec()));
+        } else if let Some(v) = entry.strip_prefix(b"SWAYSOCK=")
+            && !v.is_empty()
+        {
+            swaysock = Some(OsString::from_vec(v.to_vec()));
+        } else if let Some(v) = entry.strip_prefix(b"NIRI_SOCKET=")
+            && !v.is_empty()
+        {
+            niri_socket = Some(OsString::from_vec(v.to_vec()));
         }
     }
     let wayland_display = wayland_display?;
@@ -379,6 +412,9 @@ fn wayland_candidate_from_environ(environment: &[u8]) -> Option<WaylandCandidate
         dbus_address: dbus_address.or_else(|| default_dbus_address(&runtime_dir)),
         runtime_dir,
         current_desktop,
+        hyprland_sig,
+        swaysock,
+        niri_socket,
     })
 }
 
@@ -402,6 +438,15 @@ fn discover_wayland_session(manager: &ManagerEnv) -> Option<(WaylandCandidate, &
                 current_desktop: std::env::var_os("XDG_CURRENT_DESKTOP")
                     .filter(|v| !v.is_empty())
                     .or_else(|| manager.current_desktop.clone()),
+                hyprland_sig: std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| manager.hyprland_sig.clone()),
+                swaysock: std::env::var_os("SWAYSOCK")
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| manager.swaysock.clone()),
+                niri_socket: std::env::var_os("NIRI_SOCKET")
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| manager.niri_socket.clone()),
                 runtime_dir,
             },
             "current environment",
@@ -419,6 +464,9 @@ fn discover_wayland_session(manager: &ManagerEnv) -> Option<(WaylandCandidate, &
                     .clone()
                     .or_else(|| default_dbus_address(&runtime_dir)),
                 current_desktop: manager.current_desktop.clone(),
+                hyprland_sig: manager.hyprland_sig.clone(),
+                swaysock: manager.swaysock.clone(),
+                niri_socket: manager.niri_socket.clone(),
                 runtime_dir,
             },
             "systemd session information",
@@ -472,6 +520,9 @@ fn discover_wayland_session(manager: &ManagerEnv) -> Option<(WaylandCandidate, &
                             .clone()
                             .or_else(|| default_dbus_address(&runtime_dir)),
                         current_desktop: manager.current_desktop.clone(),
+                        hyprland_sig: manager.hyprland_sig.clone(),
+                        swaysock: manager.swaysock.clone(),
+                        niri_socket: manager.niri_socket.clone(),
                         runtime_dir,
                     },
                     "runtime socket scan",
@@ -500,6 +551,15 @@ fn exec_wayland_host(executable: &Path, wl: &WaylandCandidate, method: &str) -> 
     }
     if let Some(desktop) = &wl.current_desktop {
         command.env("XDG_CURRENT_DESKTOP", desktop);
+    }
+    if let Some(sig) = &wl.hyprland_sig {
+        command.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
+    }
+    if let Some(sock) = &wl.swaysock {
+        command.env("SWAYSOCK", sock);
+    }
+    if let Some(sock) = &wl.niri_socket {
+        command.env("NIRI_SOCKET", sock);
     }
     Err(command.exec()).context("cannot start host in the discovered Wayland graphical session")
 }

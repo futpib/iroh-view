@@ -10,7 +10,7 @@ use std::{
     ffi::{CStr, CString, c_char, c_int, c_uint, c_void},
     io::{Read, Write},
     os::{
-        fd::{IntoRawFd, OwnedFd, RawFd},
+        fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
     path::{Path, PathBuf},
@@ -93,6 +93,73 @@ const FAKE_INPUT_KEYBOARD_KEY: u16 = 10;
 const FAKE_INPUT_DESTROY: u16 = 11;
 const FAKE_INPUT_KEYBOARD_KEYSYM: u16 = 12;
 
+// wl_shm / wl_shm_pool / wl_buffer
+const WL_SHM_CREATE_POOL: u16 = 0;
+const WL_SHM_POOL_CREATE_BUFFER: u16 = 0;
+const WL_SHM_POOL_DESTROY: u16 = 1;
+const WL_BUFFER_DESTROY: u16 = 0;
+const WL_SHM_FORMAT_ARGB8888: u32 = 0;
+const WL_SHM_FORMAT_XRGB8888: u32 = 1;
+const WL_SHM_FORMAT_ABGR8888: u32 = 0x3432_4241;
+const WL_SHM_FORMAT_XBGR8888: u32 = 0x3432_4258;
+
+// zwlr_foreign_toplevel_manager_v1 (Sway, Hyprland, River, LabWC, Wayfire, Niri, COSMIC)
+const WLR_TOPLEVEL_MGR_STOP: u16 = 0;
+const WLR_TOPLEVEL_MGR_EVENT_TOPLEVEL: u16 = 0;
+const WLR_TOPLEVEL_SET_MAXIMIZED: u16 = 0;
+const WLR_TOPLEVEL_UNSET_MINIMIZED: u16 = 3;
+const WLR_TOPLEVEL_ACTIVATE: u16 = 4;
+const WLR_TOPLEVEL_DESTROY: u16 = 7;
+const WLR_TOPLEVEL_EVENT_TITLE: u16 = 0;
+const WLR_TOPLEVEL_EVENT_APP_ID: u16 = 1;
+const WLR_TOPLEVEL_EVENT_OUTPUT_ENTER: u16 = 2;
+const WLR_TOPLEVEL_EVENT_OUTPUT_LEAVE: u16 = 3;
+const WLR_TOPLEVEL_EVENT_STATE: u16 = 4;
+const WLR_TOPLEVEL_EVENT_CLOSED: u16 = 6;
+const WLR_TOPLEVEL_EVENT_PARENT: u16 = 7;
+const WLR_TOPLEVEL_STATE_MAXIMIZED: u32 = 0;
+const WLR_TOPLEVEL_STATE_MINIMIZED: u32 = 1;
+const WLR_TOPLEVEL_STATE_ACTIVATED: u32 = 2;
+
+// ext_foreign_toplevel_list_v1 (upstream protocol: Niri, COSMIC, wlroots 0.18+, Hyprland)
+const EXT_TOPLEVEL_LIST_STOP: u16 = 0;
+const EXT_TOPLEVEL_LIST_DESTROY: u16 = 1;
+const EXT_TOPLEVEL_LIST_EVENT_TOPLEVEL: u16 = 0;
+const EXT_TOPLEVEL_HANDLE_DESTROY: u16 = 0;
+const EXT_TOPLEVEL_HANDLE_EVENT_CLOSED: u16 = 0;
+const EXT_TOPLEVEL_HANDLE_EVENT_TITLE: u16 = 2;
+const EXT_TOPLEVEL_HANDLE_EVENT_APP_ID: u16 = 3;
+const EXT_TOPLEVEL_HANDLE_EVENT_IDENTIFIER: u16 = 4;
+
+// zwlr_screencopy_manager_v1 (zero-prompt headless capture on wlroots/Sway/Hyprland/LabWC/Wayfire/River)
+const WLR_SCREENCOPY_MGR_CAPTURE_OUTPUT: u16 = 0;
+const WLR_SCREENCOPY_MGR_DESTROY: u16 = 2;
+const WLR_SCREENCOPY_FRAME_COPY: u16 = 0;
+const WLR_SCREENCOPY_FRAME_DESTROY: u16 = 1;
+const WLR_SCREENCOPY_FRAME_COPY_WITH_DAMAGE: u16 = 2;
+const WLR_SCREENCOPY_EVENT_BUFFER: u16 = 0;
+const WLR_SCREENCOPY_EVENT_FLAGS: u16 = 1;
+const WLR_SCREENCOPY_EVENT_READY: u16 = 2;
+const WLR_SCREENCOPY_EVENT_FAILED: u16 = 3;
+const WLR_SCREENCOPY_EVENT_BUFFER_DONE: u16 = 6;
+const WLR_SCREENCOPY_FLAG_Y_INVERT: u32 = 1;
+
+// zwlr_virtual_pointer_manager_v1 (zero-permission pointer input on wlroots/Sway/Hyprland/Niri/COSMIC)
+const WLR_VPTR_MGR_CREATE: u16 = 0;
+const WLR_VPTR_MOTION_ABS: u16 = 1;
+const WLR_VPTR_BUTTON: u16 = 2;
+const WLR_VPTR_AXIS: u16 = 3;
+const WLR_VPTR_FRAME: u16 = 4;
+const WLR_VPTR_AXIS_SOURCE: u16 = 5;
+const WLR_VPTR_DESTROY: u16 = 8;
+
+// zwp_virtual_keyboard_manager_v1 (zero-permission keyboard input on wlroots/Sway/Hyprland/Niri/COSMIC)
+const ZWP_VKBD_MGR_CREATE: u16 = 0;
+const ZWP_VKBD_KEYMAP: u16 = 0;
+const ZWP_VKBD_KEY: u16 = 1;
+const ZWP_VKBD_MODIFIERS: u16 = 2;
+const ZWP_VKBD_DESTROY: u16 = 3;
+
 struct WlBuf {
     bytes: Vec<u8>,
 }
@@ -160,6 +227,30 @@ impl<'a> WlReader<'a> {
         let str_bytes = &bytes[..len.saturating_sub(1)];
         Some(String::from_utf8_lossy(str_bytes).into_owned())
     }
+
+    fn array_u32(&mut self) -> Option<Vec<u32>> {
+        let len = self.u32()? as usize;
+        let padded = (len + 3) & !3;
+        let bytes = self.data.get(self.pos..self.pos + padded)?;
+        self.pos += padded;
+        let mut out = Vec::with_capacity(len / 4);
+        for chunk in bytes[..len].chunks_exact(4) {
+            out.push(u32::from_ne_bytes(chunk.try_into().ok()?));
+        }
+        Some(out)
+    }
+}
+
+fn create_memfd(name: &CStr, size: usize) -> Result<OwnedFd> {
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    ensure!(fd >= 0, "memfd_create failed: {}", std::io::Error::last_os_error());
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    ensure!(
+        unsafe { libc::ftruncate(owned.as_raw_fd(), size as libc::off_t) } == 0,
+        "ftruncate memfd({size}) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(owned)
 }
 
 #[derive(Clone, Debug)]
@@ -246,6 +337,69 @@ impl WlConn {
         frame.extend_from_slice(payload);
         self.stream.write_all(&frame)?;
         Ok(())
+    }
+
+    fn send_with_fd(&mut self, obj_id: u32, opcode: u16, payload: &[u8], fd: RawFd) -> Result<()> {
+        let total = 8 + payload.len();
+        ensure!(total <= u16::MAX as usize && total.is_multiple_of(4), "invalid Wayland message size");
+        let mut frame = Vec::with_capacity(total);
+        frame.extend_from_slice(&obj_id.to_ne_bytes());
+        let word1 = ((total as u32) << 16) | u32::from(opcode);
+        frame.extend_from_slice(&word1.to_ne_bytes());
+        frame.extend_from_slice(payload);
+
+        let mut iov = libc::iovec {
+            iov_base: frame.as_mut_ptr().cast(),
+            iov_len: frame.len(),
+        };
+        let mut cmsg_buf = [0u8; 64];
+        let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+        ensure!(cmsg_space <= cmsg_buf.len(), "cmsg buffer too small");
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_space;
+
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            ensure!(!cmsg.is_null(), "CMSG_FIRSTHDR returned null");
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as usize;
+            ptr::copy_nonoverlapping(
+                (&fd as *const RawFd).cast::<u8>(),
+                libc::CMSG_DATA(cmsg),
+                std::mem::size_of::<RawFd>(),
+            );
+            let sent = libc::sendmsg(self.stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL);
+            ensure!(
+                sent == frame.len() as isize,
+                "Wayland sendmsg with fd failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(())
+    }
+
+    fn wait_readable(&self, timeout_ms: i32) -> Result<bool> {
+        let mut pfd = libc::pollfd {
+            fd: self.stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err(err.into());
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 && rc > 0 {
+            return Ok(true);
+        }
+        Ok(rc > 0)
     }
 
     fn read_event(&mut self) -> Result<(u32, u16, Vec<u8>)> {
@@ -574,12 +728,15 @@ struct WaylandSnapshot {
     outputs: Vec<WaylandOutput>,
     windows: Vec<WaylandWindow>,
     has_kwin_screencast: bool,
+    has_wlr_screencopy: bool,
     workspace_logical: (i32, i32, u32, u32),
     layout_physical: (u32, u32),
 }
 
 fn query_wayland_snapshot(conn: &mut WlConn) -> Result<WaylandSnapshot> {
     let has_kwin_screencast = conn.find_global("zkde_screencast_unstable_v1").is_some();
+    let has_wlr_screencopy = conn.find_global("zwlr_screencopy_manager_v1").is_some()
+        && conn.find_global("wl_shm").is_some();
 
     let xdg_mgr_id = if let Some(g) = conn.find_global("zxdg_output_manager_v1").cloned() {
         Some(conn.bind(g.name, &g.interface, g.version.min(3))?)
@@ -597,6 +754,23 @@ fn query_wayland_snapshot(conn: &mut WlConn) -> Result<WaylandSnapshot> {
         && g.version >= 17
     {
         Some(conn.bind(g.name, &g.interface, g.version.min(21))?)
+    } else {
+        None
+    };
+
+    let wlr_tl_mgr_id = if wm_id.is_none()
+        && let Some(g) = conn.find_global("zwlr_foreign_toplevel_manager_v1").cloned()
+    {
+        Some(conn.bind(g.name, &g.interface, g.version.min(3))?)
+    } else {
+        None
+    };
+
+    let ext_tl_list_id = if wm_id.is_none()
+        && wlr_tl_mgr_id.is_none()
+        && let Some(g) = conn.find_global("ext_foreign_toplevel_list_v1").cloned()
+    {
+        Some(conn.bind(g.name, &g.interface, g.version.min(1))?)
     } else {
         None
     };
@@ -647,8 +821,24 @@ fn query_wayland_snapshot(conn: &mut WlConn) -> Result<WaylandSnapshot> {
         }
     }
 
+    #[derive(Default)]
+    struct RawWlrWin {
+        title: String,
+        app_id: String,
+        identifier: Option<String>,
+        output_id: Option<u32>,
+        state: u32,
+        closed: bool,
+        parent_obj: Option<u32>,
+    }
+
     let mut output_order: Vec<String> = Vec::new();
     let mut window_uuids: Vec<String> = Vec::new();
+    let mut wlr_wins: HashMap<u32, RawWlrWin> = HashMap::new();
+    let mut wlr_win_order: Vec<u32> = Vec::new();
+    let mut ext_wins: HashMap<u32, RawWlrWin> = HashMap::new();
+    let mut ext_win_order: Vec<u32> = Vec::new();
+    let mut oid_to_name: HashMap<u32, String> = HashMap::new();
     conn.roundtrip(|obj, op, body| {
         if let Some(raw) = raw_outputs.get_mut(&obj) {
             let mut r = WlReader::new(body);
@@ -746,8 +936,175 @@ fn query_wayland_snapshot(conn: &mut WlConn) -> Result<WaylandSnapshot> {
             {
                 window_uuids.push(uuid);
             }
+        } else if Some(obj) == wlr_tl_mgr_id && op == WLR_TOPLEVEL_MGR_EVENT_TOPLEVEL {
+            let mut r = WlReader::new(body);
+            if let Some(handle_id) = r.u32() {
+                wlr_win_order.push(handle_id);
+                wlr_wins.entry(handle_id).or_default();
+            }
+        } else if let Some(w) = wlr_wins.get_mut(&obj) {
+            let mut r = WlReader::new(body);
+            match op {
+                WLR_TOPLEVEL_EVENT_TITLE => {
+                    if let Some(t) = r.string() {
+                        w.title = t;
+                    }
+                }
+                WLR_TOPLEVEL_EVENT_APP_ID => {
+                    if let Some(a) = r.string() {
+                        w.app_id = a;
+                    }
+                }
+                WLR_TOPLEVEL_EVENT_OUTPUT_ENTER => {
+                    if let Some(oid) = r.u32() {
+                        w.output_id = Some(oid);
+                    }
+                }
+                WLR_TOPLEVEL_EVENT_OUTPUT_LEAVE => {
+                    if let Some(oid) = r.u32()
+                        && w.output_id == Some(oid)
+                    {
+                        w.output_id = None;
+                    }
+                }
+                WLR_TOPLEVEL_EVENT_STATE => {
+                    if let Some(states) = r.array_u32() {
+                        let mut bits = 0u32;
+                        for s in states {
+                            match s {
+                                WLR_TOPLEVEL_STATE_MAXIMIZED => bits |= PLASMA_WIN_STATE_MAXIMIZED,
+                                WLR_TOPLEVEL_STATE_MINIMIZED => bits |= PLASMA_WIN_STATE_MINIMIZED,
+                                WLR_TOPLEVEL_STATE_ACTIVATED => bits |= PLASMA_WIN_STATE_ACTIVE,
+                                _ => (),
+                            }
+                        }
+                        w.state = bits;
+                    }
+                }
+                WLR_TOPLEVEL_EVENT_CLOSED => {
+                    w.closed = true;
+                }
+                WLR_TOPLEVEL_EVENT_PARENT => {
+                    if let Some(parent) = r.u32() {
+                        w.parent_obj = (parent != 0).then_some(parent);
+                    }
+                }
+                _ => (),
+            }
+        } else if Some(obj) == ext_tl_list_id && op == EXT_TOPLEVEL_LIST_EVENT_TOPLEVEL {
+            let mut r = WlReader::new(body);
+            if let Some(handle_id) = r.u32() {
+                ext_win_order.push(handle_id);
+                ext_wins.entry(handle_id).or_default();
+            }
+        } else if let Some(w) = ext_wins.get_mut(&obj) {
+            let mut r = WlReader::new(body);
+            match op {
+                EXT_TOPLEVEL_HANDLE_EVENT_CLOSED => w.closed = true,
+                EXT_TOPLEVEL_HANDLE_EVENT_TITLE => {
+                    if let Some(t) = r.string() {
+                        w.title = t;
+                    }
+                }
+                EXT_TOPLEVEL_HANDLE_EVENT_APP_ID => {
+                    if let Some(a) = r.string() {
+                        w.app_id = a;
+                    }
+                }
+                EXT_TOPLEVEL_HANDLE_EVENT_IDENTIFIER => {
+                    if let Some(id) = r.string()
+                        && !id.is_empty()
+                    {
+                        w.identifier = Some(id);
+                    }
+                }
+                _ => (),
+            }
         }
     })?;
+
+    // Collect any remaining toplevel metadata events delivered right after creation.
+    if wlr_tl_mgr_id.is_some() || ext_tl_list_id.is_some() {
+        let _ = conn.roundtrip(|obj, op, body| {
+            if let Some(w) = wlr_wins.get_mut(&obj) {
+                let mut r = WlReader::new(body);
+                match op {
+                    WLR_TOPLEVEL_EVENT_TITLE => {
+                        if let Some(t) = r.string() {
+                            w.title = t;
+                        }
+                    }
+                    WLR_TOPLEVEL_EVENT_APP_ID => {
+                        if let Some(a) = r.string() {
+                            w.app_id = a;
+                        }
+                    }
+                    WLR_TOPLEVEL_EVENT_OUTPUT_ENTER => {
+                        if let Some(oid) = r.u32() {
+                            w.output_id = Some(oid);
+                        }
+                    }
+                    WLR_TOPLEVEL_EVENT_STATE => {
+                        if let Some(states) = r.array_u32() {
+                            let mut bits = 0u32;
+                            for s in states {
+                                match s {
+                                    WLR_TOPLEVEL_STATE_MAXIMIZED => bits |= PLASMA_WIN_STATE_MAXIMIZED,
+                                    WLR_TOPLEVEL_STATE_MINIMIZED => bits |= PLASMA_WIN_STATE_MINIMIZED,
+                                    WLR_TOPLEVEL_STATE_ACTIVATED => bits |= PLASMA_WIN_STATE_ACTIVE,
+                                    _ => (),
+                                }
+                            }
+                            w.state = bits;
+                        }
+                    }
+                    WLR_TOPLEVEL_EVENT_CLOSED => w.closed = true,
+                    WLR_TOPLEVEL_EVENT_PARENT => {
+                        if let Some(parent) = r.u32() {
+                            w.parent_obj = (parent != 0).then_some(parent);
+                        }
+                    }
+                    _ => (),
+                }
+            } else if let Some(w) = ext_wins.get_mut(&obj) {
+                let mut r = WlReader::new(body);
+                match op {
+                    EXT_TOPLEVEL_HANDLE_EVENT_CLOSED => w.closed = true,
+                    EXT_TOPLEVEL_HANDLE_EVENT_TITLE => {
+                        if let Some(t) = r.string() {
+                            w.title = t;
+                        }
+                    }
+                    EXT_TOPLEVEL_HANDLE_EVENT_APP_ID => {
+                        if let Some(a) = r.string() {
+                            w.app_id = a;
+                        }
+                    }
+                    EXT_TOPLEVEL_HANDLE_EVENT_IDENTIFIER => {
+                        if let Some(id) = r.string()
+                            && !id.is_empty()
+                        {
+                            w.identifier = Some(id);
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        });
+        for &hid in &wlr_win_order {
+            let _ = conn.send(hid, WLR_TOPLEVEL_DESTROY, &[]);
+        }
+        if let Some(mgr) = wlr_tl_mgr_id {
+            let _ = conn.send(mgr, WLR_TOPLEVEL_MGR_STOP, &[]);
+        }
+        for &hid in &ext_win_order {
+            let _ = conn.send(hid, EXT_TOPLEVEL_HANDLE_DESTROY, &[]);
+        }
+        if let Some(list) = ext_tl_list_id {
+            let _ = conn.send(list, EXT_TOPLEVEL_LIST_STOP, &[]);
+            let _ = conn.send(list, EXT_TOPLEVEL_LIST_DESTROY, &[]);
+        }
+    }
 
     let primary_name = output_order.first().cloned();
     let mut outputs: Vec<WaylandOutput> = Vec::new();
@@ -783,6 +1140,7 @@ fn query_wayland_snapshot(conn: &mut WlConn) -> Result<WaylandSnapshot> {
             .wl_name
             .or(raw.xdg_name)
             .unwrap_or_else(|| format!("WL-{}", idx + 1));
+        oid_to_name.insert(oid, name.clone());
         let primary = primary_name.as_deref() == Some(name.as_str());
         outputs.push(WaylandOutput {
             global_name: raw.global_name,
@@ -962,30 +1320,259 @@ fn query_wayland_snapshot(conn: &mut WlConn) -> Result<WaylandSnapshot> {
                 parent_uuid,
             });
         }
+    } else if !wlr_win_order.is_empty() || !ext_win_order.is_empty() {
+        let (order, mut map) = if !wlr_win_order.is_empty() {
+            (wlr_win_order, wlr_wins)
+        } else {
+            (ext_win_order, ext_wins)
+        };
+        let mut seen_keys: HashMap<(String, String), usize> = HashMap::new();
+        let mut obj_to_uuid: HashMap<u32, String> = HashMap::new();
+        for &hid in &order {
+            if let Some(w) = map.get(&hid) {
+                let uuid = if let Some(ref ident) = w.identifier {
+                    ident.clone()
+                } else {
+                    let count = seen_keys
+                        .entry((w.app_id.clone(), w.title.clone()))
+                        .or_insert(0);
+                    *count += 1;
+                    format!("wlr:{}\0{}\0{}", w.app_id, w.title, *count)
+                };
+                obj_to_uuid.insert(hid, uuid);
+            }
+        }
+        let ipc_geoms = query_compositor_window_geometries();
+        for hid in order {
+            let Some(w) = map.remove(&hid) else {
+                continue;
+            };
+            if w.closed {
+                continue;
+            }
+            let uuid = obj_to_uuid.remove(&hid).unwrap_or_else(|| format!("wlr:{hid}"));
+            let out = w
+                .output_id
+                .and_then(|oid| oid_to_name.get(&oid))
+                .and_then(|name| outputs.iter().find(|o| o.name == *name))
+                .or_else(|| outputs.iter().find(|o| o.primary))
+                .or_else(|| outputs.first());
+            let (lx, ly, lw, lh) = ipc_geoms
+                .iter()
+                .find(|g| {
+                    (!w.app_id.is_empty() && g.app.eq_ignore_ascii_case(&w.app_id) && g.title == w.title)
+                        || (!w.title.is_empty() && g.title == w.title)
+                })
+                .map(|g| (g.x, g.y, g.width, g.height))
+                .unwrap_or_else(|| {
+                    out.map(|o| (o.logical_x, o.logical_y, o.logical_width, o.logical_height))
+                        .unwrap_or((0, 0, 1920, 1080))
+                });
+            let scale = out
+                .map(|o| (o.scale_x(), o.scale_y()))
+                .unwrap_or((1.0, 1.0));
+            let pw = (f64::from(lw) * scale.0).round().max(2.0) as u32;
+            let ph = (f64::from(lh) * scale.1).round().max(2.0) as u32;
+            let parent_uuid = w.parent_obj.and_then(|p| obj_to_uuid.get(&p).cloned());
+            let id = window_id_from_uuid(&uuid);
+            windows.push(WaylandWindow {
+                uuid,
+                id,
+                title: w.title,
+                app: w.app_id,
+                logical_x: lx,
+                logical_y: ly,
+                logical_width: lw,
+                logical_height: lh,
+                physical_width: pw,
+                physical_height: ph,
+                state: w.state,
+                unmapped: false,
+                parent_uuid,
+            });
+        }
     }
 
     Ok(WaylandSnapshot {
         outputs,
         windows,
         has_kwin_screencast,
+        has_wlr_screencopy,
         workspace_logical,
         layout_physical,
     })
 }
 
+#[derive(Clone, Debug)]
+struct CompositorWinGeom {
+    app: String,
+    title: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+fn query_compositor_window_geometries() -> Vec<CompositorWinGeom> {
+    // Hyprland IPC via hyprctl -j clients
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty())
+        && let Ok(out) = Command::new("hyprctl")
+            .args(["-j", "clients"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        && out.status.success()
+        && let Ok(serde_json::Value::Array(items)) = serde_json::from_slice(&out.stdout)
+    {
+        let mut res = Vec::new();
+        for item in items {
+            let mapped = item.get("mapped").and_then(|v| v.as_bool()).unwrap_or(true);
+            if !mapped {
+                continue;
+            }
+            let app = item
+                .get("class")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let x = item.pointer("/at/0").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let y = item.pointer("/at/1").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let w = item.pointer("/size/0").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let h = item.pointer("/size/1").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            if w >= 2 && h >= 2 {
+                res.push(CompositorWinGeom {
+                    app,
+                    title,
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                });
+            }
+        }
+        if !res.is_empty() {
+            return res;
+        }
+    }
+
+    // Sway IPC via swaymsg -t get_tree
+    if std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty())
+        && let Ok(out) = Command::new("swaymsg")
+            .args(["-t", "get_tree"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        && out.status.success()
+        && let Ok(root) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+    {
+        fn walk_sway(node: &serde_json::Value, out: &mut Vec<CompositorWinGeom>) {
+            let is_win = node.get("pid").and_then(|v| v.as_i64()).is_some_and(|p| p > 0);
+            if is_win {
+                let app = node
+                    .get("app_id")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| node.pointer("/window_properties/class").and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .to_owned();
+                let title = node
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let x = node.pointer("/rect/x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let y = node.pointer("/rect/y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let w = node.pointer("/rect/width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let h = node.pointer("/rect/height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                if w >= 2 && h >= 2 {
+                    out.push(CompositorWinGeom {
+                        app,
+                        title,
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    });
+                }
+            }
+            for key in ["nodes", "floating_nodes"] {
+                if let Some(children) = node.get(key).and_then(|v| v.as_array()) {
+                    for child in children {
+                        walk_sway(child, out);
+                    }
+                }
+            }
+        }
+        let mut res = Vec::new();
+        walk_sway(&root, &mut res);
+        if !res.is_empty() {
+            return res;
+        }
+    }
+
+    Vec::new()
+}
+
 fn is_wayland_screen_locked() -> bool {
-    let Ok(conn) = Connection::session() else {
-        return false;
-    };
-    let Ok(proxy) = Proxy::new(
-        &conn,
-        "org.freedesktop.ScreenSaver",
-        "/ScreenSaver",
-        "org.freedesktop.ScreenSaver",
-    ) else {
-        return false;
-    };
-    proxy.call::<_, _, bool>("GetActive", &()).unwrap_or(false)
+    if let Ok(conn) = Connection::session() {
+        // KDE / freedesktop ScreenSaver
+        if let Ok(proxy) = Proxy::new(
+            &conn,
+            "org.freedesktop.ScreenSaver",
+            "/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+        ) && proxy.call::<_, _, bool>("GetActive", &()).unwrap_or(false)
+        {
+            return true;
+        }
+        // GNOME ScreenSaver
+        if let Ok(proxy) = Proxy::new(
+            &conn,
+            "org.gnome.ScreenSaver",
+            "/org/gnome/ScreenSaver",
+            "org.gnome.ScreenSaver",
+        ) && proxy.call::<_, _, bool>("GetActive", &()).unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    // systemd-logind LockedHint (Sway/swaylock, Hyprland/hyprlock, Niri, COSMIC, GNOME, KDE)
+    if let Ok(sys) = Connection::system()
+        && let Ok(mgr) = Proxy::new(
+            &sys,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        )
+    {
+        type Session = (String, u32, String, String, OwnedObjectPath);
+        let uid = unsafe { libc::geteuid() };
+        if let Ok(sessions) = mgr.call::<_, _, Vec<Session>>("ListSessions", &()) {
+            for (_, owner, _, _, path) in sessions {
+                if owner != uid {
+                    continue;
+                }
+                let Ok(sess) = Proxy::new(
+                    &sys,
+                    "org.freedesktop.login1",
+                    path,
+                    "org.freedesktop.login1.Session",
+                ) else {
+                    continue;
+                };
+                if sess.get_property::<String>("Type").as_deref() == Ok("wayland")
+                    && sess.get_property::<bool>("LockedHint").unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[derive(Clone, Debug)]
@@ -993,7 +1580,9 @@ pub enum CaptureTarget {
     KwinOutput { name: String },
     KwinRegion { x: i32, y: i32, width: u32, height: u32 },
     KwinWindow { uuid: String },
-    Portal,
+    WlrOutput { name: String },
+    WlrLayout,
+    Portal { source_kind: String, key: String },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1262,15 +1851,110 @@ impl WaylandDisplay {
     }
 
     pub fn wake_display(&self) -> Result<()> {
-        let conn = Connection::session().context("connect to session D-Bus to wake display")?;
-        let proxy = Proxy::new(
+        let Ok(conn) = Connection::session() else {
+            return Ok(());
+        };
+        if let Ok(proxy) = Proxy::new(
             &conn,
             "org.freedesktop.ScreenSaver",
             "/ScreenSaver",
             "org.freedesktop.ScreenSaver",
-        )?;
-        let _: () = proxy.call("SimulateUserActivity", &())?;
+        ) && proxy.call::<_, _, ()>("SimulateUserActivity", &()).is_ok()
+        {
+            return Ok(());
+        }
+        if let Ok(proxy) = Proxy::new(
+            &conn,
+            "org.gnome.ScreenSaver",
+            "/org/gnome/ScreenSaver",
+            "org.gnome.ScreenSaver",
+        ) && proxy.call::<_, _, ()>("SimulateUserActivity", &()).is_ok()
+        {
+            return Ok(());
+        }
         Ok(())
+    }
+
+    fn restore_wlr_toplevels(&self, targets: &[(String, String)], maximize: bool) -> Result<usize> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = WlConn::connect()?;
+        let Some(mgr_g) = conn.find_global("zwlr_foreign_toplevel_manager_v1").cloned() else {
+            return Ok(0);
+        };
+        let seat_id = if let Some(sg) = conn.find_global("wl_seat").cloned() {
+            Some(conn.bind(sg.name, &sg.interface, sg.version.min(7))?)
+        } else {
+            None
+        };
+        let mgr_id = conn.bind(mgr_g.name, &mgr_g.interface, mgr_g.version.min(3))?;
+        #[derive(Default)]
+        struct Entry {
+            app: String,
+            title: String,
+            closed: bool,
+        }
+        let mut handles: HashMap<u32, Entry> = HashMap::new();
+        let mut order: Vec<u32> = Vec::new();
+        let on_ev = |obj: u32,
+                     op: u16,
+                     body: &[u8],
+                     handles: &mut HashMap<u32, Entry>,
+                     order: &mut Vec<u32>| {
+            if obj == mgr_id && op == WLR_TOPLEVEL_MGR_EVENT_TOPLEVEL {
+                let mut r = WlReader::new(body);
+                if let Some(hid) = r.u32() {
+                    order.push(hid);
+                    handles.entry(hid).or_default();
+                }
+            } else if let Some(e) = handles.get_mut(&obj) {
+                let mut r = WlReader::new(body);
+                match op {
+                    WLR_TOPLEVEL_EVENT_TITLE => {
+                        if let Some(t) = r.string() {
+                            e.title = t;
+                        }
+                    }
+                    WLR_TOPLEVEL_EVENT_APP_ID => {
+                        if let Some(a) = r.string() {
+                            e.app = a;
+                        }
+                    }
+                    WLR_TOPLEVEL_EVENT_CLOSED => e.closed = true,
+                    _ => (),
+                }
+            }
+        };
+        conn.roundtrip(|o, op, b| on_ev(o, op, b, &mut handles, &mut order))?;
+        conn.roundtrip(|o, op, b| on_ev(o, op, b, &mut handles, &mut order))?;
+
+        let mut count = 0usize;
+        for &hid in &order {
+            let Some(e) = handles.get(&hid) else { continue };
+            if e.closed {
+                continue;
+            }
+            if targets
+                .iter()
+                .any(|(app, title)| e.app.eq_ignore_ascii_case(app) && (title.is_empty() || e.title == *title))
+            {
+                let _ = conn.send(hid, WLR_TOPLEVEL_UNSET_MINIMIZED, &[]);
+                if maximize {
+                    let _ = conn.send(hid, WLR_TOPLEVEL_SET_MAXIMIZED, &[]);
+                }
+                if let Some(seat) = seat_id {
+                    let mut p = WlBuf::new();
+                    p.u32(seat);
+                    let _ = conn.send(hid, WLR_TOPLEVEL_ACTIVATE, &p.bytes);
+                }
+                count += 1;
+            }
+            let _ = conn.send(hid, WLR_TOPLEVEL_DESTROY, &[]);
+        }
+        let _ = conn.send(mgr_id, WLR_TOPLEVEL_MGR_STOP, &[]);
+        let _ = conn.roundtrip(|_, _, _| {});
+        Ok(count)
     }
 
     fn set_kwin_window_state(&self, uuids: &[String], maximize: bool) -> Result<usize> {
@@ -1310,22 +1994,24 @@ impl WaylandDisplay {
     }
 
     pub fn restore_window(&self, id: u64, maximize: bool) -> Result<()> {
-        let uuid = self
+        let found = self
             .snapshot
             .lock()
             .unwrap()
             .windows
             .iter()
             .find(|w| w.id == id && !w.unmapped)
-            .map(|w| w.uuid.clone());
-        if let Some(uuid) = uuid {
-            self.set_kwin_window_state(&[uuid], maximize)?;
+            .map(|w| (w.uuid.clone(), w.app.clone(), w.title.clone()));
+        if let Some((uuid, app, title)) = found {
+            if self.set_kwin_window_state(&[uuid], maximize)? == 0 {
+                let _ = self.restore_wlr_toplevels(&[(app, title)], maximize)?;
+            }
         }
         Ok(())
     }
 
     pub fn restore_app(&self, app: &str, maximize: bool) -> Result<usize> {
-        let uuids: Vec<String> = {
+        let matches: Vec<(String, String, String)> = {
             let snap = self.snapshot.lock().unwrap();
             let candidates: Vec<&WaylandWindow> = snap
                 .windows
@@ -1338,49 +2024,96 @@ impl WaylandDisplay {
                 .collect();
             crate::protocol::match_app_indices(&pairs, app)
                 .into_iter()
-                .map(|i| candidates[i].uuid.clone())
+                .map(|i| {
+                    (
+                        candidates[i].uuid.clone(),
+                        candidates[i].app.clone(),
+                        candidates[i].title.clone(),
+                    )
+                })
                 .collect()
         };
-        self.set_kwin_window_state(&uuids, maximize)
+        let uuids: Vec<String> = matches.iter().map(|(u, _, _)| u.clone()).collect();
+        let restored = self.set_kwin_window_state(&uuids, maximize)?;
+        if restored > 0 {
+            return Ok(restored);
+        }
+        let targets: Vec<(String, String)> =
+            matches.into_iter().map(|(_, a, t)| (a, t)).collect();
+        self.restore_wlr_toplevels(&targets, maximize)
     }
 
-    pub fn capture_target_for(&self, source: &Source) -> CaptureTarget {
+    pub fn capture_target_for(&self, source: &Source, force_pipewire: bool) -> CaptureTarget {
         let snap = self.snapshot.lock().unwrap();
-        if !snap.has_kwin_screencast {
-            return CaptureTarget::Portal;
-        }
-        match source.kind.as_str() {
-            "screen" => CaptureTarget::KwinOutput {
-                name: source.title.clone(),
+        let portal_target = CaptureTarget::Portal {
+            source_kind: source.kind.clone(),
+            key: match source.kind.as_str() {
+                "screen" => format!("screen-{}", source.title),
+                "layout" => "layout".into(),
+                "window" => {
+                    if !source.app.is_empty() {
+                        format!("app-{}", source.app)
+                    } else {
+                        "window".into()
+                    }
+                }
+                _ => "default".into(),
             },
-            "layout" => {
-                if snap.outputs.len() == 1 {
-                    CaptureTarget::KwinOutput {
-                        name: snap.outputs[0].name.clone(),
+        };
+        if snap.has_kwin_screencast {
+            return match source.kind.as_str() {
+                "screen" => CaptureTarget::KwinOutput {
+                    name: source.title.clone(),
+                },
+                "layout" => {
+                    if snap.outputs.len() == 1 {
+                        CaptureTarget::KwinOutput {
+                            name: snap.outputs[0].name.clone(),
+                        }
+                    } else if !snap.outputs.is_empty() {
+                        let (x, y, width, height) = snap.workspace_logical;
+                        CaptureTarget::KwinRegion {
+                            x,
+                            y,
+                            width,
+                            height,
+                        }
+                    } else {
+                        portal_target
                     }
-                } else if !snap.outputs.is_empty() {
-                    let (x, y, width, height) = snap.workspace_logical;
-                    CaptureTarget::KwinRegion {
-                        x,
-                        y,
-                        width,
-                        height,
-                    }
-                } else {
-                    CaptureTarget::Portal
                 }
-            }
-            "window" => {
-                if let Some(win) = snap.windows.iter().find(|w| w.id == source.id) {
-                    CaptureTarget::KwinWindow {
-                        uuid: win.uuid.clone(),
+                "window" => {
+                    if let Some(win) = snap.windows.iter().find(|w| w.id == source.id) {
+                        CaptureTarget::KwinWindow {
+                            uuid: win.uuid.clone(),
+                        }
+                    } else {
+                        portal_target
                     }
-                } else {
-                    CaptureTarget::Portal
                 }
-            }
-            _ => CaptureTarget::Portal,
+                _ => portal_target,
+            };
         }
+        if !force_pipewire && snap.has_wlr_screencopy {
+            match source.kind.as_str() {
+                "screen" => {
+                    return CaptureTarget::WlrOutput {
+                        name: source.title.clone(),
+                    };
+                }
+                "layout" if !snap.outputs.is_empty() => {
+                    return if snap.outputs.len() == 1 {
+                        CaptureTarget::WlrOutput {
+                            name: snap.outputs[0].name.clone(),
+                        }
+                    } else {
+                        CaptureTarget::WlrLayout
+                    };
+                }
+                _ => (),
+            }
+        }
+        portal_target
     }
 
     pub fn coordinate_map(&self) -> WaylandCoordinateMap {
@@ -1581,10 +2314,328 @@ impl Drop for KwinFakeInput {
     }
 }
 
-/// Wayland remote input sink combining KWin `org_kde_kwin_fake_input` (exact logical coordinates &
-/// keysym fallback) and kernel `/dev/uinput` (works on all Wayland compositors and lock screens).
+/// Generate the host's default XKB keymap string via `libxkbcommon.so.0` for
+/// `zwp_virtual_keyboard_v1::keymap`.
+fn build_default_xkb_keymap() -> Result<Vec<u8>> {
+    unsafe {
+        let handle = libc::dlopen(c"libxkbcommon.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        ensure!(!handle.is_null(), "libxkbcommon.so.0 unavailable");
+        let sym = |name: &CStr| -> Result<*mut c_void> {
+            let p = libc::dlsym(handle, name.as_ptr());
+            ensure!(!p.is_null(), "missing xkbcommon symbol {:?}", name);
+            Ok(p)
+        };
+        let ctx_new: unsafe extern "C" fn(u32) -> *mut c_void =
+            std::mem::transmute(sym(c"xkb_context_new")?);
+        let ctx_unref: unsafe extern "C" fn(*mut c_void) =
+            std::mem::transmute(sym(c"xkb_context_unref")?);
+        let km_new: unsafe extern "C" fn(*mut c_void, *const c_void, u32) -> *mut c_void =
+            std::mem::transmute(sym(c"xkb_keymap_new_from_names")?);
+        let km_unref: unsafe extern "C" fn(*mut c_void) =
+            std::mem::transmute(sym(c"xkb_keymap_unref")?);
+        let km_str: unsafe extern "C" fn(*mut c_void, u32) -> *mut c_char =
+            std::mem::transmute(sym(c"xkb_keymap_get_as_string")?);
+
+        let ctx = ctx_new(0);
+        if ctx.is_null() {
+            libc::dlclose(handle);
+            bail!("xkb_context_new failed");
+        }
+        let km = km_new(ctx, ptr::null(), 0);
+        if km.is_null() {
+            ctx_unref(ctx);
+            libc::dlclose(handle);
+            bail!("xkb_keymap_new_from_names failed");
+        }
+        let raw = km_str(km, 1); // XKB_KEYMAP_FORMAT_TEXT_V1 = 1
+        let bytes = if !raw.is_null() {
+            let slice = CStr::from_ptr(raw).to_bytes_with_nul().to_vec();
+            libc::free(raw.cast());
+            Ok(slice)
+        } else {
+            Err(anyhow::anyhow!("xkb_keymap_get_as_string failed"))
+        };
+        km_unref(km);
+        ctx_unref(ctx);
+        libc::dlclose(handle);
+        bytes
+    }
+}
+
+/// Native Wayland virtual input via `zwlr_virtual_pointer_manager_v1` and
+/// `zwp_virtual_keyboard_manager_v1` (Sway, Hyprland, River, LabWC, Wayfire, Niri, COSMIC).
+struct WlrVirtualInput {
+    conn: WlConn,
+    pointer_id: Option<u32>,
+    keyboard_id: Option<u32>,
+    started: Instant,
+    keys: HashSet<u16>,
+    buttons: HashSet<u32>,
+    mods_depressed: u32,
+    mods_locked: u32,
+}
+
+impl WlrVirtualInput {
+    fn open() -> Result<Self> {
+        let mut conn = WlConn::connect()?;
+        let vptr_g = conn.find_global("zwlr_virtual_pointer_manager_v1").cloned();
+        let vkbd_g = conn.find_global("zwp_virtual_keyboard_manager_v1").cloned();
+        let seat_g = conn.find_global("wl_seat").cloned();
+        ensure!(
+            vptr_g.is_some() || vkbd_g.is_some(),
+            "compositor does not advertise zwlr_virtual_pointer_manager_v1 or zwp_virtual_keyboard_manager_v1"
+        );
+        let seat_id = if let Some(sg) = seat_g {
+            Some(conn.bind(sg.name, &sg.interface, sg.version.min(7))?)
+        } else {
+            None
+        };
+
+        let pointer_id = if let Some(g) = vptr_g {
+            let mgr = conn.bind(g.name, &g.interface, g.version.min(2))?;
+            let pid = conn.alloc_id();
+            let mut p = WlBuf::new();
+            p.u32(seat_id.unwrap_or(0));
+            p.u32(pid);
+            conn.send(mgr, WLR_VPTR_MGR_CREATE, &p.bytes)?;
+            Some(pid)
+        } else {
+            None
+        };
+
+        let keyboard_id = if let (Some(g), Some(seat)) = (vkbd_g, seat_id) {
+            let mgr = conn.bind(g.name, &g.interface, g.version.min(1))?;
+            let kid = conn.alloc_id();
+            let mut p = WlBuf::new();
+            p.u32(seat);
+            p.u32(kid);
+            conn.send(mgr, ZWP_VKBD_MGR_CREATE, &p.bytes)?;
+            match build_default_xkb_keymap() {
+                Ok(km_bytes) => {
+                    let memfd = create_memfd(c"iroh-view-keymap", km_bytes.len())?;
+                    let written = unsafe {
+                        libc::pwrite(
+                            memfd.as_raw_fd(),
+                            km_bytes.as_ptr().cast(),
+                            km_bytes.len(),
+                            0,
+                        )
+                    };
+                    ensure!(
+                        written == km_bytes.len() as isize,
+                        "write XKB keymap to memfd failed"
+                    );
+                    let mut kp = WlBuf::new();
+                    kp.u32(1); // WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+                    kp.u32(km_bytes.len() as u32);
+                    conn.send_with_fd(kid, ZWP_VKBD_KEYMAP, &kp.bytes, memfd.as_raw_fd())?;
+                    Some(kid)
+                }
+                Err(e) => {
+                    eprintln!("Virtual keyboard keymap setup failed ({e:#}); keyboard disabled");
+                    let _ = conn.send(kid, ZWP_VKBD_DESTROY, &[]);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        ensure!(
+            pointer_id.is_some() || keyboard_id.is_some(),
+            "failed to create wlroots virtual pointer or keyboard"
+        );
+        conn.roundtrip(|_, _, _| {})?;
+        Ok(Self {
+            conn,
+            pointer_id,
+            keyboard_id,
+            started: Instant::now(),
+            keys: HashSet::new(),
+            buttons: HashSet::new(),
+            mods_depressed: 0,
+            mods_locked: 0,
+        })
+    }
+
+    fn time_ms(&self) -> u32 {
+        self.started.elapsed().as_millis() as u32
+    }
+
+    fn drain(&mut self) {
+        while let Ok(Some(_)) = self.conn.try_read_event() {}
+    }
+
+    fn move_abs(&mut self, rel_x: u32, rel_y: u32, extent_x: u32, extent_y: u32) -> Result<()> {
+        let Some(pid) = self.pointer_id else {
+            return Ok(());
+        };
+        self.drain();
+        let mut p = WlBuf::new();
+        p.u32(self.time_ms());
+        p.u32(rel_x.min(extent_x.saturating_sub(1)));
+        p.u32(rel_y.min(extent_y.saturating_sub(1)));
+        p.u32(extent_x.max(1));
+        p.u32(extent_y.max(1));
+        self.conn.send(pid, WLR_VPTR_MOTION_ABS, &p.bytes)?;
+        self.conn.send(pid, WLR_VPTR_FRAME, &[])
+    }
+
+    fn button(&mut self, x11_button: u32, down: bool) -> Result<()> {
+        let Some(pid) = self.pointer_id else {
+            return Ok(());
+        };
+        self.drain();
+        match x11_button {
+            1 => self.linux_button(pid, 0x110, down), // BTN_LEFT
+            2 => self.linux_button(pid, 0x112, down), // BTN_MIDDLE
+            3 => self.linux_button(pid, 0x111, down), // BTN_RIGHT
+            4 if down => self.axis(pid, 0, -15.0),
+            5 if down => self.axis(pid, 0, 15.0),
+            6 if down => self.axis(pid, 1, -15.0),
+            7 if down => self.axis(pid, 1, 15.0),
+            4..=7 => Ok(()),
+            8 => self.linux_button(pid, 0x113, down), // BTN_SIDE
+            9 => self.linux_button(pid, 0x114, down), // BTN_EXTRA
+            _ => Ok(()),
+        }
+    }
+
+    fn linux_button(&mut self, pid: u32, code: u32, down: bool) -> Result<()> {
+        let mut p = WlBuf::new();
+        p.u32(self.time_ms());
+        p.u32(code);
+        p.u32(u32::from(down));
+        self.conn.send(pid, WLR_VPTR_BUTTON, &p.bytes)?;
+        self.conn.send(pid, WLR_VPTR_FRAME, &[])?;
+        if down {
+            self.buttons.insert(code);
+        } else {
+            self.buttons.remove(&code);
+        }
+        Ok(())
+    }
+
+    fn axis(&mut self, pid: u32, axis: u32, value: f64) -> Result<()> {
+        let mut sp = WlBuf::new();
+        sp.u32(0); // WL_POINTER_AXIS_SOURCE_WHEEL
+        let _ = self.conn.send(pid, WLR_VPTR_AXIS_SOURCE, &sp.bytes);
+        let mut p = WlBuf::new();
+        p.u32(self.time_ms());
+        p.u32(axis);
+        p.fixed(value);
+        self.conn.send(pid, WLR_VPTR_AXIS, &p.bytes)?;
+        self.conn.send(pid, WLR_VPTR_FRAME, &[])
+    }
+
+    fn modifier_bit(evdev: u16) -> Option<u32> {
+        match evdev {
+            42 | 54 => Some(1 << 0),     // Shift
+            29 | 97 => Some(1 << 2),     // Control
+            56 | 100 => Some(1 << 3),    // Alt / Mod1
+            125 | 126 => Some(1 << 6),   // Super / Mod4
+            _ => None,
+        }
+    }
+
+    fn key(&mut self, keysym: u64, down: bool) -> Result<()> {
+        let Some(kid) = self.keyboard_id else {
+            return Ok(());
+        };
+        let Some(evdev) = crate::uinput::keysym_to_evdev(keysym) else {
+            return Ok(());
+        };
+        self.drain();
+        let mut p = WlBuf::new();
+        p.u32(self.time_ms());
+        p.u32(u32::from(evdev));
+        p.u32(u32::from(down));
+        self.conn.send(kid, ZWP_VKBD_KEY, &p.bytes)?;
+        if down {
+            self.keys.insert(evdev);
+        } else {
+            self.keys.remove(&evdev);
+        }
+        let mut mods_changed = false;
+        if let Some(bit) = Self::modifier_bit(evdev) {
+            let next = if down {
+                self.mods_depressed | bit
+            } else {
+                self.mods_depressed & !bit
+            };
+            if next != self.mods_depressed {
+                self.mods_depressed = next;
+                mods_changed = true;
+            }
+        } else if evdev == 58 && down {
+            // CapsLock toggle
+            self.mods_locked ^= 1 << 1;
+            mods_changed = true;
+        }
+        if mods_changed {
+            let mut mp = WlBuf::new();
+            mp.u32(self.mods_depressed);
+            mp.u32(0);
+            mp.u32(self.mods_locked);
+            mp.u32(0);
+            self.conn.send(kid, ZWP_VKBD_MODIFIERS, &mp.bytes)?;
+        }
+        Ok(())
+    }
+
+    fn release_all(&mut self) {
+        let now = self.time_ms();
+        if let Some(kid) = self.keyboard_id {
+            let keys: Vec<u16> = self.keys.drain().collect();
+            for code in keys {
+                let mut p = WlBuf::new();
+                p.u32(now);
+                p.u32(u32::from(code));
+                p.u32(0);
+                let _ = self.conn.send(kid, ZWP_VKBD_KEY, &p.bytes);
+            }
+            if self.mods_depressed != 0 {
+                self.mods_depressed = 0;
+                let mut mp = WlBuf::new();
+                mp.u32(0);
+                mp.u32(0);
+                mp.u32(self.mods_locked);
+                mp.u32(0);
+                let _ = self.conn.send(kid, ZWP_VKBD_MODIFIERS, &mp.bytes);
+            }
+        }
+        if let Some(pid) = self.pointer_id {
+            let buttons: Vec<u32> = self.buttons.drain().collect();
+            for b in buttons {
+                let mut p = WlBuf::new();
+                p.u32(now);
+                p.u32(b);
+                p.u32(0);
+                let _ = self.conn.send(pid, WLR_VPTR_BUTTON, &p.bytes);
+                let _ = self.conn.send(pid, WLR_VPTR_FRAME, &[]);
+            }
+        }
+    }
+}
+
+impl Drop for WlrVirtualInput {
+    fn drop(&mut self) {
+        self.release_all();
+        if let Some(pid) = self.pointer_id {
+            let _ = self.conn.send(pid, WLR_VPTR_DESTROY, &[]);
+        }
+        if let Some(kid) = self.keyboard_id {
+            let _ = self.conn.send(kid, ZWP_VKBD_DESTROY, &[]);
+        }
+    }
+}
+
+/// Wayland remote input sink combining KWin `org_kde_kwin_fake_input`, wlroots virtual
+/// pointer/keyboard (`zwlr_virtual_pointer_manager_v1` + `zwp_virtual_keyboard_manager_v1`),
+/// and kernel `/dev/uinput` (works on GNOME/Mutter, lock screens, and as universal fallback).
 pub struct WaylandInputSink {
     fake_input: Option<KwinFakeInput>,
+    wlr_input: Option<WlrVirtualInput>,
     uinput: Option<crate::uinput::UinputSink>,
     coords: WaylandCoordinateMap,
     screen_locked: bool,
@@ -1604,20 +2655,34 @@ impl WaylandInputSink {
             }
             Err(_) => None,
         };
+        let wlr_input = if fake_input.is_none() {
+            match WlrVirtualInput::open() {
+                Ok(wi) => {
+                    eprintln!("Wayland virtual pointer/keyboard input backend active");
+                    Some(wi)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         let uinput = match crate::uinput::UinputSink::open() {
             Ok(u) => {
                 eprintln!("Kernel /dev/uinput Wayland input backend active");
                 Some(u)
             }
             Err(e) => {
-                if fake_input.is_none() {
-                    bail!("no Wayland input backend available (/dev/uinput: {e:#})");
+                if fake_input.is_none() && wlr_input.is_none() {
+                    bail!(
+                        "no Wayland input backend available (compositor lacks KWin fake-input and wlroots virtual input, and /dev/uinput failed: {e:#}; grant uinput access via the 'input' group or udev rule)"
+                    );
                 }
                 None
             }
         };
         Ok(Self {
             fake_input,
+            wlr_input,
             uinput,
             coords,
             screen_locked: false,
@@ -1638,6 +2703,9 @@ impl WaylandInputSink {
         if next_locked != self.screen_locked {
             if let Some(fi) = &mut self.fake_input {
                 fi.release_all();
+            }
+            if let Some(wi) = &mut self.wlr_input {
+                wi.release_all();
             }
             if let Some(u) = &mut self.uinput {
                 u.release_all();
@@ -1674,6 +2742,9 @@ impl WaylandInputSink {
             if let Some(fi) = &mut self.fake_input {
                 fi.release_all();
             }
+            if let Some(wi) = &mut self.wlr_input {
+                wi.release_all();
+            }
             if let Some(u) = &mut self.uinput {
                 u.release_all();
             }
@@ -1701,7 +2772,7 @@ impl WaylandInputSink {
         }
 
         // Prefer KWin fake_input on unlocked KWin desktops for exact logical coordinates and
-        // native keysym fallback; use /dev/uinput on lock screens or non-KWin compositors.
+        // native keysym fallback; use /dev/uinput on lock screens.
         let use_fake_input = self.fake_input.is_some() && (!self.screen_locked || self.uinput.is_none());
         if use_fake_input {
             let mut failed = false;
@@ -1738,6 +2809,57 @@ impl WaylandInputSink {
         }
 
         let ws = self.coords.workspace;
+        let use_wlr_input = self.wlr_input.is_some() && (!self.screen_locked || self.uinput.is_none());
+        if use_wlr_input {
+            let mut failed = false;
+            let mut handled = false;
+            match input {
+                Input::Motion { x, y, .. } => {
+                    if self.wlr_input.as_ref().is_some_and(|w| w.pointer_id.is_some()) {
+                        let (lx, ly) = self.map_to_logical(source.unwrap(), *x, *y);
+                        let rel_x = (lx - ws.x).round().max(0.0) as u32;
+                        let rel_y = (ly - ws.y).round().max(0.0) as u32;
+                        let ws_w = ws.width.round().max(1.0) as u32;
+                        let ws_h = ws.height.round().max(1.0) as u32;
+                        handled = true;
+                        if let Some(wi) = &mut self.wlr_input
+                            && wi.move_abs(rel_x, rel_y, ws_w, ws_h).is_err()
+                        {
+                            failed = true;
+                        }
+                    }
+                }
+                Input::Button { button, down, .. } if (1..=9).contains(button) => {
+                    if self.wlr_input.as_ref().is_some_and(|w| w.pointer_id.is_some()) {
+                        handled = true;
+                        if let Some(wi) = &mut self.wlr_input
+                            && wi.button(*button, *down).is_err()
+                        {
+                            failed = true;
+                        }
+                    }
+                }
+                Input::Key { keysym, down, .. } => {
+                    if self.wlr_input.as_ref().is_some_and(|w| w.keyboard_id.is_some()) {
+                        handled = true;
+                        if let Some(wi) = &mut self.wlr_input
+                            && wi.key(*keysym, *down).is_err()
+                        {
+                            failed = true;
+                        }
+                    }
+                }
+                _ => (),
+            }
+            if handled && !failed {
+                return;
+            }
+            if failed {
+                eprintln!("Wayland virtual input failed; falling back to /dev/uinput");
+                self.wlr_input = None;
+            }
+        }
+
         match input {
             Input::Motion { x, y, .. } => {
                 let (lx, ly) = self.map_to_logical(source.unwrap(), *x, *y);
@@ -2605,6 +3727,24 @@ impl Drop for KwinStreamHandle {
     }
 }
 
+struct PortalSessionHandle {
+    conn: Connection,
+    session_path: OwnedObjectPath,
+}
+
+impl Drop for PortalSessionHandle {
+    fn drop(&mut self) {
+        if let Ok(proxy) = Proxy::new(
+            &self.conn,
+            "org.freedesktop.portal.Desktop",
+            self.session_path.as_str(),
+            "org.freedesktop.portal.Session",
+        ) {
+            let _: std::result::Result<(), _> = proxy.call("Close", &());
+        }
+    }
+}
+
 enum PipeWireSource {
     Kwin {
         handle: KwinStreamHandle,
@@ -2612,6 +3752,7 @@ enum PipeWireSource {
         object_serial: Option<u64>,
     },
     Portal {
+        _session: PortalSessionHandle,
         pw_fd: OwnedFd,
         node_id: u32,
     },
@@ -2684,7 +3825,11 @@ fn negotiate_kwin_screencast(target: &CaptureTarget) -> Result<PipeWireSource> {
             conn.send(sc_id, ZKDE_SCREENCAST_STREAM_WINDOW, &p.bytes)?;
             sid
         }
-        CaptureTarget::Portal => bail!("unexpected Portal target in KWin screencast"),
+        CaptureTarget::WlrOutput { .. }
+        | CaptureTarget::WlrLayout
+        | CaptureTarget::Portal { .. } => {
+            bail!("unexpected non-KWin target in KWin screencast")
+        }
     };
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -2733,33 +3878,55 @@ fn negotiate_kwin_screencast(target: &CaptureTarget) -> Result<PipeWireSource> {
     })
 }
 
-fn portal_restore_token_path() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir).join("iroh-view/portal-restore-token"));
-    }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(home).join(".local/state/iroh-view/portal-restore-token"))
+fn sanitize_token_key(key: &str) -> String {
+    let s: String = key
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                b as char
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if s.is_empty() { "default".into() } else { s }
 }
 
-fn load_portal_restore_token() -> Option<String> {
-    let path = portal_restore_token_path()?;
+fn portal_restore_token_path(key: &str) -> Option<PathBuf> {
+    let fname = format!("portal-restore-{}", sanitize_token_key(key));
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("iroh-view").join(fname));
+    }
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(home).join(".local/state/iroh-view").join(fname))
+}
+
+fn load_portal_restore_token(key: &str) -> Option<String> {
+    let path = portal_restore_token_path(key)?;
     std::fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
 
-fn save_portal_restore_token(token: &str) {
+fn save_portal_restore_token(key: &str, token: &str) {
     if token.is_empty() {
         return;
     }
-    let Some(path) = portal_restore_token_path() else {
+    let Some(path) = portal_restore_token_path(key) else {
         return;
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(path, token);
+}
+
+fn clear_portal_restore_token(key: &str) {
+    if let Some(path) = portal_restore_token_path(key) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn portal_request<'a>(
@@ -2798,7 +3965,12 @@ fn portal_request<'a>(
     Ok(results)
 }
 
-fn negotiate_screencast_portal() -> Result<PipeWireSource> {
+fn negotiate_screencast_portal_once(
+    source_kind: &str,
+    key: &str,
+    use_restore_token: bool,
+    attempt: u32,
+) -> Result<PipeWireSource> {
     let conn = Connection::session().context("connect to session D-Bus for Wayland portal")?;
     let proxy = Proxy::new(
         &conn,
@@ -2806,15 +3978,20 @@ fn negotiate_screencast_portal() -> Result<PipeWireSource> {
         "/org/freedesktop/portal/desktop",
         "org.freedesktop.portal.ScreenCast",
     )?;
+    let avail_types: u32 = proxy.get_property("AvailableSourceTypes").unwrap_or(1);
+    let avail_cursors: u32 = proxy.get_property("AvailableCursorModes").unwrap_or(2);
+    let portal_version: u32 = proxy.get_property("version").unwrap_or(1);
+
     let pid = std::process::id();
+    let tag = format!("{pid}_{attempt}");
     let mut create_opts = HashMap::new();
-    let sess_token = format!("iroh_view_sess_{pid}");
+    let sess_token = format!("iroh_view_sess_{tag}");
     create_opts.insert("session_handle_token", Value::from(sess_token.as_str()));
     let created = portal_request(
         &conn,
         &proxy,
         "CreateSession",
-        &format!("iroh_view_create_{pid}"),
+        &format!("iroh_view_create_{tag}"),
         create_opts,
         None,
     )?;
@@ -2825,19 +4002,34 @@ fn negotiate_screencast_portal() -> Result<PipeWireSource> {
         .try_into()?;
     let session_path = OwnedObjectPath::try_from(session_str)?;
 
-    let saved_token = load_portal_restore_token();
+    let desired_types = match source_kind {
+        "window" if (avail_types & 2) != 0 => 2u32,
+        "screen" | "layout" if (avail_types & 1) != 0 => 1u32,
+        _ => (avail_types & 3).max(1),
+    };
+    let saved_token = if use_restore_token && portal_version >= 4 {
+        load_portal_restore_token(key)
+    } else {
+        None
+    };
     let mut sel_opts = HashMap::new();
-    sel_opts.insert("types", Value::from(3u32)); // MONITOR | WINDOW
-    sel_opts.insert("cursor_mode", Value::from(2u32)); // EMBEDDED
-    sel_opts.insert("persist_mode", Value::from(2u32));
-    if let Some(ref token) = saved_token {
-        sel_opts.insert("restore_token", Value::from(token.as_str()));
+    sel_opts.insert("types", Value::from(desired_types));
+    if (avail_cursors & 2) != 0 {
+        sel_opts.insert("cursor_mode", Value::from(2u32)); // EMBEDDED
+    } else if (avail_cursors & 1) != 0 {
+        sel_opts.insert("cursor_mode", Value::from(1u32)); // HIDDEN
+    }
+    if portal_version >= 4 {
+        sel_opts.insert("persist_mode", Value::from(2u32));
+        if let Some(ref token) = saved_token {
+            sel_opts.insert("restore_token", Value::from(token.as_str()));
+        }
     }
     portal_request(
         &conn,
         &proxy,
         "SelectSources",
-        &format!("iroh_view_select_{pid}"),
+        &format!("iroh_view_select_{tag}"),
         sel_opts,
         Some(&session_path),
     )?;
@@ -2848,7 +4040,7 @@ fn negotiate_screencast_portal() -> Result<PipeWireSource> {
         .as_str()
         .trim_start_matches(':')
         .replace('.', "_");
-    let start_token = format!("iroh_view_start_{pid}");
+    let start_token = format!("iroh_view_start_{tag}");
     let req_path = format!("/org/freedesktop/portal/desktop/request/{unique}/{start_token}");
     let req_proxy = Proxy::new(
         &conn,
@@ -2868,7 +4060,7 @@ fn negotiate_screencast_portal() -> Result<PipeWireSource> {
     if let Some(val) = started.get("restore_token")
         && let Ok(token) = val.try_clone().and_then(String::try_from)
     {
-        save_portal_restore_token(&token);
+        save_portal_restore_token(key, &token);
     }
     let streams: Vec<(u32, HashMap<String, OwnedValue>)> = started
         .get("streams")
@@ -2883,9 +4075,25 @@ fn negotiate_screencast_portal() -> Result<PipeWireSource> {
     let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
     let fd: zbus::zvariant::OwnedFd = proxy.call("OpenPipeWireRemote", &(&session_path, empty_opts))?;
     Ok(PipeWireSource::Portal {
+        _session: PortalSessionHandle { conn, session_path },
         pw_fd: OwnedFd::from(fd),
         node_id,
     })
+}
+
+fn negotiate_screencast_portal(source_kind: &str, key: &str) -> Result<PipeWireSource> {
+    let had_token = load_portal_restore_token(key).is_some();
+    match negotiate_screencast_portal_once(source_kind, key, true, 1) {
+        Ok(src) => Ok(src),
+        Err(first_err) if had_token => {
+            eprintln!(
+                "Portal restore token failed ({first_err:#}); clearing cached token and retrying"
+            );
+            clear_portal_restore_token(key);
+            negotiate_screencast_portal_once(source_kind, key, false, 2)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 enum CachedFrame {
@@ -2933,6 +4141,7 @@ pub struct PipeWireCapture {
     _hook: Box<SpaHook>,
     _events: Box<PwStreamEvents>,
     kwin_handle: Option<KwinStreamHandle>,
+    portal_session: Option<PortalSessionHandle>,
     state: Arc<StreamState>,
     last_frame: Option<CachedFrame>,
     fps: u32,
@@ -2950,33 +4159,36 @@ impl PipeWireCapture {
             && let Ok(sources) = display.select(&Selection::Layout)
             && let Some(first) = sources.first()
         {
-            let target = display.capture_target_for(first);
+            let target = display.capture_target_for(first, true);
             return Self::open_target(target, fps, true);
         }
-        Self::open_target(CaptureTarget::Portal, fps, true)
-    }
-
-    pub fn open_for_source(
-        display: &WaylandDisplay,
-        source: &Source,
-        fps: u32,
-        allow_dmabuf: bool,
-    ) -> Result<Self> {
-        let target = display.capture_target_for(source);
-        Self::open_target(target, fps, allow_dmabuf)
+        Self::open_target(
+            CaptureTarget::Portal {
+                source_kind: "layout".into(),
+                key: "layout".into(),
+            },
+            fps,
+            true,
+        )
     }
 
     pub fn open_target(target: CaptureTarget, fps: u32, allow_dmabuf: bool) -> Result<Self> {
         let lib = pw()?;
         let source = match target {
-            CaptureTarget::Portal => negotiate_screencast_portal()?,
+            CaptureTarget::Portal { source_kind, key } => {
+                negotiate_screencast_portal(&source_kind, &key)?
+            }
+            CaptureTarget::WlrOutput { name } => {
+                negotiate_screencast_portal("screen", &format!("screen-{name}"))?
+            }
+            CaptureTarget::WlrLayout => negotiate_screencast_portal("layout", "layout")?,
             other => match negotiate_kwin_screencast(&other) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!(
                         "KWin screencast unavailable ({e:#}); falling back to XDG ScreenCast portal"
                     );
-                    negotiate_screencast_portal()?
+                    negotiate_screencast_portal("layout", "layout")?
                 }
             },
         };
@@ -3006,7 +4218,7 @@ impl PipeWireCapture {
                 bail!("pw_context_new failed");
             }
 
-            let (core, kwin_handle, target_id, target_serial) = match source {
+            let (core, kwin_handle, portal_session, target_id, target_serial) = match source {
                 PipeWireSource::Kwin {
                     handle,
                     node_id,
@@ -3019,9 +4231,13 @@ impl PipeWireCapture {
                         (lib.thread_loop_destroy)(thread_loop);
                         bail!("pw_context_connect failed");
                     }
-                    (core, Some(handle), node_id, object_serial)
+                    (core, Some(handle), None, node_id, object_serial)
                 }
-                PipeWireSource::Portal { pw_fd, node_id } => {
+                PipeWireSource::Portal {
+                    _session,
+                    pw_fd,
+                    node_id,
+                } => {
                     let raw_fd = pw_fd.into_raw_fd();
                     let core = (lib.context_connect_fd)(context, raw_fd, ptr::null_mut(), 0);
                     if core.is_null() {
@@ -3031,7 +4247,7 @@ impl PipeWireCapture {
                         (lib.thread_loop_destroy)(thread_loop);
                         bail!("pw_context_connect_fd failed");
                     }
-                    (core, None, node_id, None)
+                    (core, None, Some(_session), node_id, None)
                 }
             };
 
@@ -3127,6 +4343,7 @@ impl PipeWireCapture {
                 _hook: hook,
                 _events: events,
                 kwin_handle,
+                portal_session,
                 state,
                 last_frame: None,
                 fps,
@@ -3281,8 +4498,600 @@ impl Drop for PipeWireCapture {
                 (lib.thread_loop_destroy)(self.thread_loop);
             }
         }
-        // Drop KWin screencast handle after PipeWire stream teardown.
+        // Drop KWin screencast handle and portal session after PipeWire stream teardown.
         drop(self.kwin_handle.take());
+        drop(self.portal_session.take());
+    }
+}
+
+// ============================================================================
+// Zero-prompt wlroots Screencopy Capture (Sway, Hyprland, River, LabWC, Wayfire)
+// ============================================================================
+
+struct WlrShmBuffer {
+    pool_id: u32,
+    buffer_id: u32,
+    _fd: OwnedFd,
+    ptr: *mut u8,
+    size: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+}
+
+unsafe impl Send for WlrShmBuffer {}
+
+impl Drop for WlrShmBuffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.size > 0 {
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.size);
+            }
+        }
+    }
+}
+
+struct WlrOutputCapture {
+    wl_output_id: u32,
+    offset_x: u32,
+    offset_y: u32,
+    shm: Option<WlrShmBuffer>,
+    pending_frame: Option<u32>,
+    pending_flags: u32,
+    has_copied_once: bool,
+}
+
+/// Native Wayland `zwlr_screencopy_manager_v1` SHM capture with `copy_with_damage`
+/// (works headlessly over SSH with zero portal prompt on Sway, Hyprland, River, LabWC, Wayfire).
+pub struct WlrScreencopyCapture {
+    conn: WlConn,
+    shm_id: u32,
+    mgr_id: u32,
+    mgr_version: u32,
+    outputs: Vec<WlrOutputCapture>,
+    width: u32,
+    height: u32,
+    canvas: Video,
+    damaged: bool,
+}
+
+unsafe impl Send for WlrScreencopyCapture {}
+
+impl WlrScreencopyCapture {
+    pub fn open_output(output_name: Option<&str>) -> Result<Self> {
+        let mut conn = WlConn::connect()?;
+        let shm_g = conn
+            .find_global("wl_shm")
+            .cloned()
+            .context("compositor missing wl_shm")?;
+        let mgr_g = conn
+            .find_global("zwlr_screencopy_manager_v1")
+            .cloned()
+            .context("compositor missing zwlr_screencopy_manager_v1")?;
+        let snap = query_wayland_snapshot(&mut conn)?;
+        ensure!(!snap.outputs.is_empty(), "no Wayland outputs found");
+
+        let selected: Vec<WaylandOutput> = if let Some(name) = output_name {
+            let found = snap
+                .outputs
+                .iter()
+                .find(|o| o.name == name)
+                .or_else(|| snap.outputs.iter().find(|o| o.primary))
+                .or_else(|| snap.outputs.first())
+                .cloned()
+                .context("Wayland output not found")?;
+            vec![found]
+        } else {
+            snap.outputs.clone()
+        };
+
+        let shm_id = conn.bind(shm_g.name, &shm_g.interface, shm_g.version.min(1))?;
+        let mgr_version = mgr_g.version.min(3);
+        let mgr_id = conn.bind(mgr_g.name, &mgr_g.interface, mgr_version)?;
+
+        let min_lx = selected.iter().map(|o| o.logical_x).min().unwrap_or(0);
+        let min_ly = selected.iter().map(|o| o.logical_y).min().unwrap_or(0);
+        let max_scale = selected
+            .iter()
+            .map(|o| o.scale_x().max(o.scale_y()))
+            .fold(1.0f64, f64::max);
+
+        let mut outputs = Vec::with_capacity(selected.len());
+        let mut canvas_w = 0u32;
+        let mut canvas_h = 0u32;
+        for out in &selected {
+            let g = conn
+                .globals
+                .iter()
+                .find(|g| g.interface == "wl_output" && g.name == out.global_name)
+                .cloned()
+                .context("wl_output global disappeared")?;
+            let wl_output_id = conn.bind(g.name, &g.interface, g.version.min(4))?;
+            let (ox, oy) = if selected.len() == 1 {
+                (0, 0)
+            } else {
+                (
+                    ((f64::from(out.logical_x - min_lx) * max_scale).round().max(0.0)) as u32,
+                    ((f64::from(out.logical_y - min_ly) * max_scale).round().max(0.0)) as u32,
+                )
+            };
+            canvas_w = canvas_w.max(ox + out.physical_width);
+            canvas_h = canvas_h.max(oy + out.physical_height);
+            outputs.push(WlrOutputCapture {
+                wl_output_id,
+                offset_x: ox,
+                offset_y: oy,
+                shm: None,
+                pending_frame: None,
+                pending_flags: 0,
+                has_copied_once: false,
+            });
+        }
+        let width = (canvas_w & !1).max(2);
+        let height = (canvas_h & !1).max(2);
+        let canvas = Video::new(Pixel::BGRA, width, height);
+
+        let mut cap = Self {
+            conn,
+            shm_id,
+            mgr_id,
+            mgr_version,
+            outputs,
+            width,
+            height,
+            canvas,
+            damaged: true,
+        };
+        // Perform one synchronous capture immediately so dimensions match actual compositor buffers.
+        cap.capture_all_blocking()?;
+        Ok(cap)
+    }
+
+    fn ensure_shm(
+        conn: &mut WlConn,
+        shm_id: u32,
+        slot: &mut Option<WlrShmBuffer>,
+        format: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+    ) -> Result<()> {
+        if let Some(buf) = slot.as_ref()
+            && buf.format == format
+            && buf.width == width
+            && buf.height == height
+            && buf.stride == stride
+        {
+            return Ok(());
+        }
+        if let Some(old) = slot.take() {
+            let _ = conn.send(old.buffer_id, WL_BUFFER_DESTROY, &[]);
+            let _ = conn.send(old.pool_id, WL_SHM_POOL_DESTROY, &[]);
+        }
+        let size = (stride as usize)
+            .checked_mul(height as usize)
+            .context("screencopy buffer size overflow")?;
+        ensure!(size > 0 && size <= 256 * 1024 * 1024, "invalid screencopy size");
+        let fd = create_memfd(c"iroh-view-sc", size)?;
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        ensure!(ptr != libc::MAP_FAILED, "mmap screencopy shm failed");
+        let pool_id = conn.alloc_id();
+        let mut pp = WlBuf::new();
+        pp.u32(pool_id);
+        pp.i32(size as i32);
+        conn.send_with_fd(shm_id, WL_SHM_CREATE_POOL, &pp.bytes, fd.as_raw_fd())?;
+
+        let buffer_id = conn.alloc_id();
+        let mut bp = WlBuf::new();
+        bp.u32(buffer_id);
+        bp.i32(0); // offset
+        bp.i32(width as i32);
+        bp.i32(height as i32);
+        bp.i32(stride as i32);
+        bp.u32(format);
+        conn.send(pool_id, WL_SHM_POOL_CREATE_BUFFER, &bp.bytes)?;
+
+        *slot = Some(WlrShmBuffer {
+            pool_id,
+            buffer_id,
+            _fd: fd,
+            ptr: ptr.cast(),
+            size,
+            width,
+            height,
+            stride,
+            format,
+        });
+        Ok(())
+    }
+
+    fn blit_output(&mut self, idx: usize) {
+        let out = &self.outputs[idx];
+        let Some(shm) = out.shm.as_ref() else { return };
+        let y_invert = (out.pending_flags & WLR_SCREENCOPY_FLAG_Y_INVERT) != 0;
+        let swap_rb = matches!(
+            shm.format,
+            WL_SHM_FORMAT_ABGR8888 | WL_SHM_FORMAT_XBGR8888
+        );
+        let src = unsafe { std::slice::from_raw_parts(shm.ptr, shm.size) };
+        let dst_stride = self.canvas.stride(0);
+        let dst = self.canvas.data_mut(0);
+        let copy_w = shm.width.min(self.width.saturating_sub(out.offset_x)) as usize;
+        let copy_h = shm.height.min(self.height.saturating_sub(out.offset_y)) as usize;
+        let row_bytes = copy_w * 4;
+        for y in 0..copy_h {
+            let sy = if y_invert {
+                shm.height as usize - 1 - y
+            } else {
+                y
+            };
+            let s_off = sy * shm.stride as usize;
+            let d_off = (out.offset_y as usize + y) * dst_stride + out.offset_x as usize * 4;
+            if s_off + row_bytes > src.len() || d_off + row_bytes > dst.len() {
+                continue;
+            }
+            let srow = &src[s_off..s_off + row_bytes];
+            let drow = &mut dst[d_off..d_off + row_bytes];
+            if swap_rb {
+                for (sp, dp) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
+                    dp[0] = sp[2];
+                    dp[1] = sp[1];
+                    dp[2] = sp[0];
+                    dp[3] = 255;
+                }
+            } else {
+                drow.copy_from_slice(srow);
+            }
+        }
+    }
+
+    fn start_capture_for(&mut self, idx: usize, with_damage: bool) -> Result<()> {
+        let wl_output_id = self.outputs[idx].wl_output_id;
+        let fid = self.conn.alloc_id();
+        let mut p = WlBuf::new();
+        p.u32(fid);
+        p.i32(1); // overlay_cursor = 1
+        p.u32(wl_output_id);
+        self.conn
+            .send(self.mgr_id, WLR_SCREENCOPY_MGR_CAPTURE_OUTPUT, &p.bytes)?;
+
+        // Wait for buffer info (+ buffer_done on v3).
+        let mut chosen: Option<(u32, u32, u32, u32)> = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let (obj, op, body) = self.conn.read_event()?;
+            if obj == WL_DISPLAY_ID && op == WL_DISPLAY_EVENT_ERROR {
+                let mut r = WlReader::new(&body);
+                let err_obj = r.u32().unwrap_or(0);
+                let code = r.u32().unwrap_or(0);
+                let msg = r.string().unwrap_or_default();
+                bail!("wlr-screencopy protocol error on {err_obj} ({code}): {msg}");
+            }
+            if obj != fid {
+                continue;
+            }
+            let mut r = WlReader::new(&body);
+            match op {
+                WLR_SCREENCOPY_EVENT_BUFFER => {
+                    if let (Some(fmt), Some(w), Some(h), Some(stride)) =
+                        (r.u32(), r.u32(), r.u32(), r.u32())
+                    {
+                        let supported = matches!(
+                            fmt,
+                            WL_SHM_FORMAT_ARGB8888
+                                | WL_SHM_FORMAT_XRGB8888
+                                | WL_SHM_FORMAT_ABGR8888
+                                | WL_SHM_FORMAT_XBGR8888
+                        );
+                        if supported || chosen.is_none() {
+                            chosen = Some((fmt, w, h, stride));
+                        }
+                        if self.mgr_version < 3 {
+                            break;
+                        }
+                    }
+                }
+                WLR_SCREENCOPY_EVENT_BUFFER_DONE => break,
+                WLR_SCREENCOPY_EVENT_FAILED => {
+                    let _ = self.conn.send(fid, WLR_SCREENCOPY_FRAME_DESTROY, &[]);
+                    bail!("wlr-screencopy frame failed");
+                }
+                _ => (),
+            }
+        }
+        let (fmt, w, h, stride) =
+            chosen.context("timed out waiting for wlr-screencopy buffer parameters")?;
+        // Adjust single-output canvas dimensions if compositor buffer size differs from wl_output mode.
+        if self.outputs.len() == 1 {
+            let ew = (w & !1).max(2);
+            let eh = (h & !1).max(2);
+            if ew != self.width || eh != self.height {
+                self.width = ew;
+                self.height = eh;
+                self.canvas = Video::new(Pixel::BGRA, ew, eh);
+            }
+        }
+        Self::ensure_shm(
+            &mut self.conn,
+            self.shm_id,
+            &mut self.outputs[idx].shm,
+            fmt,
+            w,
+            h,
+            stride,
+        )?;
+        let buf_id = self.outputs[idx].shm.as_ref().unwrap().buffer_id;
+        let mut cp = WlBuf::new();
+        cp.u32(buf_id);
+        let opcode = if with_damage && self.mgr_version >= 2 && self.outputs[idx].has_copied_once {
+            WLR_SCREENCOPY_FRAME_COPY_WITH_DAMAGE
+        } else {
+            WLR_SCREENCOPY_FRAME_COPY
+        };
+        self.conn.send(fid, opcode, &cp.bytes)?;
+        self.outputs[idx].pending_frame = Some(fid);
+        self.outputs[idx].pending_flags = 0;
+        Ok(())
+    }
+
+    fn capture_all_blocking(&mut self) -> Result<()> {
+        for i in 0..self.outputs.len() {
+            self.start_capture_for(i, false)?;
+            let fid = self.outputs[i].pending_frame.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let (obj, op, body) = self.conn.read_event()?;
+                if obj != fid {
+                    continue;
+                }
+                match op {
+                    WLR_SCREENCOPY_EVENT_FLAGS => {
+                        let mut r = WlReader::new(&body);
+                        self.outputs[i].pending_flags = r.u32().unwrap_or(0);
+                    }
+                    WLR_SCREENCOPY_EVENT_READY => {
+                        let _ = self.conn.send(fid, WLR_SCREENCOPY_FRAME_DESTROY, &[]);
+                        self.outputs[i].pending_frame = None;
+                        self.outputs[i].has_copied_once = true;
+                        self.blit_output(i);
+                        self.damaged = true;
+                        break;
+                    }
+                    WLR_SCREENCOPY_EVENT_FAILED => {
+                        let _ = self.conn.send(fid, WLR_SCREENCOPY_FRAME_DESTROY, &[]);
+                        self.outputs[i].pending_frame = None;
+                        bail!("wlr-screencopy capture failed");
+                    }
+                    _ => (),
+                }
+            }
+            ensure!(
+                self.outputs[i].pending_frame.is_none(),
+                "timed out waiting for wlr-screencopy frame ready"
+            );
+        }
+        // Pre-arm copy_with_damage on single-output captures for zero-polling damage detection.
+        if self.outputs.len() == 1 && self.mgr_version >= 2 {
+            let _ = self.start_capture_for(0, true);
+        }
+        Ok(())
+    }
+
+    fn poll_pending_damage(&mut self, timeout_ms: i32) -> Result<bool> {
+        if self.outputs.len() != 1 {
+            return Ok(true);
+        }
+        let Some(fid) = self.outputs[0].pending_frame else {
+            return Ok(true);
+        };
+        if timeout_ms > 0 && !self.conn.wait_readable(timeout_ms)? {
+            return Ok(false);
+        }
+        while let Some((obj, op, body)) = self.conn.try_read_event()? {
+            if obj == WL_DISPLAY_ID && op == WL_DISPLAY_EVENT_ERROR {
+                let mut r = WlReader::new(&body);
+                let err_obj = r.u32().unwrap_or(0);
+                let code = r.u32().unwrap_or(0);
+                let msg = r.string().unwrap_or_default();
+                bail!("wlr-screencopy error on {err_obj} ({code}): {msg}");
+            }
+            if obj != fid {
+                continue;
+            }
+            match op {
+                WLR_SCREENCOPY_EVENT_FLAGS => {
+                    let mut r = WlReader::new(&body);
+                    self.outputs[0].pending_flags = r.u32().unwrap_or(0);
+                }
+                WLR_SCREENCOPY_EVENT_READY => {
+                    let _ = self.conn.send(fid, WLR_SCREENCOPY_FRAME_DESTROY, &[]);
+                    self.outputs[0].pending_frame = None;
+                    self.outputs[0].has_copied_once = true;
+                    self.blit_output(0);
+                    self.damaged = true;
+                    let _ = self.start_capture_for(0, true);
+                    return Ok(true);
+                }
+                WLR_SCREENCOPY_EVENT_FAILED => {
+                    let _ = self.conn.send(fid, WLR_SCREENCOPY_FRAME_DESTROY, &[]);
+                    self.outputs[0].pending_frame = None;
+                    bail!("wlr-screencopy frame failed");
+                }
+                _ => (),
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn name(&self) -> &'static str {
+        "Wayland wlr-screencopy"
+    }
+
+    pub fn take_damage(&mut self) -> Option<bool> {
+        if self.damaged {
+            self.damaged = false;
+            return Some(true);
+        }
+        if self.outputs.len() == 1 && self.outputs[0].pending_frame.is_some() {
+            if self.poll_pending_damage(0).unwrap_or(false) {
+                self.damaged = false;
+                return Some(true);
+            }
+            return Some(false);
+        }
+        Some(true)
+    }
+
+    pub fn frame(&mut self) -> Result<CapturedFrame> {
+        if self.outputs.len() == 1 {
+            if self.outputs[0].pending_frame.is_some() {
+                let _ = self.poll_pending_damage(16)?;
+            } else {
+                self.capture_all_blocking()?;
+            }
+        } else {
+            self.capture_all_blocking()?;
+        }
+        self.damaged = false;
+        let mut out = Video::new(Pixel::BGRA, self.width, self.height);
+        let dst_stride = out.stride(0);
+        let src_stride = self.canvas.stride(0);
+        let row_bytes = self.width as usize * 4;
+        for y in 0..self.height as usize {
+            let s = &self.canvas.data(0)[y * src_stride..y * src_stride + row_bytes];
+            let d = &mut out.data_mut(0)[y * dst_stride..y * dst_stride + row_bytes];
+            d.copy_from_slice(s);
+        }
+        Ok(CapturedFrame::Cpu(out))
+    }
+}
+
+impl Drop for WlrScreencopyCapture {
+    fn drop(&mut self) {
+        for out in &mut self.outputs {
+            if let Some(fid) = out.pending_frame.take() {
+                let _ = self.conn.send(fid, WLR_SCREENCOPY_FRAME_DESTROY, &[]);
+            }
+            if let Some(shm) = out.shm.take() {
+                let _ = self.conn.send(shm.buffer_id, WL_BUFFER_DESTROY, &[]);
+                let _ = self.conn.send(shm.pool_id, WL_SHM_POOL_DESTROY, &[]);
+            }
+        }
+        let _ = self.conn.send(self.mgr_id, WLR_SCREENCOPY_MGR_DESTROY, &[]);
+    }
+}
+
+/// Unified Wayland capture backend:
+/// - KWin: `zkde_screencast_unstable_v1` → PipeWire DMA-BUF (zero-copy, zero prompt)
+/// - wlroots (Sway, Hyprland, River, LabWC, Wayfire): `zwlr_screencopy_manager_v1` (zero prompt over SSH)
+/// - GNOME/Mutter, Niri, COSMIC, or window/forced PipeWire: `org.freedesktop.portal.ScreenCast` → PipeWire DMA-BUF/MemFd
+pub enum WaylandCapture {
+    PipeWire(PipeWireCapture),
+    WlrScreencopy(WlrScreencopyCapture),
+}
+
+impl WaylandCapture {
+    pub fn open_for_source(
+        display: &WaylandDisplay,
+        source: &Source,
+        fps: u32,
+        allow_dmabuf: bool,
+        force_pipewire: bool,
+    ) -> Result<Self> {
+        let target = display.capture_target_for(source, force_pipewire);
+        match target {
+            CaptureTarget::WlrOutput { ref name } => {
+                match WlrScreencopyCapture::open_output(Some(name)) {
+                    Ok(cap) => Ok(Self::WlrScreencopy(cap)),
+                    Err(e) => {
+                        eprintln!(
+                            "wlr-screencopy unavailable ({e:#}); falling back to XDG ScreenCast portal"
+                        );
+                        Ok(Self::PipeWire(PipeWireCapture::open_target(
+                            CaptureTarget::Portal {
+                                source_kind: "screen".into(),
+                                key: format!("screen-{name}"),
+                            },
+                            fps,
+                            allow_dmabuf,
+                        )?))
+                    }
+                }
+            }
+            CaptureTarget::WlrLayout => match WlrScreencopyCapture::open_output(None) {
+                Ok(cap) => Ok(Self::WlrScreencopy(cap)),
+                Err(e) => {
+                    eprintln!(
+                        "wlr-screencopy unavailable ({e:#}); falling back to XDG ScreenCast portal"
+                    );
+                    Ok(Self::PipeWire(PipeWireCapture::open_target(
+                        CaptureTarget::Portal {
+                            source_kind: "layout".into(),
+                            key: "layout".into(),
+                        },
+                        fps,
+                        allow_dmabuf,
+                    )?))
+                }
+            },
+            other => Ok(Self::PipeWire(PipeWireCapture::open_target(
+                other,
+                fps,
+                allow_dmabuf,
+            )?)),
+        }
+    }
+
+    pub fn open_portal(fps: u32) -> Result<Self> {
+        Ok(Self::PipeWire(PipeWireCapture::open(fps)?))
+    }
+
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::PipeWire(p) => p.dimensions(),
+            Self::WlrScreencopy(w) => Some(w.dimensions()),
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::PipeWire(p) => p.name(),
+            Self::WlrScreencopy(w) => w.name(),
+        }
+    }
+
+    pub fn take_damage(&mut self) -> Option<bool> {
+        match self {
+            Self::PipeWire(p) => p.take_damage(),
+            Self::WlrScreencopy(w) => w.take_damage(),
+        }
+    }
+
+    pub fn disable_gpu(&mut self, error: &anyhow::Error) {
+        if let Self::PipeWire(p) = self {
+            p.disable_gpu(error);
+        }
+    }
+
+    pub fn frame(&mut self) -> Result<CapturedFrame> {
+        match self {
+            Self::PipeWire(p) => p.frame(),
+            Self::WlrScreencopy(w) => w.frame(),
+        }
     }
 }
 
@@ -3357,6 +5166,7 @@ mod tests {
     fn wayland_hidpi_coordinate_mapping_maps_physical_pixels_to_logical_output() {
         let sink = WaylandInputSink {
             fake_input: None,
+            wlr_input: None,
             uinput: None,
             coords: WaylandCoordinateMap {
                 workspace: LogicalRect {
@@ -3396,5 +5206,84 @@ mod tests {
         let (lxm, lym) = sink.map_to_logical(&src, 1920, 1080);
         assert!((lxm - (2048.0 + 1280.0)).abs() < 1e-6);
         assert!((lym - 720.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wayland_capture_target_selects_kwin_wlr_and_portal_properly() {
+        let out = WaylandOutput {
+            global_name: 1,
+            name: "DP-1".into(),
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            physical_width: 1920,
+            physical_height: 1080,
+            primary: true,
+        };
+        let screen_src = Source {
+            id: screen_id_from_name("DP-1"),
+            title: "DP-1".into(),
+            app: String::new(),
+            kind: "screen".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            parent: None,
+            primary: true,
+        };
+        // wlroots compositor (no KWin screencast, has wlr-screencopy)
+        let wlr_disp = WaylandDisplay {
+            display_name: "wayland:wayland-1".into(),
+            snapshot: Mutex::new(WaylandSnapshot {
+                outputs: vec![out.clone()],
+                windows: Vec::new(),
+                has_kwin_screencast: false,
+                has_wlr_screencopy: true,
+                workspace_logical: (0, 0, 1920, 1080),
+                layout_physical: (1920, 1080),
+            }),
+        };
+        assert!(matches!(
+            wlr_disp.capture_target_for(&screen_src, false),
+            CaptureTarget::WlrOutput { ref name } if name == "DP-1"
+        ));
+        assert!(matches!(
+            wlr_disp.capture_target_for(&screen_src, true),
+            CaptureTarget::Portal { ref source_kind, .. } if source_kind == "screen"
+        ));
+
+        // GNOME/Mutter or Niri (no KWin screencast, no wlr-screencopy -> Portal)
+        let gnome_disp = WaylandDisplay {
+            display_name: "wayland:wayland-0".into(),
+            snapshot: Mutex::new(WaylandSnapshot {
+                outputs: vec![out],
+                windows: Vec::new(),
+                has_kwin_screencast: false,
+                has_wlr_screencopy: false,
+                workspace_logical: (0, 0, 1920, 1080),
+                layout_physical: (1920, 1080),
+            }),
+        };
+        assert!(matches!(
+            gnome_disp.capture_target_for(&screen_src, false),
+            CaptureTarget::Portal { ref source_kind, .. } if source_kind == "screen"
+        ));
+
+        // Verify WlReader::array_u32 round-trip for zwlr_foreign_toplevel state arrays.
+        let mut buf = WlBuf::new();
+        buf.u32(8); // 2 u32 elements
+        buf.u32(WLR_TOPLEVEL_STATE_MAXIMIZED);
+        buf.u32(WLR_TOPLEVEL_STATE_ACTIVATED);
+        let mut r = WlReader::new(&buf.bytes);
+        assert_eq!(
+            r.array_u32(),
+            Some(vec![WLR_TOPLEVEL_STATE_MAXIMIZED, WLR_TOPLEVEL_STATE_ACTIVATED])
+        );
+
+        // Verify default XKB keymap generation works on Linux when libxkbcommon is installed.
+        let km = build_default_xkb_keymap().expect("build_default_xkb_keymap");
+        assert!(km.len() > 100 && km.ends_with(&[0]));
     }
 }

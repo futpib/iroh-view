@@ -2,17 +2,214 @@ use anyhow::{Result, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const ALPN: &[u8] = b"iroh-view/1";
-pub const VERSION: u32 = 1;
+pub const APP_VERSION: &str = env!("IROH_VIEW_VERSION");
 pub const MAX_MESSAGE: usize = 1024 * 1024;
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 pub const MAX_SOURCES: usize = 16;
 pub const HEADER: usize = 32;
+
+/// Open-set capability names negotiated between host and viewer on a rolling protocol.
+pub mod cap {
+    pub const MONITORS: &str = "monitors";
+    pub const APPS: &str = "apps";
+    pub const STATUS: &str = "status";
+    pub const CURSOR: &str = "cursor";
+    pub const LIVE_SELECTION: &str = "live_selection";
+    pub const HOST_ACTIONS: &str = "host_actions";
+    pub const FEC: &str = "fec";
+    pub const ADAPTIVE_BITRATE: &str = "adaptive_bitrate";
+    pub const AUTO_QUALITY: &str = "auto_quality";
+    pub const QP: &str = "qp";
+    pub const HEVC: &str = "hevc";
+    pub const AV1: &str = "av1";
+    pub const BIT10: &str = "10bit";
+    pub const HDR: &str = "hdr";
+    pub const YUV444: &str = "yuv444";
+    pub const INTRA_REFRESH: &str = "intra_refresh";
+    pub const MIRROR_GUARD: &str = "mirror_guard";
+}
+
+/// Capabilities advertised by this build of `iroh-view`.
+pub const LOCAL_CAPABILITIES: &[&str] = &[
+    cap::MONITORS,
+    cap::APPS,
+    cap::STATUS,
+    cap::CURSOR,
+    cap::LIVE_SELECTION,
+    cap::HOST_ACTIONS,
+    cap::FEC,
+    cap::ADAPTIVE_BITRATE,
+    cap::AUTO_QUALITY,
+    cap::QP,
+    cap::HEVC,
+    cap::AV1,
+    cap::BIT10,
+    cap::HDR,
+    cap::YUV444,
+    cap::INTRA_REFRESH,
+    cap::MIRROR_GUARD,
+];
+
+pub fn local_capabilities() -> Vec<String> {
+    LOCAL_CAPABILITIES.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NegotiatedCapabilities {
+    pub negotiated: BTreeSet<String>,
+    pub local_only: BTreeSet<String>,
+    pub peer_only: BTreeSet<String>,
+}
+
+impl NegotiatedCapabilities {
+    pub fn negotiate(local: &[&str], peer: &[String]) -> Self {
+        let local_set: BTreeSet<String> = local.iter().map(|s| (*s).to_owned()).collect();
+        let peer_set: BTreeSet<String> = peer.iter().cloned().collect();
+        let negotiated = local_set.intersection(&peer_set).cloned().collect();
+        let local_only = local_set.difference(&peer_set).cloned().collect();
+        let peer_only = peer_set.difference(&local_set).cloned().collect();
+        Self {
+            negotiated,
+            local_only,
+            peer_only,
+        }
+    }
+
+    pub fn for_peer(peer: &[String]) -> Self {
+        Self::negotiate(LOCAL_CAPABILITIES, peer)
+    }
+
+    pub fn has(&self, capability: &str) -> bool {
+        self.negotiated.contains(capability)
+    }
+
+    pub fn list(&self) -> Vec<String> {
+        self.negotiated.iter().cloned().collect()
+    }
+
+    /// Best-effort downgrade of optional stream settings that were not mutually negotiated.
+    pub fn clamp_request(&self, req: &mut StreamRequest) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if req.fec > 0 && !self.has(cap::FEC) {
+            warnings.push(format!(
+                "capability '{}' not negotiated; disabling FEC (requested {}%)",
+                cap::FEC,
+                req.fec
+            ));
+            req.fec = 0;
+        }
+        if req.adaptive_bitrate && !self.has(cap::ADAPTIVE_BITRATE) {
+            warnings.push(format!(
+                "capability '{}' not negotiated; disabling adaptive bitrate",
+                cap::ADAPTIVE_BITRATE
+            ));
+            req.adaptive_bitrate = false;
+        }
+        if req.quality == "auto" && !self.has(cap::AUTO_QUALITY) {
+            warnings.push(format!(
+                "capability '{}' not negotiated; falling back to 'balanced' quality",
+                cap::AUTO_QUALITY
+            ));
+            req.quality = "balanced".into();
+        }
+        if req.qp.is_some() && !self.has(cap::QP) {
+            warnings.push(format!(
+                "capability '{}' not negotiated; falling back to bitrate mode",
+                cap::QP
+            ));
+            req.qp = None;
+        }
+        if req.hdr && !self.has(cap::HDR) {
+            warnings.push(format!(
+                "capability '{}' not negotiated; disabling HDR",
+                cap::HDR
+            ));
+            req.hdr = false;
+        }
+        if req.bit10 && !self.has(cap::BIT10) {
+            warnings.push(format!(
+                "capability '{}' not negotiated; disabling 10-bit mode",
+                cap::BIT10
+            ));
+            req.bit10 = false;
+            req.hdr = false;
+        }
+        if req.yuv444 && !self.has(cap::YUV444) {
+            warnings.push(format!(
+                "capability '{}' not negotiated; disabling YUV 4:4:4",
+                cap::YUV444
+            ));
+            req.yuv444 = false;
+        }
+        if req.intra_refresh && !self.has(cap::INTRA_REFRESH) {
+            warnings.push(format!(
+                "capability '{}' not negotiated; disabling intra-refresh",
+                cap::INTRA_REFRESH
+            ));
+            req.intra_refresh = false;
+        }
+        if req.mirror_guard && !self.has(cap::MIRROR_GUARD) {
+            req.mirror_guard = false;
+        }
+        let is_hevc = req.encoder == "hevc" || req.encoder.starts_with("hevc_");
+        let is_av1 = req.encoder == "av1" || req.encoder.starts_with("av1_");
+        if is_hevc && !self.has(cap::HEVC) {
+            warnings.push(format!(
+                "capability '{}' not negotiated; falling back from '{}' to 'auto' encoder",
+                cap::HEVC,
+                req.encoder
+            ));
+            req.encoder = "auto".into();
+        } else if is_av1 && !self.has(cap::AV1) {
+            warnings.push(format!(
+                "capability '{}' not negotiated; falling back from '{}' to 'auto' encoder",
+                cap::AV1,
+                req.encoder
+            ));
+            req.encoder = "auto".into();
+        }
+        warnings
+    }
+}
+
+/// Log exchanged app versions and negotiated capabilities, emitting a warning when versions differ.
+pub fn log_version_exchange(
+    local_role: &str,
+    peer_role: &str,
+    prefix: Option<&str>,
+    peer_version: Option<&str>,
+    caps: &NegotiatedCapabilities,
+) {
+    let peer_display = peer_version.unwrap_or("unknown");
+    let pfx = prefix.map(|p| format!("{p}: ")).unwrap_or_default();
+    eprintln!(
+        "{pfx}Version exchange: {local_role}={APP_VERSION}, {peer_role}={peer_display} ({} capabilities negotiated)",
+        caps.negotiated.len()
+    );
+    if peer_version != Some(APP_VERSION) {
+        eprintln!(
+            "WARNING: {pfx}version mismatch ({local_role}={APP_VERSION}, {peer_role}={peer_display}); continuing best-effort with negotiated capabilities"
+        );
+        if !caps.local_only.is_empty() || !caps.peer_only.is_empty() {
+            let mut parts = Vec::new();
+            if !caps.local_only.is_empty() {
+                let items: Vec<&str> = caps.local_only.iter().map(String::as_str).collect();
+                parts.push(format!("{local_role}-only=[{}]", items.join(", ")));
+            }
+            if !caps.peer_only.is_empty() {
+                let items: Vec<&str> = caps.peer_only.iter().map(String::as_str).collect();
+                parts.push(format!("{peer_role}-only=[{}]", items.join(", ")));
+            }
+            eprintln!("WARNING: {pfx}capability differences: {}", parts.join("; "));
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Source {
@@ -76,6 +273,24 @@ pub struct StreamRequest {
 }
 
 impl StreamRequest {
+    const KNOWN_CAPTURES: &'static [&'static str] = &["", "auto", "x11", "kms", "pipewire"];
+    const KNOWN_QUALITIES: &'static [&'static str] = &["", "auto", "fast", "balanced", "high"];
+    const KNOWN_ENCODERS: &'static [&'static str] = &[
+        "auto",
+        "hevc",
+        "av1",
+        "h264_nvenc",
+        "hevc_nvenc",
+        "av1_nvenc",
+        "h264_vaapi",
+        "hevc_vaapi",
+        "av1_vaapi",
+        "h264_qsv",
+        "hevc_qsv",
+        "av1_qsv",
+        "libx264",
+    ];
+
     pub fn validate(&self) -> Result<()> {
         ensure!((1..=240).contains(&self.fps), "fps must be 1..240");
         ensure!(
@@ -96,46 +311,107 @@ impl StreamRequest {
             "10-bit/HDR cannot be combined with YUV 4:4:4 yet"
         );
         ensure!(
-            ["", "auto", "x11", "kms", "pipewire"].contains(&self.capture.as_str()),
+            Self::KNOWN_CAPTURES.contains(&self.capture.as_str()),
             "unsupported capture backend"
         );
         ensure!(
-            ["", "auto", "fast", "balanced", "high"].contains(&self.quality.as_str()),
+            Self::KNOWN_QUALITIES.contains(&self.quality.as_str()),
             "unsupported quality preset"
         );
         ensure!(
-            [
-                "auto",
-                "hevc",
-                "av1",
-                "h264_nvenc",
-                "hevc_nvenc",
-                "av1_nvenc",
-                "h264_vaapi",
-                "hevc_vaapi",
-                "av1_vaapi",
-                "h264_qsv",
-                "hevc_qsv",
-                "av1_qsv",
-                "libx264",
-            ]
-            .contains(&self.encoder.as_str()),
+            Self::KNOWN_ENCODERS.contains(&self.encoder.as_str()),
             "unsupported encoder"
         );
         Ok(())
     }
+
+    /// Host-side validation that enforces safety bounds while gracefully downgrading unknown
+    /// future option values and unnegotiated capabilities instead of rejecting mismatched clients.
+    pub fn sanitize_for_host(&mut self, caps: &NegotiatedCapabilities) -> Result<Vec<String>> {
+        ensure!((1..=240).contains(&self.fps), "fps must be 1..240");
+        ensure!(
+            (100..=200_000).contains(&self.bitrate),
+            "bitrate must be 100..200000 kbit/s"
+        );
+        ensure!(
+            self.qp.is_none_or(|qp| qp <= 51),
+            "H264 quantizer must be 0..51"
+        );
+        ensure!(self.fec <= 50, "FEC must be 0..50 percent");
+
+        let mut warnings = Vec::new();
+        if self.adaptive_bitrate && self.qp.is_some() {
+            warnings.push("adaptive bitrate conflicts with QP; disabling adaptive bitrate".into());
+            self.adaptive_bitrate = false;
+        }
+        if self.yuv444 && (self.bit10 || self.hdr) {
+            warnings.push("10-bit/HDR cannot be combined with YUV 4:4:4; disabling YUV 4:4:4".into());
+            self.yuv444 = false;
+        }
+        if !Self::KNOWN_CAPTURES.contains(&self.capture.as_str()) {
+            warnings.push(format!(
+                "unsupported capture backend '{}'; falling back to 'auto'",
+                self.capture
+            ));
+            self.capture = "auto".into();
+        }
+        if !Self::KNOWN_QUALITIES.contains(&self.quality.as_str()) {
+            warnings.push(format!(
+                "unsupported quality preset '{}'; falling back to 'balanced'",
+                self.quality
+            ));
+            self.quality = "balanced".into();
+        }
+        if !Self::KNOWN_ENCODERS.contains(&self.encoder.as_str()) {
+            warnings.push(format!(
+                "unsupported encoder '{}'; falling back to 'auto'",
+                self.encoder
+            ));
+            self.encoder = "auto".into();
+        }
+        warnings.extend(caps.clamp_request(self));
+        Ok(warnings)
+    }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapRequest {
-    pub version: u32,
     pub client: iroh::EndpointId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
-#[derive(Debug, Serialize, Deserialize)]
+
+impl BootstrapRequest {
+    pub fn new(client: iroh::EndpointId) -> Self {
+        Self {
+            client,
+            app_version: Some(APP_VERSION.to_owned()),
+            capabilities: local_capabilities(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapReply {
-    pub version: u32,
     pub addr: iroh::EndpointAddr,
     pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+impl BootstrapReply {
+    pub fn new(addr: iroh::EndpointAddr, session: String) -> Self {
+        Self {
+            addr,
+            session,
+            app_version: Some(APP_VERSION.to_owned()),
+            capabilities: local_capabilities(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -364,6 +640,25 @@ pub async fn read_message<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) 
     let mut data = vec![0; len];
     r.read_exact(&mut data).await?;
     Ok(serde_json::from_slice(&data)?)
+}
+
+/// Best-effort rolling message reader: skips unrecognized enum variants from newer/older peers
+/// with a warning instead of terminating the control stream.
+pub async fn read_message_best_effort<R: AsyncRead + Unpin, T: DeserializeOwned>(
+    r: &mut R,
+) -> Result<Option<T>> {
+    let len = r.read_u32().await? as usize;
+    ensure!(len <= MAX_MESSAGE, "message too large");
+    let mut data = vec![0; len];
+    r.read_exact(&mut data).await?;
+    match serde_json::from_slice::<T>(&data) {
+        Ok(msg) => Ok(Some(msg)),
+        Err(err) if err.to_string().contains("unknown variant") => {
+            eprintln!("WARNING: ignoring unrecognized control message: {err}");
+            Ok(None)
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1022,5 +1317,76 @@ mod tests {
         let mut bad = base;
         bad.quality = "ultra".into();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn capability_negotiation_clamps_unnegotiated_features_and_skips_unknown_messages() {
+        assert!(
+            APP_VERSION.starts_with(env!("CARGO_PKG_VERSION")),
+            "APP_VERSION should start with cargo package version: {APP_VERSION}"
+        );
+
+        let caps = NegotiatedCapabilities::negotiate(
+            LOCAL_CAPABILITIES,
+            &[cap::MONITORS.into(), cap::STATUS.into(), "future_cap".into()],
+        );
+        assert!(caps.has(cap::MONITORS));
+        assert!(caps.has(cap::STATUS));
+        assert!(!caps.has(cap::APPS));
+        assert!(!caps.has(cap::FEC));
+        assert!(caps.peer_only.contains("future_cap"));
+        assert!(caps.local_only.contains(cap::APPS));
+
+        let mut req = StreamRequest {
+            selection: Selection::Layout,
+            fps: 60,
+            bitrate: 25_000,
+            encoder: "hevc_vaapi".into(),
+            capture: "future_backend".into(),
+            qp: Some(24),
+            bit10: true,
+            hdr: true,
+            yuv444: false,
+            intra_refresh: true,
+            quality: "ultra".into(),
+            audio: false,
+            input: false,
+            local_isolated_input: false,
+            adaptive_bitrate: false,
+            fec: 20,
+            profile: false,
+            mirror_guard: true,
+        };
+        let warnings = req.sanitize_for_host(&caps).unwrap();
+        assert!(!warnings.is_empty());
+        assert_eq!(req.capture, "auto");
+        assert_eq!(req.quality, "balanced");
+        assert_eq!(req.encoder, "auto");
+        assert_eq!(req.fec, 0);
+        assert_eq!(req.qp, None);
+        assert!(!req.bit10);
+        assert!(!req.hdr);
+        assert!(!req.intra_refresh);
+
+        // Verify read_message_best_effort skips unrecognized variants and reads the next message.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut wire = Vec::new();
+            let unknown_json = br#"{"FutureEvent":{"foo":123}}"#;
+            wire.extend_from_slice(&(unknown_json.len() as u32).to_be_bytes());
+            wire.extend_from_slice(unknown_json);
+            let known_json = serde_json::to_vec(&ServerMessage::Apps(vec!["firefox".into()])).unwrap();
+            wire.extend_from_slice(&(known_json.len() as u32).to_be_bytes());
+            wire.extend_from_slice(&known_json);
+
+            let mut cursor = std::io::Cursor::new(wire);
+            let first: Option<ServerMessage> = read_message_best_effort(&mut cursor).await.unwrap();
+            assert!(first.is_none());
+            let second: Option<ServerMessage> = read_message_best_effort(&mut cursor).await.unwrap();
+            assert!(matches!(second, Some(ServerMessage::Apps(apps)) if apps == vec!["firefox"]));
+        });
     }
 }

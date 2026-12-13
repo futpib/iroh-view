@@ -232,7 +232,6 @@ pub async fn bootstrap_stdio(session: &str, no_relay: bool) -> Result<()> {
         read_message(&mut tokio::io::stdin()),
     )
     .await??;
-    ensure!(request.version == VERSION, "incompatible protocol");
 
     let mut live_socket = None;
     if session == "auto" {
@@ -262,7 +261,13 @@ pub async fn bootstrap_stdio(session: &str, no_relay: bool) -> Result<()> {
             }
         }
         if live_socket.is_none() {
-            return crate::host::run_oneshot(request.client, no_relay).await;
+            return crate::host::run_oneshot(
+                request.client,
+                request.app_version,
+                request.capabilities,
+                no_relay,
+            )
+            .await;
         }
     } else {
         let socket = UnixStream::connect(socket_path(session)?).await.with_context(|| {
@@ -307,6 +312,8 @@ pub struct Peer {
     pub send: SendStream,
     pub recv: RecvStream,
     pub child: Option<Child>,
+    pub host_version: Option<String>,
+    pub capabilities: NegotiatedCapabilities,
 }
 
 impl Peer {
@@ -320,10 +327,7 @@ impl Peer {
 pub async fn connect(target: &ResolvedTarget) -> Result<Peer> {
     let local = target.destination == "local";
     let endpoint = endpoint(target.no_relay || local).await?;
-    let request = BootstrapRequest {
-        version: VERSION,
-        client: endpoint.id(),
-    };
+    let request = BootstrapRequest::new(endpoint.id());
     let mut child = None;
     let reply: BootstrapReply = if local {
         let default = session_name()?;
@@ -421,7 +425,14 @@ pub async fn connect(target: &ResolvedTarget) -> Result<Peer> {
         child = Some(c);
         reply
     };
-    ensure!(reply.version == VERSION, "incompatible server protocol");
+    let capabilities = NegotiatedCapabilities::for_peer(&reply.capabilities);
+    log_version_exchange(
+        "viewer",
+        "host",
+        None,
+        reply.app_version.as_deref(),
+        &capabilities,
+    );
     let conn = tokio::time::timeout(Duration::from_secs(30), endpoint.connect(reply.addr, ALPN))
         .await
         .context("Iroh connection timed out")??;
@@ -432,6 +443,8 @@ pub async fn connect(target: &ResolvedTarget) -> Result<Peer> {
         send,
         recv,
         child,
+        host_version: reply.app_version,
+        capabilities,
     })
 }
 

@@ -125,8 +125,12 @@ fn oneshot_bootstrap_ignores_stale_sockets_serves_authorized_client_and_exits() 
             .spawn()
             .unwrap();
 
-        let request =
-            serde_json::to_vec(&serde_json::json!({"version": 1, "client": client.id()})).unwrap();
+        let request = serde_json::to_vec(&serde_json::json!({
+            "client": client.id(),
+            "app_version": "test-client",
+            "capabilities": ["monitors", "apps", "status", "cursor", "fec"]
+        }))
+        .unwrap();
         write_frame(child.stdin.as_mut().unwrap(), &request).await;
 
         let reply_bytes = tokio::time::timeout(
@@ -136,7 +140,8 @@ fn oneshot_bootstrap_ignores_stale_sockets_serves_authorized_client_and_exits() 
         .await
         .expect("oneshot bootstrap timed out");
         let reply: Value = serde_json::from_slice(&reply_bytes).unwrap();
-        assert_eq!(reply["version"], 1);
+        assert!(reply["app_version"].as_str().is_some_and(|v| !v.is_empty()));
+        assert!(reply["capabilities"].as_array().is_some_and(|c| !c.is_empty()));
         assert_eq!(reply["session"], "oneshot");
         let addr: iroh::EndpointAddr = serde_json::from_value(reply["addr"].clone()).unwrap();
 
@@ -203,8 +208,12 @@ fn oneshot_wayland_bootstrap_streams_live_video_and_accepts_input() {
             .spawn()
             .unwrap();
 
-        let request =
-            serde_json::to_vec(&serde_json::json!({"version": 1, "client": client.id()})).unwrap();
+        let request = serde_json::to_vec(&serde_json::json!({
+            "client": client.id(),
+            "app_version": "test-client",
+            "capabilities": ["monitors", "apps", "status", "cursor", "fec", "auto_quality", "adaptive_bitrate"]
+        }))
+        .unwrap();
         write_frame(child.stdin.as_mut().unwrap(), &request).await;
 
         let reply_bytes = tokio::time::timeout(
@@ -214,7 +223,7 @@ fn oneshot_wayland_bootstrap_streams_live_video_and_accepts_input() {
         .await
         .expect("oneshot Wayland bootstrap timed out");
         let reply: Value = serde_json::from_slice(&reply_bytes).unwrap();
-        assert_eq!(reply["version"], 1);
+        assert!(reply["app_version"].as_str().is_some_and(|v| !v.is_empty()));
         let addr: iroh::EndpointAddr = serde_json::from_value(reply["addr"].clone()).unwrap();
 
         let conn = client.connect(addr, b"iroh-view/1").await.unwrap();

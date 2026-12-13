@@ -361,16 +361,34 @@ impl Display {
 
     pub fn select(&self, selection: &Selection) -> Result<Vec<Source>> {
         let all = self.sources()?;
-        let mut selected: Vec<Source> = all
-            .iter()
-            .filter(|s| match selection {
-                Selection::Window(id) => s.id == *id && s.kind == "window",
-                Selection::App(app) => s.kind == "window" && s.app.eq_ignore_ascii_case(app),
-                Selection::Screen(name) => s.kind == "screen" && s.title == *name,
-                Selection::Layout => s.kind == "layout",
-            })
-            .cloned()
-            .collect();
+        let mut selected: Vec<Source> = match selection {
+            Selection::App(app) => {
+                let win_indices: Vec<usize> = all
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.kind == "window")
+                    .map(|(i, _)| i)
+                    .collect();
+                let pairs: Vec<(&str, &str)> = win_indices
+                    .iter()
+                    .map(|&i| (all[i].app.as_str(), all[i].title.as_str()))
+                    .collect();
+                crate::protocol::match_app_indices(&pairs, app)
+                    .into_iter()
+                    .map(|k| all[win_indices[k]].clone())
+                    .collect()
+            }
+            _ => all
+                .iter()
+                .filter(|s| match selection {
+                    Selection::Window(id) => s.id == *id && s.kind == "window",
+                    Selection::App(_) => unreachable!(),
+                    Selection::Screen(name) => s.kind == "screen" && s.title == *name,
+                    Selection::Layout => s.kind == "layout",
+                })
+                .cloned()
+                .collect(),
+        };
         if selected.is_empty()
             && let Selection::Screen(name) = selection
         {
@@ -650,18 +668,29 @@ impl Display {
                 (self.x.XFree)(children.cast());
             }
         }
-        let mut matched = Vec::new();
+        let mut entries: Vec<(u64, String, String)> = Vec::new();
         for window in candidates {
             let class = self.text(window, "WM_CLASS");
-            let win_app = class.split('\0').next_back().unwrap_or("");
-            if !win_app.is_empty()
-                && win_app != "IrohView"
-                && win_app.eq_ignore_ascii_case(app)
-            {
-                matched.push(window);
+            let win_app = class.split('\0').next_back().unwrap_or("").to_owned();
+            if win_app == "IrohView" {
+                continue;
+            }
+            let mut title = self.text(window, "_NET_WM_NAME");
+            if title.is_empty() {
+                title = self.text(window, "WM_NAME");
+            }
+            if !win_app.is_empty() || !title.is_empty() {
+                entries.push((window, win_app, title));
             }
         }
-        matched
+        let pairs: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|(_, a, t)| (a.as_str(), t.as_str()))
+            .collect();
+        crate::protocol::match_app_indices(&pairs, app)
+            .into_iter()
+            .map(|i| entries[i].0)
+            .collect()
     }
 
     fn has_any_window_for_app(&self, app: &str) -> bool {
@@ -2674,6 +2703,61 @@ impl GlWindow {
     }
     pub fn connection_fd(&self) -> i32 {
         unsafe { (self.display.x.XConnectionNumber)(self.display.raw) }
+    }
+    pub fn dpi_scale(&self) -> f32 {
+        self.display.window_dpi_scale(self.window)
+    }
+    pub fn has_pending_events(&self) -> bool {
+        unsafe { (self.display.x.XPending)(self.display.raw) > 0 }
+    }
+    pub fn window_events(&mut self) -> Vec<crate::wayland_viewer::WindowEvent> {
+        use crate::wayland_viewer::WindowEvent;
+        let raw_events = self.events();
+        let mut out = Vec::with_capacity(raw_events.len());
+        for mut e in raw_events {
+            let kind = e.get_type();
+            let ev = unsafe {
+                match kind {
+                    xlib::ClientMessage => Some(WindowEvent::Close),
+                    xlib::Expose => Some(WindowEvent::Expose),
+                    xlib::ConfigureNotify => Some(WindowEvent::Configure),
+                    xlib::UnmapNotify => Some(WindowEvent::Unmap),
+                    xlib::FocusIn => Some(WindowEvent::FocusIn),
+                    xlib::FocusOut => Some(WindowEvent::FocusOut {
+                        synthetic_grab: e.focus_change.mode == xlib::NotifyUngrab
+                            || (self.grabbed && e.focus_change.mode == xlib::NotifyGrab),
+                    }),
+                    xlib::EnterNotify => Some(WindowEvent::Enter),
+                    xlib::LeaveNotify => Some(WindowEvent::Leave),
+                    xlib::MotionNotify => Some(WindowEvent::Motion {
+                        x: e.motion.x,
+                        y: e.motion.y,
+                    }),
+                    xlib::ButtonPress | xlib::ButtonRelease => Some(WindowEvent::Button {
+                        button: e.button.button,
+                        down: kind == xlib::ButtonPress,
+                        x: e.button.x,
+                        y: e.button.y,
+                        state: e.button.state,
+                    }),
+                    xlib::KeyPress | xlib::KeyRelease => {
+                        let keysym = (self.display.x.XLookupKeysym)(&mut e.key, 0);
+                        Some(WindowEvent::Key {
+                            keysym,
+                            keycode: e.key.keycode,
+                            state: e.key.state,
+                            down: kind == xlib::KeyPress,
+                            time: e.key.time as u32,
+                        })
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(ev) = ev {
+                out.push(ev);
+            }
+        }
+        out
     }
     pub fn events(&mut self) -> Vec<xlib::XEvent> {
         let mut events = Vec::new();

@@ -1136,16 +1136,34 @@ impl WaylandDisplay {
 
     pub fn select(&self, selection: &Selection) -> Result<Vec<Source>> {
         let all = self.sources()?;
-        let mut selected: Vec<Source> = all
-            .iter()
-            .filter(|s| match selection {
-                Selection::Window(id) => s.id == *id && s.kind == "window",
-                Selection::App(app) => s.kind == "window" && s.app.eq_ignore_ascii_case(app),
-                Selection::Screen(name) => s.kind == "screen" && s.title == *name,
-                Selection::Layout => s.kind == "layout",
-            })
-            .cloned()
-            .collect();
+        let mut selected: Vec<Source> = match selection {
+            Selection::App(app) => {
+                let win_indices: Vec<usize> = all
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.kind == "window")
+                    .map(|(i, _)| i)
+                    .collect();
+                let pairs: Vec<(&str, &str)> = win_indices
+                    .iter()
+                    .map(|&i| (all[i].app.as_str(), all[i].title.as_str()))
+                    .collect();
+                crate::protocol::match_app_indices(&pairs, app)
+                    .into_iter()
+                    .map(|k| all[win_indices[k]].clone())
+                    .collect()
+            }
+            _ => all
+                .iter()
+                .filter(|s| match selection {
+                    Selection::Window(id) => s.id == *id && s.kind == "window",
+                    Selection::App(_) => unreachable!(),
+                    Selection::Screen(name) => s.kind == "screen" && s.title == *name,
+                    Selection::Layout => s.kind == "layout",
+                })
+                .cloned()
+                .collect(),
+        };
         if selected.is_empty()
             && let Selection::Screen(name) = selection
         {
@@ -1224,10 +1242,16 @@ impl WaylandDisplay {
                 }
             }
             Selection::App(app) => {
-                let has_minimized = snap.windows.iter().any(|w| {
-                    !w.is_excluded() && w.is_minimized() && w.app.eq_ignore_ascii_case(app)
-                });
-                if has_minimized {
+                let candidates: Vec<&WaylandWindow> = snap
+                    .windows
+                    .iter()
+                    .filter(|w| !w.is_excluded() && w.is_minimized())
+                    .collect();
+                let pairs: Vec<(&str, &str)> = candidates
+                    .iter()
+                    .map(|w| (w.app.as_str(), w.title.as_str()))
+                    .collect();
+                if !crate::protocol::match_app_indices(&pairs, app).is_empty() {
                     StreamStatus::AppMinimized { app: app.clone() }
                 } else {
                     StreamStatus::WaitingForApp { app: app.clone() }
@@ -1301,15 +1325,22 @@ impl WaylandDisplay {
     }
 
     pub fn restore_app(&self, app: &str, maximize: bool) -> Result<usize> {
-        let uuids: Vec<String> = self
-            .snapshot
-            .lock()
-            .unwrap()
-            .windows
-            .iter()
-            .filter(|w| !w.is_excluded() && w.app.eq_ignore_ascii_case(app))
-            .map(|w| w.uuid.clone())
-            .collect();
+        let uuids: Vec<String> = {
+            let snap = self.snapshot.lock().unwrap();
+            let candidates: Vec<&WaylandWindow> = snap
+                .windows
+                .iter()
+                .filter(|w| !w.is_excluded())
+                .collect();
+            let pairs: Vec<(&str, &str)> = candidates
+                .iter()
+                .map(|w| (w.app.as_str(), w.title.as_str()))
+                .collect();
+            crate::protocol::match_app_indices(&pairs, app)
+                .into_iter()
+                .map(|i| candidates[i].uuid.clone())
+                .collect()
+        };
         self.set_kwin_window_state(&uuids, maximize)
     }
 
@@ -2459,6 +2490,8 @@ unsafe fn extract_pipewire_frame(
     ensure!(buf.n_datas >= 1 && !buf.datas.is_null(), "empty spa_buffer");
     let datas = unsafe { std::slice::from_raw_parts(buf.datas, buf.n_datas as usize) };
     let first = &datas[0];
+    let out_w = (fmt.width & !1).max(2);
+    let out_h = (fmt.height & !1).max(2);
     if allow_dmabuf && first.data_type == SPA_DATA_DMABUF && first.fd >= 0 {
         let mut desc: ffi::AVDRMFrameDescriptor = unsafe { std::mem::zeroed() };
         let mut dup_fds = Vec::new();
@@ -2506,8 +2539,8 @@ unsafe fn extract_pipewire_frame(
         }
         let mut video = Video::empty();
         video.set_format(Pixel::DRM_PRIME);
-        video.set_width(fmt.width);
-        video.set_height(fmt.height);
+        video.set_width(out_w);
+        video.set_height(out_h);
         unsafe {
             (*video.as_mut_ptr()).buf[0] = av_buf;
             (*video.as_mut_ptr()).data[0] = data_ptr;
@@ -2531,11 +2564,11 @@ unsafe fn extract_pipewire_frame(
             (stride * fmt.height as usize).min(first.maxsize as usize),
         )
     };
-    let mut video = Video::new(Pixel::BGRA, fmt.width, fmt.height);
+    let mut video = Video::new(Pixel::BGRA, out_w, out_h);
     let dst_stride = video.stride(0);
-    let row_bytes = fmt.width as usize * 4;
+    let row_bytes = out_w as usize * 4;
     let swap_rb = matches!(fmt.spa_format, SPA_VIDEO_FORMAT_RGBA | SPA_VIDEO_FORMAT_RGBX);
-    for y in 0..fmt.height as usize {
+    for y in 0..out_h as usize {
         if y * stride + row_bytes > src.len() {
             break;
         }
@@ -3128,7 +3161,7 @@ impl PipeWireCapture {
 
     pub fn dimensions(&self) -> Option<(u32, u32)> {
         let fmt = *self.state.format.lock().unwrap();
-        (fmt.width > 0 && fmt.height > 0).then_some((fmt.width, fmt.height))
+        (fmt.width >= 2 && fmt.height >= 2).then_some((fmt.width & !1, fmt.height & !1))
     }
 
     pub fn name(&self) -> &'static str {

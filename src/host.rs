@@ -943,8 +943,10 @@ fn capture(
 ) -> Result<()> {
     let initial_display = HostSession::open()?;
     let is_wayland = initial_display.is_wayland();
+    let initial_all = initial_display.sources().unwrap_or_default();
     let initial_selected = initial_display.select(&request.selection)?;
     let initial_monitors = initial_display.monitors().unwrap_or_default();
+    let initial_apps = extract_open_apps(&initial_all);
     let initial_status =
         initial_display.inspect_selection_status(&request.selection, &initial_selected);
     ensure!(
@@ -957,14 +959,21 @@ fn capture(
 
     // Poll window/monitor metadata and status on a background thread so round-trips
     // never stall the 60 fps video capture loop.
+    type SourceWatchUpdate = (
+        Vec<Source>,
+        StreamStatus,
+        Option<Vec<Source>>,
+        Option<Vec<String>>,
+    );
     let (source_tx, source_rx) =
-        std::sync::mpsc::sync_channel::<Result<(Vec<Source>, StreamStatus, Option<Vec<Source>>)>>(4);
+        std::sync::mpsc::sync_channel::<Result<SourceWatchUpdate>>(4);
     let (refresh_tx, refresh_rx) = std::sync::mpsc::sync_channel::<WatchCommand>(8);
     let mut watch_selection = request.selection.clone();
     let watch_stop = stop.clone();
     let watch_initial = initial_selected.clone();
     let watch_initial_status = initial_status.clone();
     let watch_initial_monitors = initial_monitors.clone();
+    let watch_initial_apps = initial_apps.clone();
     std::thread::Builder::new()
         .name("source-watch".into())
         .spawn(move || {
@@ -974,6 +983,7 @@ fn capture(
             let mut last = watch_initial;
             let mut last_status = watch_initial_status;
             let mut last_monitors = watch_initial_monitors;
+            let mut last_apps = watch_initial_apps;
             while !watch_stop.load(Ordering::Relaxed) {
                 match refresh_rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(WatchCommand::Action(action)) => {
@@ -990,21 +1000,38 @@ fn capture(
                 if watch_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let monitors = display.monitors().unwrap_or_default();
+                let all_sources = display.sources().unwrap_or_default();
+                let mut monitors: Vec<Source> = all_sources
+                    .iter()
+                    .filter(|s| s.kind == "screen")
+                    .cloned()
+                    .collect();
+                monitors.sort_by(|a, b| (a.x, a.y, &a.title).cmp(&(b.x, b.y, &b.title)));
                 let monitors_update = if monitors != last_monitors {
                     last_monitors = monitors.clone();
                     Some(monitors)
                 } else {
                     None
                 };
+                let apps = extract_open_apps(&all_sources);
+                let apps_update = if apps != last_apps {
+                    last_apps = apps.clone();
+                    Some(apps)
+                } else {
+                    None
+                };
                 match display.select(&watch_selection) {
                     Ok(selected) => {
                         let status = display.inspect_selection_status(&watch_selection, &selected);
-                        if selected != last || status != last_status || monitors_update.is_some() {
+                        if selected != last
+                            || status != last_status
+                            || monitors_update.is_some()
+                            || apps_update.is_some()
+                        {
                             last = selected.clone();
                             last_status = status.clone();
                             if source_tx
-                                .send(Ok((selected, status, monitors_update)))
+                                .send(Ok((selected, status, monitors_update, apps_update)))
                                 .is_err()
                             {
                                 break;
@@ -1025,10 +1052,11 @@ fn capture(
     let mut initialized = false;
     let mut selection_status = initial_status.clone();
     let mut reported_status: Option<StreamStatus> = None;
-    let mut pending_update: Option<(Vec<Source>, StreamStatus, Option<Vec<Source>>)> = Some((
+    let mut pending_update: Option<SourceWatchUpdate> = Some((
         initial_selected,
         initial_status,
         Some(initial_monitors),
+        Some(initial_apps),
     ));
     let auto_quality = EncodeQuality::is_auto(&request.quality);
     let adapt_bitrate = request.qp.is_none() && (request.adaptive_bitrate || auto_quality);
@@ -1036,7 +1064,7 @@ fn capture(
     let mut current_quality = if auto_quality {
         pending_update
             .as_ref()
-            .and_then(|(s, _, _)| s.first())
+            .and_then(|(s, _, _, _)| s.first())
             .map(|s| {
                 crate::rate::initial_auto_tier(s.width, s.height, request.fps, &request.encoder)
             })
@@ -1063,13 +1091,18 @@ fn capture(
 
     while !stop.load(Ordering::Relaxed) {
         while let Ok(update) = source_rx.try_recv() {
-            let (sel, st, mon) = update?;
-            let merged_mon = mon.or_else(|| pending_update.take().and_then(|(_, _, m)| m));
-            pending_update = Some((sel, st, merged_mon));
+            let (sel, st, mon, apps) = update?;
+            let prev = pending_update.take();
+            let merged_mon = mon.or_else(|| prev.as_ref().and_then(|(_, _, m, _)| m.clone()));
+            let merged_apps = apps.or_else(|| prev.and_then(|(_, _, _, a)| a));
+            pending_update = Some((sel, st, merged_mon, merged_apps));
         }
-        if let Some((selected, next_status, monitors_update)) = pending_update.take() {
+        if let Some((selected, next_status, monitors_update, apps_update)) = pending_update.take() {
             if let Some(monitors) = monitors_update {
                 tx.blocking_send(Output::Control(ServerMessage::Monitors(monitors)))?;
+            }
+            if let Some(apps) = apps_update {
+                tx.blocking_send(Output::Control(ServerMessage::Apps(apps)))?;
             }
             let sources_changed = !initialized || selected != sources;
             selection_status = next_status;
@@ -1093,7 +1126,8 @@ fn capture(
                 let mut dims_adjusted = false;
                 for source in &mut selected {
                     if tracks.get(&source.id).is_some_and(|t| {
-                        t.source.width != source.width || t.source.height != source.height
+                        (t.source.width & !1) != (source.width & !1)
+                            || (t.source.height & !1) != (source.height & !1)
                     }) {
                         if let Some(removed) = tracks.remove(&source.id) {
                             cumulative_producer_drops = cumulative_producer_drops
@@ -1782,6 +1816,7 @@ async fn serve(conn: Connection) -> Result<()> {
                                 }
                             }
                             ServerMessage::Monitors(_)
+                            | ServerMessage::Apps(_)
                             | ServerMessage::CursorShape { .. }
                             | ServerMessage::CursorPos { .. } => (),
                         }

@@ -13,6 +13,83 @@ pub struct Egl {
 }
 
 impl Egl {
+    pub fn new_wayland(
+        wl_display: *mut c_void,
+        wl_egl_window: *mut c_void,
+    ) -> Result<(Self, glow::Context)> {
+        const EGL_PLATFORM_WAYLAND_KHR: egl::Enum = 0x31D8;
+        let api = unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required()? };
+        let display = unsafe {
+            api.get_platform_display(EGL_PLATFORM_WAYLAND_KHR, wl_display, &[egl::ATTRIB_NONE])
+                .ok()
+                .or_else(|| api.get_display(wl_display))
+        }
+        .context("no Wayland EGL display")?;
+        api.initialize(display)?;
+        let init_res = (|| -> Result<(Self, glow::Context)> {
+            api.bind_api(egl::OPENGL_API)?;
+            let config = api
+                .choose_first_config(
+                    display,
+                    &[
+                        egl::SURFACE_TYPE,
+                        egl::WINDOW_BIT,
+                        egl::RENDERABLE_TYPE,
+                        egl::OPENGL_BIT,
+                        egl::RED_SIZE,
+                        8,
+                        egl::GREEN_SIZE,
+                        8,
+                        egl::BLUE_SIZE,
+                        8,
+                        egl::NONE,
+                    ],
+                )?
+                .context("no Wayland EGL OpenGL configuration")?;
+            let mut this = Self {
+                api,
+                display,
+                config,
+                context: None,
+                surface: None,
+                bind_egl_image: None,
+            };
+            this.context = Some(this.api.create_context(
+                this.display,
+                this.config,
+                None,
+                &[egl::NONE],
+            )?);
+            this.surface = Some(unsafe {
+                this.api.create_window_surface(
+                    this.display,
+                    this.config,
+                    wl_egl_window as egl::NativeWindowType,
+                    None,
+                )?
+            });
+            this.make_current()?;
+            let _ = this.api.swap_interval(this.display, 0);
+            this.bind_egl_image = this
+                .api
+                .get_proc_address("glEGLImageTargetTexture2DOES")
+                .map(|p| unsafe { std::mem::transmute(p) });
+            let gl = unsafe {
+                glow::Context::from_loader_function(|name| {
+                    this.api
+                        .get_proc_address(name)
+                        .map_or(ptr::null(), |p| p as *const _)
+                })
+            };
+            Ok((this, gl))
+        })();
+        if init_res.is_err() {
+            let _ = unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required() }
+                .map(|a| a.terminate(display));
+        }
+        init_res
+    }
+
     pub fn prepare(native: *mut x11_dl::xlib::Display) -> Result<(Self, u64)> {
         let api = unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required()? };
         let display = unsafe { api.get_display(native.cast()) }.context("no EGL display")?;

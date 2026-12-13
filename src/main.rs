@@ -21,6 +21,7 @@ mod uinput;
 mod vaapi;
 mod viewer;
 mod wayland;
+mod wayland_viewer;
 mod x11;
 
 use anyhow::{Context, Result, ensure};
@@ -239,7 +240,12 @@ fn main() -> Result<()> {
     {
         desktop::prepare_host()?;
     }
-    x11::init()?;
+    if let Err(e) = x11::init() {
+        let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !on_wayland {
+            return Err(e);
+        }
+    }
     if matches!(command, Command::ProbeDisplay) {
         return desktop::probe();
     }

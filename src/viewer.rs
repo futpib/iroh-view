@@ -6,6 +6,7 @@ use crate::{
     hotkeys::{HotkeyAction, HotkeyConfig, HotkeyState},
     overlay::{Accent, CardAction},
     protocol::*,
+    wayland_viewer::{WaylandWindow, WindowEvent, should_use_wayland_viewer},
     x11::GlWindow,
 };
 use anyhow::{Result, bail, ensure};
@@ -55,6 +56,7 @@ enum ModalOverlay {
 enum OverlaySpec {
     Switcher {
         monitors: Vec<Source>,
+        apps: Vec<String>,
         active_selection: Selection,
         selected_idx: usize,
         fullscreen: bool,
@@ -377,8 +379,190 @@ struct Uniforms {
     rect: Option<glow::UniformLocation>,
 }
 
+enum ViewerWindow {
+    X11(GlWindow),
+    Wayland(WaylandWindow),
+}
+
+impl ViewerWindow {
+    fn new(title: &str, class: &str, width: u32, height: u32, x: i32, y: i32) -> Result<Self> {
+        if should_use_wayland_viewer() {
+            let forced = std::env::var("IROH_VIEW_VIEWER_BACKEND").as_deref() == Ok("wayland");
+            match WaylandWindow::new(title, class, width, height) {
+                Ok(win) => {
+                    eprintln!("Using native Wayland EGL viewer window");
+                    return Ok(Self::Wayland(win));
+                }
+                Err(e) if forced => return Err(e),
+                Err(e) => {
+                    eprintln!("Native Wayland viewer unavailable ({e:#}); falling back to X11");
+                }
+            }
+        }
+        Ok(Self::X11(GlWindow::new(title, class, width, height, x, y)?))
+    }
+
+    fn gl(&self) -> &glow::Context {
+        match self {
+            Self::X11(w) => &w.gl,
+            Self::Wayland(w) => &w.gl,
+        }
+    }
+
+    fn egl(&self) -> Option<&crate::graphics::Egl> {
+        match self {
+            Self::X11(w) => w.egl.as_ref(),
+            Self::Wayland(w) => w.egl.as_ref(),
+        }
+    }
+
+    fn width(&self) -> u32 {
+        match self {
+            Self::X11(w) => w.width,
+            Self::Wayland(w) => w.width,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Self::X11(w) => w.height,
+            Self::Wayland(w) => w.height,
+        }
+    }
+
+    fn dpi_scale(&self) -> f32 {
+        match self {
+            Self::X11(w) => w.dpi_scale(),
+            Self::Wayland(w) => w.dpi_scale(),
+        }
+    }
+
+    fn is_wayland(&self) -> bool {
+        matches!(self, Self::Wayland(_))
+    }
+
+    fn make_current(&self) {
+        match self {
+            Self::X11(w) => w.make_current(),
+            Self::Wayland(w) => w.make_current(),
+        }
+    }
+
+    fn swap(&self) {
+        match self {
+            Self::X11(w) => w.swap(),
+            Self::Wayland(w) => w.swap(),
+        }
+    }
+
+    fn set_pointer_hand(&mut self, hand: bool) {
+        match self {
+            Self::X11(w) => w.set_pointer_hand(hand),
+            Self::Wayland(w) => w.set_pointer_hand(hand),
+        }
+    }
+
+    fn set_overlay_cursor_override(&mut self, active: bool) {
+        match self {
+            Self::X11(w) => w.set_overlay_cursor_override(active),
+            Self::Wayland(w) => w.set_overlay_cursor_override(active),
+        }
+    }
+
+    fn set_remote_cursor_enabled(&mut self, enabled: bool) {
+        match self {
+            Self::X11(w) => w.set_remote_cursor_enabled(enabled),
+            Self::Wayland(w) => w.set_remote_cursor_enabled(enabled),
+        }
+    }
+
+    fn set_remote_cursor_rgba(
+        &mut self,
+        width: u16,
+        height: u16,
+        xhot: u16,
+        yhot: u16,
+        rgba: &[u8],
+    ) -> bool {
+        match self {
+            Self::X11(w) => w.set_remote_cursor_rgba(width, height, xhot, yhot, rgba),
+            Self::Wayland(w) => w.set_remote_cursor_rgba(width, height, xhot, yhot, rgba),
+        }
+    }
+
+    fn has_native_remote_cursor(&self) -> bool {
+        match self {
+            Self::X11(w) => w.has_native_remote_cursor(),
+            Self::Wayland(w) => w.has_native_remote_cursor(),
+        }
+    }
+
+    fn is_grabbed(&self) -> bool {
+        match self {
+            Self::X11(w) => w.is_grabbed(),
+            Self::Wayland(w) => w.is_grabbed(),
+        }
+    }
+
+    fn set_fullscreen(&mut self, fullscreen: bool) {
+        match self {
+            Self::X11(w) => w.set_fullscreen(fullscreen),
+            Self::Wayland(w) => w.set_fullscreen(fullscreen),
+        }
+    }
+
+    fn grab_input(&mut self) -> Result<()> {
+        match self {
+            Self::X11(w) => w.grab_input(),
+            Self::Wayland(w) => w.grab_input(),
+        }
+    }
+
+    fn ungrab_input(&mut self) {
+        match self {
+            Self::X11(w) => w.ungrab_input(),
+            Self::Wayland(w) => w.ungrab_input(),
+        }
+    }
+
+    fn connection_fd(&self) -> i32 {
+        match self {
+            Self::X11(w) => w.connection_fd(),
+            Self::Wayland(w) => w.connection_fd(),
+        }
+    }
+
+    fn has_pending_events(&self) -> bool {
+        match self {
+            Self::X11(w) => w.has_pending_events(),
+            Self::Wayland(_) => false,
+        }
+    }
+
+    fn spans_multiple_monitors(&self) -> bool {
+        match self {
+            Self::X11(w) => {
+                let win_rect = w
+                    .display
+                    .geometry(w.window)
+                    .unwrap_or((0, 0, w.width, w.height));
+                let local_monitors = w.display.monitors().unwrap_or_default();
+                window_spans_multiple_monitors(win_rect, &local_monitors)
+            }
+            Self::Wayland(_) => false,
+        }
+    }
+
+    fn events(&mut self) -> Vec<WindowEvent> {
+        match self {
+            Self::X11(w) => w.window_events(),
+            Self::Wayland(w) => w.events(),
+        }
+    }
+}
+
 struct Canvas {
-    window: GlWindow,
+    window: ViewerWindow,
     program: glow::Program,
     uniforms: Uniforms,
     vao: glow::VertexArray,
@@ -407,7 +591,7 @@ struct Canvas {
 
 impl Canvas {
     fn new(title: &str, width: u32, height: u32, scale_override: Option<f32>) -> Result<Self> {
-        let window = GlWindow::new(
+        let window = ViewerWindow::new(
             title,
             "IrohView",
             width.min(1280),
@@ -416,7 +600,7 @@ impl Canvas {
             460,
         )?;
         unsafe {
-            let gl = &window.gl;
+            let gl = window.gl();
             let program = gl.create_program().map_err(anyhow::Error::msg)?;
             for (kind, text) in [
                 (
@@ -525,7 +709,7 @@ void main() {
                 .map(|v| v.clamp(1.0, 4.0));
             let dpi_scale = crate::x11::Display::env_scale_override()
                 .or(scale_override)
-                .unwrap_or_else(|| window.display.window_dpi_scale(window.window));
+                .unwrap_or_else(|| window.dpi_scale());
             let gpu_import_enabled = std::env::var("IROH_VIEW_GPU_IMPORT").as_deref() != Ok("0");
             Ok(Self {
                 window,
@@ -560,7 +744,7 @@ void main() {
     fn refresh_dpi_scale(&mut self) {
         let next = crate::x11::Display::env_scale_override()
             .or(self.scale_override)
-            .unwrap_or_else(|| self.window.display.window_dpi_scale(self.window.window));
+            .unwrap_or_else(|| self.window.dpi_scale());
         if (next - self.dpi_scale).abs() >= 0.05 {
             self.dpi_scale = next;
             self.dirty = true;
@@ -607,7 +791,7 @@ void main() {
         if ensure_current {
             self.window.make_current();
         }
-        let gl = &self.window.gl;
+        let gl = self.window.gl();
         if let std::collections::hash_map::Entry::Vacant(entry) = self.textures.entry(source) {
             let slots = [
                 Self::create_slot(gl)?,
@@ -669,7 +853,7 @@ void main() {
         if frame.format() == Pixel::VAAPI
             && !texture.dmabuf_import_failed
             && gpu_import_enabled
-            && let Some(egl) = &self.window.egl
+            && let Some(egl) = self.window.egl()
         {
             let check_err = !texture.dmabuf_verified;
             let slot = &mut texture.slots[slot_idx];
@@ -1009,10 +1193,12 @@ void main() {
 
     fn viewport(&self) -> (f32, f32, f32) {
         let (_, _, width, height) = self.bounds();
-        let scale = (self.window.width as f32 / width).min(self.window.height as f32 / height);
+        let w = self.window.width() as f32;
+        let h = self.window.height() as f32;
+        let scale = (w / width).min(h / height);
         (
-            (self.window.width as f32 - width * scale) / 2.0,
-            (self.window.height as f32 - height * scale) / 2.0,
+            (w - width * scale) / 2.0,
+            (h - height * scale) / 2.0,
             scale,
         )
     }
@@ -1072,8 +1258,10 @@ void main() {
             && top <= 0.5;
         let mut clear_hand = false;
         unsafe {
-            let gl = &self.window.gl;
-            gl.viewport(0, 0, self.window.width as i32, self.window.height as i32);
+            let gl = self.window.gl();
+            let win_w = self.window.width();
+            let win_h = self.window.height();
+            gl.viewport(0, 0, win_w as i32, win_h as i32);
             if !opaque_overlay && !full_video_cover {
                 gl.clear(glow::COLOR_BUFFER_BIT);
             }
@@ -1107,10 +1295,10 @@ void main() {
                         }
                         gl.uniform_4_f32(
                             self.uniforms.rect.as_ref(),
-                            (left + (source.x as f32 - bx) * scale) / self.window.width as f32,
-                            (top + (source.y as f32 - by) * scale) / self.window.height as f32,
-                            source.width as f32 * scale / self.window.width as f32,
-                            source.height as f32 * scale / self.window.height as f32,
+                            (left + (source.x as f32 - bx) * scale) / win_w as f32,
+                            (top + (source.y as f32 - by) * scale) / win_h as f32,
+                            source.width as f32 * scale / win_w as f32,
+                            source.height as f32 * scale / win_h as f32,
                         );
                         gl.draw_arrays(glow::TRIANGLES, 0, 6);
                         if slot.hw_hold.is_some() {
@@ -1138,19 +1326,19 @@ void main() {
                     gl.uniform_4_f32(
                         self.uniforms.rect.as_ref(),
                         (left + ((cx - i32::from(xhot)) as f32 - bx) * scale)
-                            / self.window.width as f32,
+                            / win_w as f32,
                         (top + ((cy - i32::from(yhot)) as f32 - by) * scale)
-                            / self.window.height as f32,
-                        f32::from(cw) * scale / self.window.width as f32,
-                        f32::from(ch) * scale / self.window.height as f32,
+                            / win_h as f32,
+                        f32::from(cw) * scale / win_w as f32,
+                        f32::from(ch) * scale / win_h as f32,
                     );
                     gl.draw_arrays(glow::TRIANGLES, 0, 6);
                     gl.disable(glow::BLEND);
                 }
             }
             if let Some(spec) = overlay_spec {
-                let ow = self.window.width.max(1);
-                let oh = self.window.height.max(1);
+                let ow = win_w.max(1);
+                let oh = win_h.max(1);
                 let dpi_key = (self.dpi_scale * 100.0).round() as u32;
                 let transparent = !spec.is_opaque_full();
                 let blocks_input = spec.blocks_remote_input();
@@ -1172,6 +1360,7 @@ void main() {
                     let (rgba, buttons) = match &spec {
                         OverlaySpec::Switcher {
                             monitors,
+                            apps,
                             active_selection,
                             selected_idx,
                             fullscreen,
@@ -1180,6 +1369,7 @@ void main() {
                             ow,
                             oh,
                             monitors,
+                            apps,
                             active_selection,
                             *selected_idx,
                             *fullscreen,
@@ -1306,60 +1496,65 @@ void main() {
 
     fn handle_overlay_pointer(
         &mut self,
-        event: &xlib::XEvent,
+        event: &WindowEvent,
     ) -> (bool, Option<crate::overlay::CardAction>) {
         if self.overlay_buttons.is_empty() && !self.overlay_opaque {
             return (false, None);
         }
-        let kind = event.get_type();
-        unsafe {
-            match kind {
-                xlib::MotionNotify => {
-                    let hovered = self.button_at(event.motion.x, event.motion.y);
-                    if hovered != self.overlay_hovered {
-                        self.overlay_hovered = hovered;
-                        self.window.set_pointer_hand(hovered.is_some());
-                        self.dirty = true;
-                    }
-                    (self.overlay_opaque || hovered.is_some(), None)
+        match *event {
+            WindowEvent::Motion { x, y } => {
+                let hovered = self.button_at(x, y);
+                if hovered != self.overlay_hovered {
+                    self.overlay_hovered = hovered;
+                    self.window.set_pointer_hand(hovered.is_some());
+                    self.dirty = true;
                 }
-                xlib::LeaveNotify => {
-                    if self.overlay_hovered.is_some() || self.overlay_pressed.is_some() {
-                        self.overlay_hovered = None;
-                        self.overlay_pressed = None;
-                        self.window.set_pointer_hand(false);
-                        self.dirty = true;
-                    }
-                    (self.overlay_opaque, None)
-                }
-                xlib::ButtonPress => {
-                    if event.button.button == 1
-                        && let Some(idx) = self.button_at(event.button.x, event.button.y)
-                    {
-                        self.overlay_pressed = Some(idx);
-                        self.dirty = true;
-                        return (true, None);
-                    }
-                    (self.overlay_opaque, None)
-                }
-                xlib::ButtonRelease => {
-                    if event.button.button == 1 {
-                        let pressed = self.overlay_pressed.take();
-                        let hit = self.button_at(event.button.x, event.button.y);
-                        if pressed.is_some() {
-                            self.dirty = true;
-                        }
-                        if let Some(idx) = pressed
-                            && hit == Some(idx)
-                        {
-                            let action = self.overlay_buttons.get(idx).map(|b| b.action.clone());
-                            return (true, action);
-                        }
-                    }
-                    (self.overlay_opaque, None)
-                }
-                _ => (false, None),
+                (self.overlay_opaque || hovered.is_some(), None)
             }
+            WindowEvent::Leave => {
+                if self.overlay_hovered.is_some() || self.overlay_pressed.is_some() {
+                    self.overlay_hovered = None;
+                    self.overlay_pressed = None;
+                    self.window.set_pointer_hand(false);
+                    self.dirty = true;
+                }
+                (self.overlay_opaque, None)
+            }
+            WindowEvent::Button {
+                button: 1,
+                down: true,
+                x,
+                y,
+                ..
+            } => {
+                if let Some(idx) = self.button_at(x, y) {
+                    self.overlay_pressed = Some(idx);
+                    self.dirty = true;
+                    return (true, None);
+                }
+                (self.overlay_opaque, None)
+            }
+            WindowEvent::Button {
+                button: 1,
+                down: false,
+                x,
+                y,
+                ..
+            } => {
+                let pressed = self.overlay_pressed.take();
+                let hit = self.button_at(x, y);
+                if pressed.is_some() {
+                    self.dirty = true;
+                }
+                if let Some(idx) = pressed
+                    && hit == Some(idx)
+                {
+                    let action = self.overlay_buttons.get(idx).map(|b| b.action.clone());
+                    return (true, action);
+                }
+                (self.overlay_opaque, None)
+            }
+            _ => (false, None),
         }
     }
 
@@ -1382,7 +1577,7 @@ void main() {
             self.window.make_current();
         }
         unsafe {
-            let gl = &self.window.gl;
+            let gl = self.window.gl();
             gl.bind_texture(glow::TEXTURE_2D, Some(self.cursor_tex));
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.tex_image_2d(
@@ -1421,31 +1616,38 @@ void main() {
     fn sample(&self) -> Vec<u8> {
         self.window.make_current();
         let mut pixel = vec![0; 4];
+        let gl = self.window.gl();
+        let read_buf = if self.window.is_wayland() {
+            glow::BACK
+        } else {
+            glow::FRONT
+        };
         unsafe {
-            self.window.gl.read_buffer(glow::FRONT);
-            self.window.gl.read_pixels(
-                self.window.width as i32 / 4,
-                self.window.height as i32 * 3 / 4,
+            gl.read_buffer(read_buf);
+            gl.read_pixels(
+                self.window.width() as i32 / 4,
+                self.window.height() as i32 * 3 / 4,
                 1,
                 1,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
                 glow::PixelPackData::Slice(Some(&mut pixel)),
             );
-            self.window.gl.read_buffer(glow::BACK);
+            gl.read_buffer(glow::BACK);
         }
         pixel
     }
 
     fn set_sources(&mut self, sources: Vec<Source>) {
         self.window.make_current();
+        let gl = self.window.gl();
         if self
             .textures
             .keys()
             .any(|id| !sources.iter().any(|s| s.id == *id))
         {
             unsafe {
-                self.window.gl.finish();
+                gl.finish();
             }
         }
         self.textures.retain(|id, texture| {
@@ -1455,11 +1657,11 @@ void main() {
                     for slot in &mut texture.slots {
                         slot.cuda_gl = None;
                         slot.hw_hold = None;
-                        self.window.gl.delete_texture(slot.id);
-                        self.window.gl.delete_texture(slot.chroma);
-                        self.window.gl.delete_texture(slot.chroma_v);
+                        gl.delete_texture(slot.id);
+                        gl.delete_texture(slot.chroma);
+                        gl.delete_texture(slot.chroma_v);
                         if let Some(fence) = slot.fence.take() {
-                            self.window.gl.delete_sync(fence);
+                            gl.delete_sync(fence);
                         }
                     }
                 }
@@ -1475,23 +1677,24 @@ void main() {
 impl Drop for Canvas {
     fn drop(&mut self) {
         self.window.make_current();
+        let gl = self.window.gl();
         unsafe {
-            self.window.gl.finish();
+            gl.finish();
             for t in self.textures.values_mut() {
                 for slot in &mut t.slots {
                     slot.cuda_gl = None;
                     slot.hw_hold = None;
-                    self.window.gl.delete_texture(slot.id);
-                    self.window.gl.delete_texture(slot.chroma);
+                    gl.delete_texture(slot.id);
+                    gl.delete_texture(slot.chroma);
                     if let Some(fence) = slot.fence.take() {
-                        self.window.gl.delete_sync(fence);
+                        gl.delete_sync(fence);
                     }
                 }
             }
-            self.window.gl.delete_texture(self.cursor_tex);
-            self.window.gl.delete_texture(self.overlay_tex);
-            self.window.gl.delete_program(self.program);
-            self.window.gl.delete_vertex_array(self.vao);
+            gl.delete_texture(self.cursor_tex);
+            gl.delete_texture(self.overlay_tex);
+            gl.delete_program(self.program);
+            gl.delete_vertex_array(self.vao);
         }
     }
 }
@@ -2024,6 +2227,7 @@ fn ui(
     let mut last_cursor_pos: Option<(i32, i32, bool)> = None;
     let mut sources: Vec<Source> = Vec::new();
     let mut monitors: Vec<Source> = Vec::new();
+    let mut apps: Vec<String> = Vec::new();
     let mut monitors_received = false;
     let mut auto_pick_pending = auto_pick_display;
     let mut window_mapped_at: Option<Instant> = None;
@@ -2043,13 +2247,13 @@ fn ui(
         *stats_renderer = unsafe {
             format!(
                 "{} ({})",
-                canvas.window.gl.get_parameter_string(glow::RENDERER),
-                canvas.window.gl.get_parameter_string(glow::VENDOR),
+                canvas.window.gl().get_parameter_string(glow::RENDERER),
+                canvas.window.gl().get_parameter_string(glow::VENDOR),
             )
         };
         let pref = DecodePreference::from_renderer(stats_renderer);
         pref_atomic.store(encode_pref(pref), Ordering::Release);
-        if canvas.window.egl.is_some() && canvas.gpu_import_enabled {
+        if canvas.window.egl().is_some() && canvas.gpu_import_enabled {
             export_flag.store(true, Ordering::Release);
         }
     };
@@ -2087,6 +2291,16 @@ fn ui(
                     }
                     if monitors != next_monitors {
                         monitors = next_monitors;
+                        if matches!(modal, ModalOverlay::Switcher { .. }) {
+                            for canvas in canvases.values_mut() {
+                                canvas.dirty = true;
+                            }
+                        }
+                    }
+                }
+                ServerMessage::Apps(next_apps) => {
+                    if apps != next_apps {
+                        apps = next_apps;
                         if matches!(modal, ModalOverlay::Switcher { .. }) {
                             for canvas in canvases.values_mut() {
                                 canvas.dirty = true;
@@ -2303,29 +2517,30 @@ fn ui(
             let events = canvas.window.events();
             let mut idx = 0;
             while idx < events.len() {
-                let mut event = events[idx];
+                let event = events[idx].clone();
                 idx += 1;
-                let kind = event.get_type();
-                if kind == xlib::ClientMessage {
+                if matches!(event, WindowEvent::Close) {
                     break 'ui;
                 }
                 if matches!(
-                    kind,
-                    xlib::FocusIn | xlib::KeyPress | xlib::ButtonPress | xlib::MotionNotify
+                    event,
+                    WindowEvent::FocusIn
+                        | WindowEvent::Key { down: true, .. }
+                        | WindowEvent::Button { down: true, .. }
+                        | WindowEvent::Motion { .. }
                 ) {
                     active_canvas_id = Some(canvas_id);
                 }
                 if matches!(
-                    kind,
-                    xlib::EnterNotify
-                        | xlib::MotionNotify
-                        | xlib::ButtonPress
-                        | xlib::ButtonRelease
+                    event,
+                    WindowEvent::Enter
+                        | WindowEvent::Motion { .. }
+                        | WindowEvent::Button { .. }
                 ) && !canvas.pointer_inside
                 {
                     canvas.pointer_inside = true;
                     canvas.dirty = true;
-                } else if kind == xlib::LeaveNotify
+                } else if matches!(event, WindowEvent::Leave)
                     && canvas.pointer_inside
                     && !canvas.window.is_grabbed()
                 {
@@ -2334,24 +2549,29 @@ fn ui(
                 }
                 // Filter X11 auto-repeat KeyRelease+KeyPress pairs on the configured escape key so
                 // holding the escape key for the cheatsheet never stutters.
-                if kind == xlib::KeyRelease
+                if let WindowEvent::Key {
+                    keysym,
+                    keycode,
+                    down: false,
+                    time,
+                    ..
+                } = event
                     && let Some(esc) = hotkey_state.config.escape_key
-                    && let Some(next) = events.get(idx)
-                    && next.get_type() == xlib::KeyPress
+                    && let Some(WindowEvent::Key {
+                        keycode: next_kc,
+                        down: true,
+                        time: next_time,
+                        ..
+                    }) = events.get(idx)
+                    && keycode == *next_kc
+                    && time == *next_time
+                    && keysym == esc.keysym
                 {
-                    let (same_key, is_esc) = unsafe {
-                        let same = event.key.keycode == next.key.keycode
-                            && event.key.time == next.key.time;
-                        let sym = (canvas.window.display.x.XLookupKeysym)(&mut event.key, 0);
-                        (same, sym == esc.keysym)
-                    };
-                    if same_key && is_esc {
-                        idx += 1;
-                        continue;
-                    }
+                    idx += 1;
+                    continue;
                 }
-                if kind == xlib::Expose || kind == xlib::ConfigureNotify {
-                    if kind == xlib::ConfigureNotify {
+                if matches!(event, WindowEvent::Expose | WindowEvent::Configure) {
+                    if matches!(event, WindowEvent::Configure) {
                         canvas.refresh_dpi_scale();
                         if auto_pick_pending {
                             last_configure_at = Some(Instant::now());
@@ -2359,7 +2579,7 @@ fn ui(
                     }
                     canvas.dirty = true;
                 }
-                if kind == xlib::UnmapNotify && grab_canvas == Some(canvas_id) {
+                if matches!(event, WindowEvent::Unmap) && grab_canvas == Some(canvas_id) {
                     canvas.window.ungrab_input();
                     grab_canvas = None;
                     grab_desired = false;
@@ -2368,13 +2588,9 @@ fn ui(
                         let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
                     }
                 }
-                let synthetic_grab_focus = kind == xlib::FocusOut
-                    && unsafe {
-                        event.focus_change.mode == xlib::NotifyUngrab
-                            || (grab_canvas == Some(canvas_id)
-                                && event.focus_change.mode == xlib::NotifyGrab)
-                    };
-                if kind == xlib::FocusOut && !synthetic_grab_focus {
+                let synthetic_grab_focus =
+                    matches!(event, WindowEvent::FocusOut { synthetic_grab: true });
+                if matches!(event, WindowEvent::FocusOut { synthetic_grab: false }) {
                     hotkey_state.reset();
                 }
 
@@ -2389,13 +2605,15 @@ fn ui(
 
                 // 2b. Modal overlay keyboard navigation (Esc, 1-9, 0, arrows, Enter, etc.).
                 if !matches!(modal, ModalOverlay::None)
-                    && matches!(kind, xlib::KeyPress | xlib::KeyRelease)
+                    && let WindowEvent::Key {
+                        keysym,
+                        state,
+                        down,
+                        ..
+                    } = event
                 {
-                    if kind == xlib::KeyPress {
-                        let keysym =
-                            unsafe { (canvas.window.display.x.XLookupKeysym)(&mut event.key, 0) };
-                        let state = unsafe { event.key.state };
-                        let total_slots = monitors.len() + 1;
+                    if down {
+                        let total_slots = monitors.len() + 1 + apps.len();
                         match keysym {
                             0xff1b => pending_actions.push(CardAction::CloseOverlay), // Escape
                             0xff0d | 0xff8d => {
@@ -2404,6 +2622,15 @@ fn ui(
                                     if let Some(m) = monitors.get(selected) {
                                         pending_actions.push(CardAction::SwitchSelection(
                                             Selection::Screen(m.title.clone()),
+                                        ));
+                                    } else if selected == monitors.len() {
+                                        pending_actions
+                                            .push(CardAction::SwitchSelection(Selection::Layout));
+                                    } else if let Some(app) =
+                                        apps.get(selected.saturating_sub(monitors.len() + 1))
+                                    {
+                                        pending_actions.push(CardAction::SwitchSelection(
+                                            Selection::App(app.clone()),
                                         ));
                                     } else {
                                         pending_actions
@@ -2457,16 +2684,16 @@ fn ui(
                 }
 
                 // 2c. Global viewer hotkeys (Moonlight Ctrl+Alt+Shift and/or Looking Glass escape key).
-                if matches!(kind, xlib::KeyPress | xlib::KeyRelease) {
-                    let (keysym, keycode, state) = unsafe {
-                        (
-                            (canvas.window.display.x.XLookupKeysym)(&mut event.key, 0),
-                            event.key.keycode,
-                            event.key.state,
-                        )
-                    };
+                if let WindowEvent::Key {
+                    keysym,
+                    keycode,
+                    state,
+                    down,
+                    ..
+                } = event
+                {
                     let (hk_consumed, hk_action) =
-                        hotkey_state.handle_key(keysym, keycode, state, kind == xlib::KeyPress);
+                        hotkey_state.handle_key(keysym, keycode, state, down);
                     if let Some(hk) = hk_action {
                         if let Some(ca) =
                             hotkey_to_card_action(hk, &monitors, &active_selection, &mut toast)
@@ -2482,14 +2709,17 @@ fn ui(
                 }
 
                 // 2d. Chord+Click zoom into a monitor while viewing Full Layout.
-                if kind == xlib::ButtonPress
-                    && unsafe {
-                        event.button.button == 1 && hotkey_state.is_chord_click(event.button.state)
-                    }
+                if let WindowEvent::Button {
+                    button: 1,
+                    down: true,
+                    x: bx,
+                    y: by,
+                    state,
+                } = event
+                    && hotkey_state.is_chord_click(state)
                     && matches!(active_selection, Selection::Layout)
                     && !monitors.is_empty()
                 {
-                    let (bx, by) = unsafe { (event.button.x, event.button.y) };
                     if let Some((_, rx, ry)) = canvas.hit(bx, by)
                         && let Some(m) = monitors.iter().find(|m| {
                             rx >= m.x
@@ -2508,7 +2738,7 @@ fn ui(
                 if !input_active {
                     continue;
                 }
-                if kind == xlib::KeyPress
+                if matches!(event, WindowEvent::Key { down: true, .. })
                     && matches!(host_status, StreamStatus::DisplayAsleep)
                     && last_auto_wake
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
@@ -2516,42 +2746,36 @@ fn ui(
                     let _ = commands.try_send(ClientMessage::Action(HostAction::WakeDisplay));
                     last_auto_wake = Some(Instant::now());
                 }
-                let input = unsafe {
-                    match kind {
-                        xlib::MotionNotify => {
-                            canvas
-                                .hit(event.motion.x, event.motion.y)
-                                .map(|(source, x, y)| {
-                                    focused = Some(source);
-                                    Input::Motion { source, x, y }
-                                })
+                let input = match event {
+                    WindowEvent::Motion { x, y } => canvas.hit(x, y).map(|(source, x, y)| {
+                        focused = Some(source);
+                        Input::Motion { source, x, y }
+                    }),
+                    WindowEvent::Button {
+                        button, down, x, y, ..
+                    } => canvas.hit(x, y).map(|(source, x, y)| {
+                        focused = Some(source);
+                        let _ = commands.try_send(ClientMessage::Input(Input::Motion {
+                            source,
+                            x,
+                            y,
+                        }));
+                        Input::Button {
+                            source,
+                            button,
+                            down,
                         }
-                        xlib::ButtonPress | xlib::ButtonRelease => canvas
-                            .hit(event.button.x, event.button.y)
-                            .map(|(source, x, y)| {
-                                focused = Some(source);
-                                let _ = commands.try_send(ClientMessage::Input(Input::Motion {
-                                    source,
-                                    x,
-                                    y,
-                                }));
-                                Input::Button {
-                                    source,
-                                    button: event.button.button,
-                                    down: kind == xlib::ButtonPress,
-                                }
-                            }),
-                        xlib::KeyPress | xlib::KeyRelease => focused
-                            .filter(|id| canvas.sources.iter().any(|s| s.id == *id))
-                            .or_else(|| canvas.sources.first().map(|s| s.id))
-                            .map(|source| Input::Key {
-                                source,
-                                keysym: (canvas.window.display.x.XLookupKeysym)(&mut event.key, 0),
-                                down: kind == xlib::KeyPress,
-                            }),
-                        xlib::FocusOut if !synthetic_grab_focus => Some(Input::ReleaseAll),
-                        _ => None,
-                    }
+                    }),
+                    WindowEvent::Key { keysym, down, .. } => focused
+                        .filter(|id| canvas.sources.iter().any(|s| s.id == *id))
+                        .or_else(|| canvas.sources.first().map(|s| s.id))
+                        .map(|source| Input::Key {
+                            source,
+                            keysym,
+                            down,
+                        }),
+                    WindowEvent::FocusOut { .. } if !synthetic_grab_focus => Some(Input::ReleaseAll),
+                    _ => None,
                 };
                 if let Some(input) = input {
                     ensure!(
@@ -2597,6 +2821,17 @@ fn ui(
                                 .position(|m| m.title == *name)
                                 .unwrap_or(0),
                             Selection::Layout => monitors.len(),
+                            Selection::App(app) => apps
+                                .iter()
+                                .position(|a| a.eq_ignore_ascii_case(app))
+                                .map(|i| monitors.len() + 1 + i)
+                                .unwrap_or_else(|| {
+                                    if !apps.is_empty() {
+                                        monitors.len() + 1
+                                    } else {
+                                        0
+                                    }
+                                }),
                             _ => 0,
                         };
                         modal = ModalOverlay::Switcher { selected: initial };
@@ -2617,7 +2852,7 @@ fn ui(
                         let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
                     }
                     fullscreen = !fullscreen;
-                    for canvas in canvases.values() {
+                    for canvas in canvases.values_mut() {
                         canvas.window.set_fullscreen(fullscreen);
                     }
                     toast = Some((
@@ -2758,14 +2993,8 @@ fn ui(
                     || window_mapped_at
                         .is_some_and(|t| t.elapsed() >= Duration::from_millis(120));
                 if settled {
-                    let win_rect = canvas
-                        .window
-                        .display
-                        .geometry(canvas.window.window)
-                        .unwrap_or((0, 0, canvas.window.width, canvas.window.height));
-                    let local_monitors = canvas.window.display.monitors().unwrap_or_default();
-                    let spans_multi = window_spans_multiple_monitors(win_rect, &local_monitors);
-                    Some((canvas.window.width, canvas.window.height, spans_multi))
+                    let spans_multi = canvas.window.spans_multiple_monitors();
+                    Some((canvas.window.width(), canvas.window.height(), spans_multi))
                 } else {
                     None
                 }
@@ -2940,6 +3169,7 @@ fn ui(
                 ModalOverlay::None => None,
                 ModalOverlay::Switcher { selected } => Some(OverlaySpec::Switcher {
                     monitors: monitors.clone(),
+                    apps: apps.clone(),
                     active_selection: active_selection.clone(),
                     selected_idx: selected,
                     fullscreen,
@@ -3000,9 +3230,7 @@ fn ui(
 
         // 5. Block cleanly on X11 FDs + wakeup eventfd until the next real timer deadline
         // (1 Hz idle watchdog; decoded frames and X11 input wake poll() immediately).
-        let already_pending = canvases
-            .values()
-            .any(|c| unsafe { (c.window.display.x.XPending)(c.window.display.raw) > 0 });
+        let already_pending = canvases.values().any(|c| c.window.has_pending_events());
         if already_pending {
             continue;
         }
@@ -3060,7 +3288,7 @@ fn ui(
     }
     stats.presentation_sizes = canvases
         .iter()
-        .map(|(id, canvas)| (*id, [canvas.window.width, canvas.window.height]))
+        .map(|(id, canvas)| (*id, [canvas.window.width(), canvas.window.height()]))
         .collect();
     let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
 

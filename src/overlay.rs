@@ -213,12 +213,19 @@ impl StatusCard {
                 accent: Accent::Blue,
                 title: "WAITING FOR APPLICATION".into(),
                 subtitle: format!("No visible {app} windows on the host"),
-                hint: "Open a window for this application to start streaming".into(),
-                buttons: vec![CardButton {
-                    label: "REFRESH".into(),
-                    action: CardAction::Host(HostAction::RefreshSources),
-                    primary: false,
-                }],
+                hint: "Open a window for this app, or choose another app or display".into(),
+                buttons: vec![
+                    CardButton {
+                        label: "SWITCH SOURCE".into(),
+                        action: CardAction::ToggleSwitcher,
+                        primary: true,
+                    },
+                    CardButton {
+                        label: "REFRESH".into(),
+                        action: CardAction::Host(HostAction::RefreshSources),
+                        primary: false,
+                    },
+                ],
                 footer_lines: Vec::new(),
             }),
             StreamStatus::ScreenUnavailable { name } => Some(Self {
@@ -226,12 +233,19 @@ impl StatusCard {
                 accent: Accent::Coral,
                 title: "DISPLAY UNAVAILABLE".into(),
                 subtitle: format!("Monitor {name} is disconnected or disabled"),
-                hint: "Reconnect or enable the display to resume".into(),
-                buttons: vec![CardButton {
-                    label: "REFRESH".into(),
-                    action: CardAction::Host(HostAction::RefreshSources),
-                    primary: false,
-                }],
+                hint: "Reconnect the display, or choose another display or app".into(),
+                buttons: vec![
+                    CardButton {
+                        label: "SWITCH SOURCE".into(),
+                        action: CardAction::ToggleSwitcher,
+                        primary: true,
+                    },
+                    CardButton {
+                        label: "REFRESH".into(),
+                        action: CardAction::Host(HostAction::RefreshSources),
+                        primary: false,
+                    },
+                ],
                 footer_lines: Vec::new(),
             }),
             StreamStatus::ScreenLocked { locker } => Some(Self {
@@ -1087,14 +1101,15 @@ pub fn render_cheatsheet_rgba(
     (canvas.data, hits)
 }
 
-/// Render the interactive DPI-aware spatial Display Switcher modal over a dimmed translucent
-/// backdrop, showing all host RandR monitors in their relative layout plus Full Layout,
-/// Fullscreen, Input, and Hotkeys controls.
+/// Render the interactive DPI-aware spatial Display & Application Switcher modal over a dimmed
+/// translucent backdrop, showing all host monitors in their relative layout, open host
+/// applications, Full Layout, Fullscreen, Input Grab, and Hotkeys controls.
 #[allow(clippy::too_many_arguments)]
 pub fn render_switcher_rgba(
     width: u32,
     height: u32,
     monitors: &[Source],
+    apps: &[String],
     active_selection: &Selection,
     selected_idx: usize,
     fullscreen: bool,
@@ -1112,7 +1127,7 @@ pub fn render_switcher_rgba(
     }
 
     let scale = effective_card_scale(width, height, dpi_scale);
-    let fit_limit = ((cw as f32 / 720.0).min(ch as f32 / 440.0)).max(0.5);
+    let fit_limit = ((cw as f32 / 720.0).min(ch as f32 / 480.0)).max(0.5);
     let s = scale.min(fit_limit).clamp(1.0, 3.0);
     let px = |base: f32| -> i32 { (base * s).round().max(1.0) as i32 };
     let title_scale = (1.5 * s).round().clamp(1.0, 4.0) as i32;
@@ -1123,12 +1138,28 @@ pub fn render_switcher_rgba(
     let accent_h = px(4.0);
     let accent = Accent::Blue.rgba();
     let btn_h = 8 * text_scale + px(14.0);
+    let app_chip_h = 8 * text_scale + px(12.0);
+    let show_apps = !apps.is_empty() && ch >= px(240.0);
+    let apps_section_h = if show_apps {
+        8 * text_scale + px(8.0) + app_chip_h + px(14.0)
+    } else {
+        0
+    };
 
     let panel_w = (cw - px(40.0)).clamp(220.min(cw - 8), px(760.0));
-    let map_h = px(180.0).min((ch - px(190.0)).max(px(80.0)));
-    let panel_h = (px(20.0) + 8 * title_scale + px(8.0) + 8 * text_scale + px(18.0) + map_h + px(20.0) + btn_h + px(18.0))
-        .min(ch - px(20.0))
-        .max(140);
+    let map_h = px(180.0).min((ch - px(190.0) - apps_section_h).max(px(72.0)));
+    let panel_h = (px(20.0)
+        + 8 * title_scale
+        + px(8.0)
+        + 8 * text_scale
+        + px(18.0)
+        + map_h
+        + apps_section_h
+        + px(20.0)
+        + btn_h
+        + px(18.0))
+    .min(ch - px(20.0))
+    .max(140);
     let panel_x = (cw - panel_w) / 2;
     let panel_y = (ch - panel_h) / 2;
 
@@ -1150,7 +1181,12 @@ pub fn render_switcher_rgba(
     );
 
     let mut y = panel_y + px(18.0);
-    draw_text(&mut canvas, panel_x + pad_x, y, "DISPLAY SWITCHER", title_scale, TEXT_PRIMARY);
+    let header = if show_apps {
+        "SOURCE SWITCHER"
+    } else {
+        "DISPLAY SWITCHER"
+    };
+    draw_text(&mut canvas, panel_x + pad_x, y, header, title_scale, TEXT_PRIMARY);
     let esc_hint = "[ESC] CLOSE";
     let esc_w = text_width(esc_hint, text_scale);
     draw_text(
@@ -1162,26 +1198,24 @@ pub fn render_switcher_rgba(
         TEXT_MUTED,
     );
     y += 8 * title_scale + px(6.0);
-    draw_text(
-        &mut canvas,
-        panel_x + pad_x,
-        y,
-        "Click a display, press 1-9 / 0 (Full Layout), or arrows + Enter",
-        text_scale,
-        TEXT_MUTED,
-    );
+    let sub = if show_apps {
+        "Click a display or app, press 1-9 / 0 (Full Layout), or arrows + Enter"
+    } else {
+        "Click a display, press 1-9 / 0 (Full Layout), or arrows + Enter"
+    };
+    draw_text(&mut canvas, panel_x + pad_x, y, sub, text_scale, TEXT_MUTED);
     y += 8 * text_scale + px(14.0);
 
     // Spatial mini-map container
     let map_x = panel_x + pad_x;
     let map_w = panel_w - pad_x * 2;
-    let actual_map_h = (panel_y + panel_h - btn_h - px(32.0) - y).max(px(64.0));
+    let actual_map_h = (panel_y + panel_h - btn_h - apps_section_h - px(32.0) - y).max(px(64.0));
     canvas.fill_rect(map_x, y, map_w, actual_map_h, [0x14, 0x16, 0x1d, 0xff]);
     canvas.stroke_rect(map_x, y, map_w, actual_map_h, px(1.0), CARD_BORDER);
 
     let mut hits = Vec::new();
     if monitors.is_empty() {
-        let msg = "No RandR monitors reported by host";
+        let msg = "No monitors reported by host";
         draw_text(
             &mut canvas,
             map_x + (map_w - text_width(msg, text_scale)) / 2,
@@ -1297,7 +1331,7 @@ pub fn render_switcher_rgba(
         }
     }
 
-    // Bottom action row: Full Layout, Fullscreen, Input, Hotkeys
+    // Bottom action row: Full Layout, Fullscreen, Grab, Hotkeys
     let is_layout = matches!(active_selection, Selection::Layout);
     let layout_selected = selected_idx == monitors.len();
     let buttons = [
@@ -1351,6 +1385,75 @@ pub fn render_switcher_rgba(
         pressed,
         &mut hits,
     );
+
+    // Applications row between the display mini-map and footer buttons.
+    if show_apps {
+        let apps_y = y + actual_map_h + px(10.0);
+        draw_text(&mut canvas, map_x, apps_y, "APPLICATIONS", text_scale, TEXT_MUTED);
+        let chip_y = apps_y + 8 * text_scale + px(6.0);
+        let chip_gap = px(8.0);
+        let chip_pad_x = px(10.0);
+        let mut cx = map_x;
+        let max_right = map_x + map_w;
+        for (app_idx, app) in apps.iter().enumerate() {
+            let is_active =
+                matches!(active_selection, Selection::App(sel) if sel.eq_ignore_ascii_case(app));
+            let is_selected = selected_idx == monitors.len() + 1 + app_idx;
+            let mut label = if app.chars().count() > 22 {
+                let short: String = app.chars().take(19).collect();
+                format!("{short}...")
+            } else {
+                app.clone()
+            };
+            if is_active {
+                label.push_str(" *");
+            }
+            let cw_chip = (text_width(&label, text_scale) + chip_pad_x * 2).min(map_w);
+            if cx + cw_chip > max_right {
+                break;
+            }
+            let hit_idx = hits.len();
+            let is_hovered = hovered == Some(hit_idx);
+            let is_pressed = pressed == Some(hit_idx);
+            let (fill, border, fg) = if is_pressed {
+                (blend_rgb(CARD_BG, accent, 28, 100), accent, TEXT_PRIMARY)
+            } else if is_hovered {
+                (
+                    blend_rgb(CARD_BG, accent, 48, 100),
+                    blend_rgb(accent, TEXT_PRIMARY, 35, 100),
+                    TEXT_PRIMARY,
+                )
+            } else if is_active || is_selected {
+                (blend_rgb(CARD_BG, accent, 32, 100), accent, TEXT_PRIMARY)
+            } else {
+                ([0x23, 0x26, 0x33, 0xff], CARD_BORDER, TEXT_PRIMARY)
+            };
+            canvas.fill_rect(cx, chip_y, cw_chip, app_chip_h, fill);
+            canvas.stroke_rect(
+                cx,
+                chip_y,
+                cw_chip,
+                app_chip_h,
+                if is_active || is_selected || is_hovered {
+                    px(1.5)
+                } else {
+                    px(1.0)
+                },
+                border,
+            );
+            let lx = cx + (cw_chip - text_width(&label, text_scale)).max(4) / 2;
+            let ly = chip_y + (app_chip_h - 8 * text_scale) / 2 + i32::from(is_pressed);
+            draw_text(&mut canvas, lx, ly, &label, text_scale, fg);
+            hits.push(ButtonHit {
+                x: cx,
+                y: chip_y,
+                width: cw_chip,
+                height: app_chip_h,
+                action: CardAction::SwitchSelection(Selection::App(app.clone())),
+            });
+            cx += cw_chip + chip_gap;
+        }
+    }
     (canvas.data, hits)
 }
 
@@ -1966,10 +2069,12 @@ mod tests {
                 primary: false,
             },
         ];
+        let apps = vec!["chromium".to_string(), "konsole".to_string()];
         let (sw_rgba, sw_hits) = render_switcher_rgba(
             1920,
             1080,
             &monitors,
+            &apps,
             &Selection::Screen("DP-0".into()),
             0,
             false,
@@ -1978,8 +2083,8 @@ mod tests {
             None,
             2.0,
         );
-        // 2 monitor tiles + 4 footer buttons = 6 interactive hit targets
-        assert_eq!(sw_hits.len(), 6);
+        // 2 monitor tiles + 4 footer buttons + 2 app chips = 8 interactive hit targets
+        assert_eq!(sw_hits.len(), 8);
         assert_eq!(
             sw_hits[0].action,
             CardAction::SwitchSelection(Selection::Screen("DP-0".into()))
@@ -1989,8 +2094,25 @@ mod tests {
             CardAction::SwitchSelection(Selection::Screen("DP-2".into()))
         );
         assert_eq!(sw_hits[2].action, CardAction::SwitchSelection(Selection::Layout));
+        assert_eq!(
+            sw_hits[6].action,
+            CardAction::SwitchSelection(Selection::App("chromium".into()))
+        );
+        assert_eq!(
+            sw_hits[7].action,
+            CardAction::SwitchSelection(Selection::App("konsole".into()))
+        );
         assert!(sw_hits[0].x + sw_hits[0].width <= sw_hits[1].x);
         assert!(sw_rgba.chunks_exact(4).any(|p| p == TEXT_PRIMARY));
+
+        // WaitingForApp card exposes Switch Source button that opens the shared switcher.
+        let waiting = StatusCard::from_status(&StreamStatus::WaitingForApp {
+            app: "Chromium".into(),
+        })
+        .unwrap();
+        let (_, wait_hits) =
+            render_card_rgba_interactive(1280, 720, &waiting, false, 1.0, None, None);
+        assert_eq!(wait_hits[0].action, CardAction::ToggleSwitcher);
 
         let cfg = HotkeyConfig::default();
         let (cs_rgba, cs_hits) = render_cheatsheet_rgba(1920, 1080, &cfg, false, None, None, 2.0);

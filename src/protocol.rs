@@ -210,6 +210,7 @@ pub enum ServerMessage {
     Performance(Vec<crate::metrics::HostTiming>),
     Sources(Vec<Source>),
     Monitors(Vec<Source>),
+    Apps(Vec<String>),
     Status(StreamStatus),
     Encoder {
         source: u64,
@@ -235,6 +236,117 @@ pub enum ServerMessage {
         visible: bool,
     },
     Error(String),
+}
+
+/// Match `(app, title)` window pairs against a `--app` query with case-insensitive exact match
+/// first, then unambiguous desktop-ID/token, substring, or title-segment fallback.
+pub fn match_app_indices(items: &[(&str, &str)], query: &str) -> Vec<usize> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let q_lower = q.to_ascii_lowercase();
+    let is_unambiguous = |indices: &[usize]| -> bool {
+        if indices.is_empty() {
+            return false;
+        }
+        let mut distinct: Vec<String> = Vec::new();
+        for &i in indices {
+            let key = items[i].0.trim().to_ascii_lowercase();
+            let key = if key.is_empty() {
+                format!("__idx_{i}")
+            } else {
+                key
+            };
+            if !distinct.contains(&key) {
+                distinct.push(key);
+                if distinct.len() > 1 {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    // Tier 1: exact case-insensitive match on app name/class.
+    let exact: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, (app, _))| !app.is_empty() && app.eq_ignore_ascii_case(q))
+        .map(|(i, _)| i)
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+
+    // Tier 2: reverse-DNS desktop ID or token match on app name (e.g. org.kde.konsole, chromium-browser).
+    let token: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, (app, _))| {
+            let trimmed = app
+                .trim()
+                .strip_suffix(".desktop")
+                .unwrap_or(app.trim());
+            !trimmed.is_empty()
+                && trimmed
+                    .split(['.', '-', '_', ' '])
+                    .any(|seg| !seg.is_empty() && seg.eq_ignore_ascii_case(q))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if is_unambiguous(&token) {
+        return token;
+    }
+
+    // Tier 3: case-insensitive substring match on app name when unambiguous.
+    let app_sub: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, (app, _))| app.to_ascii_lowercase().contains(&q_lower))
+        .map(|(i, _)| i)
+        .collect();
+    if is_unambiguous(&app_sub) {
+        return app_sub;
+    }
+
+    // Tier 4: case-insensitive window title segment or word match when unambiguous
+    // (e.g. custom-profile Chromium window titled "... - Chromium" with app_id "quest-claude-voice").
+    let title_match: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, title))| {
+            title.split(" - ").any(|seg| seg.trim().eq_ignore_ascii_case(q))
+                || title
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|word| !word.is_empty() && word.eq_ignore_ascii_case(q))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if is_unambiguous(&title_match) {
+        return title_match;
+    }
+
+    Vec::new()
+}
+
+/// Extract sorted, case-insensitively deduplicated open application names from window sources.
+pub fn extract_open_apps(sources: &[Source]) -> Vec<String> {
+    let mut apps: Vec<String> = Vec::new();
+    for s in sources {
+        if s.kind != "window" {
+            continue;
+        }
+        let app = s.app.trim();
+        if app.is_empty() || app.eq_ignore_ascii_case("IrohView") || app.eq_ignore_ascii_case("iroh-view") {
+            continue;
+        }
+        if !apps.iter().any(|existing| existing.eq_ignore_ascii_case(app)) {
+            apps.push(app.to_owned());
+        }
+    }
+    apps.sort_by_key(|a| a.to_ascii_lowercase());
+    apps
 }
 
 pub async fn write_message<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, msg: &T) -> Result<()> {
@@ -787,6 +899,33 @@ mod tests {
         let recovered = recovered.expect("4K FEC recovery failed");
         assert_eq!(recovered.data, frame.data);
         assert_eq!(reassembler.recovered_frames, 1);
+    }
+
+    #[test]
+    fn app_matching_handles_case_desktop_ids_and_unambiguous_titles() {
+        let windows = vec![
+            ("org.kde.konsole", "claude@laptop — Konsole"),
+            ("quest-claude-voice-second", "Voice rules - Claude - Chromium"),
+            ("quest-claude-voice-second", "Docs - Chromium"),
+        ];
+        // Reverse-DNS desktop ID matches both lower and upper case.
+        assert_eq!(match_app_indices(&windows, "konsole"), vec![0]);
+        assert_eq!(match_app_indices(&windows, "Konsole"), vec![0]);
+        // Custom-profile Chromium matches both "Chromium" and "chromium" unambiguously.
+        assert_eq!(match_app_indices(&windows, "Chromium"), vec![1, 2]);
+        assert_eq!(match_app_indices(&windows, "chromium"), vec![1, 2]);
+        // Exact match still works.
+        assert_eq!(
+            match_app_indices(&windows, "quest-claude-voice-second"),
+            vec![1, 2]
+        );
+        // Ambiguous match across two distinct apps must not guess.
+        let ambiguous = vec![
+            ("chromium-work", "Work - Chromium"),
+            ("chromium-personal", "Personal - Chromium"),
+        ];
+        assert!(match_app_indices(&ambiguous, "chromium").is_empty());
+        assert_eq!(match_app_indices(&ambiguous, "chromium-work"), vec![0]);
     }
 
     #[test]

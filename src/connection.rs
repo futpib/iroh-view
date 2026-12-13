@@ -95,8 +95,36 @@ pub fn validate_session(name: &str) -> Result<()> {
 }
 
 pub fn session_name() -> Result<String> {
+    if crate::desktop::is_wayland_host()
+        || (std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty())
+            && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()))
+    {
+        let wl = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
+        let base = Path::new(&wl)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("wayland-0");
+        let sanitized: String = base
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"_-".contains(&b) {
+                    b as char
+                } else {
+                    '-'
+                }
+            })
+            .take(64)
+            .collect();
+        let name = if sanitized.is_empty() {
+            "wayland-0".to_owned()
+        } else {
+            sanitized
+        };
+        validate_session(&name)?;
+        return Ok(name);
+    }
     let display = std::env::var("DISPLAY")
-        .context("DISPLAY is unset; run this in the X11 graphical session")?;
+        .context("DISPLAY is unset; run this in the graphical session")?;
     let (number, screen) = local_display(&display)?;
     Ok(if screen == 0 {
         format!("x11-{number}")
@@ -305,12 +333,20 @@ pub async fn connect(target: &ResolvedTarget) -> Result<Peer> {
             &std::fs::read(runtime_dir()?.join(format!("{name}.json")))
                 .context("session not published; start iroh-view host")?,
         )?;
-        let display = x11::Display::open()?;
-        ensure!(
-            local_display(&info.display)? == local_display(&display.name())?
-                && info.root == display.root(),
-            "local connections must use the same graphical session; use SSH for another session"
-        );
+        if let Some(expected_wl) = info.display.strip_prefix("wayland:") {
+            let current_wl = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+            ensure!(
+                current_wl == expected_wl,
+                "local connections must use the same graphical session; use SSH for another session"
+            );
+        } else {
+            let display = x11::Display::open()?;
+            ensure!(
+                local_display(&info.display)? == local_display(&display.name())?
+                    && info.root == display.root(),
+                "local connections must use the same graphical session; use SSH for another session"
+            );
+        }
         let mut socket = UnixStream::connect(socket_path(name)?).await?;
         ensure!(
             socket.peer_cred()?.uid() == unsafe { libc::geteuid() },

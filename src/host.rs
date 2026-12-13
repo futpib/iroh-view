@@ -54,8 +54,128 @@ impl Drop for ReaderGuard {
     }
 }
 
+enum HostSession {
+    X11(x11::Display),
+    Wayland(crate::wayland::WaylandDisplay),
+}
+
+impl HostSession {
+    fn open() -> Result<Self> {
+        if crate::desktop::is_wayland_host() {
+            Ok(Self::Wayland(crate::wayland::WaylandDisplay::open()?))
+        } else {
+            Ok(Self::X11(x11::Display::open()?))
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Self::X11(d) => d.name(),
+            Self::Wayland(d) => d.name(),
+        }
+    }
+
+    fn root(&self) -> u64 {
+        match self {
+            Self::X11(d) => d.root(),
+            Self::Wayland(_) => 0,
+        }
+    }
+
+    fn is_wayland(&self) -> bool {
+        matches!(self, Self::Wayland(_))
+    }
+
+    fn sources(&self) -> Result<Vec<Source>> {
+        match self {
+            Self::X11(d) => d.sources(),
+            Self::Wayland(d) => d.sources(),
+        }
+    }
+
+    fn monitors(&self) -> Result<Vec<Source>> {
+        match self {
+            Self::X11(d) => d.monitors(),
+            Self::Wayland(d) => d.monitors(),
+        }
+    }
+
+    fn select(&self, selection: &Selection) -> Result<Vec<Source>> {
+        match self {
+            Self::X11(d) => d.select(selection),
+            Self::Wayland(d) => d.select(selection),
+        }
+    }
+
+    fn inspect_selection_status(&self, selection: &Selection, selected: &[Source]) -> StreamStatus {
+        match self {
+            Self::X11(d) => d.inspect_selection_status(selection, selected),
+            Self::Wayland(d) => d.inspect_selection_status(selection, selected),
+        }
+    }
+
+    fn wake_display(&self) -> Result<()> {
+        match self {
+            Self::X11(d) => d.wake_display(),
+            Self::Wayland(d) => d.wake_display(),
+        }
+    }
+
+    fn restore_window(&self, id: u64, maximize: bool) -> Result<()> {
+        match self {
+            Self::X11(d) => d.restore_window(id, maximize),
+            Self::Wayland(d) => d.restore_window(id, maximize),
+        }
+    }
+
+    fn restore_app(&self, app: &str, maximize: bool) -> Result<usize> {
+        match self {
+            Self::X11(d) => d.restore_app(app, maximize),
+            Self::Wayland(d) => d.restore_app(app, maximize),
+        }
+    }
+}
+
+enum HostInputSink {
+    X11(x11::InputSink),
+    Wayland(crate::wayland::WaylandInputSink),
+}
+
+impl HostInputSink {
+    fn open(isolated: bool, prefer_uinput: bool) -> Result<Self> {
+        if crate::desktop::is_wayland_host() {
+            Ok(Self::Wayland(crate::wayland::WaylandInputSink::open()?))
+        } else {
+            Ok(Self::X11(x11::InputSink::new_with_options(
+                isolated,
+                prefer_uinput,
+            )?))
+        }
+    }
+
+    fn on_sources_changed(&mut self) {
+        if let Self::Wayland(w) = self {
+            w.refresh_coordinates();
+        }
+    }
+
+    fn set_stream_status(&mut self, status: &StreamStatus) {
+        match self {
+            Self::X11(x) => x.set_stream_status(status),
+            Self::Wayland(w) => w.set_stream_status(status),
+        }
+    }
+
+    fn apply(&mut self, input: &Input, sources: &[Source]) {
+        match self {
+            Self::X11(x) => x.apply(input, sources),
+            Self::Wayland(w) => w.apply(input, sources),
+        }
+    }
+}
+
 pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
-    let display = x11::Display::open()?;
+    let display = HostSession::open()?;
     let name = session.unwrap_or(connection::session_name()?);
     connection::validate_session(&name)?;
     let dir = connection::runtime_dir()?;
@@ -89,6 +209,11 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
         _lock: lock,
     };
     let display_name = display.name();
+    let display_kind = if display.is_wayland() {
+        "Wayland display"
+    } else {
+        "X11 display"
+    };
     drop(display);
     let endpoint = connection::endpoint(no_relay).await?;
     if !no_relay {
@@ -97,7 +222,7 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
     let grants: Grants = Arc::default();
     let limit = Arc::new(Semaphore::new(8));
     eprintln!(
-        "Publishing session {name}; X11 display {display_name}; endpoint {}",
+        "Publishing session {name}; {display_kind} {display_name}; endpoint {}",
         endpoint.id()
     );
     eprintln!("Host ready: waiting for an authenticated viewer; video has not started.");
@@ -152,8 +277,13 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
 /// SSH-authenticated `authorized_client`, writes `BootstrapReply` to stdout, serves
 /// that single connection (`List` or `Subscribe`), and exits as soon as it ends.
 pub async fn run_oneshot(authorized_client: EndpointId, no_relay: bool) -> Result<()> {
-    let display = x11::Display::open()?;
+    let display = HostSession::open()?;
     let display_name = display.name();
+    let display_kind = if display.is_wayland() {
+        "Wayland display"
+    } else {
+        "X11 display"
+    };
     drop(display);
     let endpoint = connection::endpoint(no_relay).await?;
     if !no_relay {
@@ -166,7 +296,7 @@ pub async fn run_oneshot(authorized_client: EndpointId, no_relay: bool) -> Resul
     };
     write_message(&mut tokio::io::stdout(), &reply).await?;
     eprintln!(
-        "One-shot host ready; X11 display {display_name}; endpoint {}; waiting for {authorized_client}",
+        "One-shot host ready; {display_kind} {display_name}; endpoint {}; waiting for {authorized_client}",
         endpoint.id()
     );
 
@@ -366,6 +496,22 @@ enum CaptureBackend {
 }
 
 impl CaptureBackend {
+    fn resolve_mode<'a>(requested: &'a str, env_cap: &'a str) -> &'a str {
+        if !requested.is_empty() && requested != "auto" {
+            requested
+        } else if !env_cap.is_empty() {
+            env_cap
+        } else {
+            "auto"
+        }
+    }
+
+    fn wants_pipewire(requested: &str) -> bool {
+        let env_cap = std::env::var("IROH_VIEW_CAPTURE").unwrap_or_default();
+        let mode = Self::resolve_mode(requested, &env_cap);
+        mode == "pipewire" || (mode == "auto" && crate::desktop::is_wayland_host())
+    }
+
     fn open(
         source: &Source,
         fps: u32,
@@ -374,15 +520,14 @@ impl CaptureBackend {
         mirror_guard: bool,
     ) -> Result<Self> {
         let env_cap = std::env::var("IROH_VIEW_CAPTURE").unwrap_or_default();
-        let mode = if !requested.is_empty() && requested != "auto" {
-            requested
-        } else if !env_cap.is_empty() {
-            env_cap.as_str()
-        } else {
-            "auto"
-        };
-        if mode == "pipewire" {
-            return Ok(Self::PipeWire(crate::wayland::PipeWireCapture::open(fps)?));
+        let mode = Self::resolve_mode(requested, &env_cap);
+        if mode == "pipewire" || (mode == "auto" && crate::desktop::is_wayland_host()) {
+            let pw = if let Ok(wl) = crate::wayland::WaylandDisplay::open() {
+                crate::wayland::PipeWireCapture::open_for_source(&wl, source, fps, gpu)?
+            } else {
+                crate::wayland::PipeWireCapture::open(fps)?
+            };
+            return Ok(Self::PipeWire(pw));
         }
         if mode == "kms" {
             let kms_result = crate::drm_kms::KmsCapture::open(source.width, source.height);
@@ -480,8 +625,17 @@ impl CaptureBackend {
     }
 
     fn disable_gpu(&mut self, error: &anyhow::Error) {
-        if let Self::X11(c) = self {
-            c.disable_gpu(error);
+        match self {
+            Self::X11(c) => c.disable_gpu(error),
+            Self::PipeWire(pw) => pw.disable_gpu(error),
+            Self::Kms { .. } => (),
+        }
+    }
+
+    fn dimensions(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::PipeWire(pw) => pw.dimensions(),
+            Self::X11(_) | Self::Kms { .. } => None,
         }
     }
 
@@ -496,7 +650,8 @@ impl CaptureBackend {
     fn take_damage(&mut self) -> Option<bool> {
         match self {
             Self::X11(c) => c.take_damage(),
-            Self::Kms { .. } | Self::PipeWire(_) => None,
+            Self::PipeWire(pw) => pw.take_damage(),
+            Self::Kms { .. } => None,
         }
     }
 }
@@ -522,7 +677,7 @@ struct Track {
 impl Track {
     #[allow(clippy::too_many_arguments)]
     fn spawn(
-        source: Source,
+        mut source: Source,
         fps: u32,
         bitrate: u32,
         encoder_choice: &str,
@@ -533,25 +688,63 @@ impl Track {
         sequence: Arc<AtomicU64>,
         tx: mpsc::Sender<Output>,
     ) -> Result<Self> {
-        let mut encoder = Encoder::new_with_options(
-            source.width,
-            source.height,
-            fps,
-            bitrate,
-            encoder_choice,
-            qp,
-            options,
-        )?;
-        let preparer = encoder
-            .take_preparer()
-            .context("encoder missing frame preparer")?;
-        let capture = CaptureBackend::open(
-            &source,
-            fps,
-            preparer.gpu_conversion(),
-            capture_choice,
-            mirror_guard,
-        )?;
+        let (mut encoder, preparer, capture) = if CaptureBackend::wants_pipewire(capture_choice) {
+            let allow_dmabuf = encoder_choice != "libx264";
+            let mut capture = CaptureBackend::open(
+                &source,
+                fps,
+                allow_dmabuf,
+                capture_choice,
+                mirror_guard,
+            )?;
+            if let Some((pw_w, pw_h)) = capture.dimensions()
+                && pw_w >= 2
+                && pw_h >= 2
+            {
+                source.width = pw_w;
+                source.height = pw_h;
+            }
+            let mut encoder = Encoder::new_with_options(
+                source.width,
+                source.height,
+                fps,
+                bitrate,
+                encoder_choice,
+                qp,
+                options,
+            )?;
+            let preparer = encoder
+                .take_preparer()
+                .context("encoder missing frame preparer")?;
+            if !preparer.gpu_conversion() {
+                capture.disable_gpu(&anyhow::anyhow!(
+                    "encoder {} uses CPU input frames",
+                    encoder.name
+                ));
+            }
+            (encoder, preparer, capture)
+        } else {
+            let mut encoder = Encoder::new_with_options(
+                source.width,
+                source.height,
+                fps,
+                bitrate,
+                encoder_choice,
+                qp,
+                options,
+            )?;
+            let preparer = encoder
+                .take_preparer()
+                .context("encoder missing frame preparer")?;
+            let capture = CaptureBackend::open(
+                &source,
+                fps,
+                preparer.gpu_conversion(),
+                capture_choice,
+                mirror_guard,
+            )?;
+            (encoder, preparer, capture)
+        };
         let encoder_name = encoder.name.clone();
         let low_power = encoder.low_power;
         let actual_qp = encoder.qp;
@@ -662,7 +855,7 @@ enum WatchCommand {
     Select(Selection),
 }
 
-fn apply_host_action(display: &x11::Display, selection: &Selection, action: &HostAction) {
+fn apply_host_action(display: &HostSession, selection: &Selection, action: &HostAction) {
     let result = match action {
         HostAction::WakeDisplay => display.wake_display(),
         HostAction::RestoreWindow { id, maximize } => {
@@ -700,7 +893,7 @@ fn input(
     isolated: bool,
     prefer_uinput: bool,
 ) -> Result<()> {
-    let mut sink = x11::InputSink::new_with_options(isolated, prefer_uinput)?;
+    let mut sink = HostInputSink::open(isolated, prefer_uinput)?;
     let mut sources: Vec<Source> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         match commands.recv_timeout(Duration::from_millis(100)) {
@@ -712,6 +905,7 @@ fn input(
                     sink.apply(&Input::ReleaseAll, &[]);
                 }
                 sources = selected;
+                sink.on_sources_changed();
             }
             Ok(InputCommand::Status(status)) => sink.set_stream_status(&status),
             Ok(InputCommand::Event(event)) => sink.apply(&event, &sources),
@@ -747,7 +941,8 @@ fn capture(
     input: Option<std::sync::mpsc::SyncSender<InputCommand>>,
     load: Arc<Mutex<LiveHostLoad>>,
 ) -> Result<()> {
-    let initial_display = x11::Display::open()?;
+    let initial_display = HostSession::open()?;
+    let is_wayland = initial_display.is_wayland();
     let initial_selected = initial_display.select(&request.selection)?;
     let initial_monitors = initial_display.monitors().unwrap_or_default();
     let initial_status =
@@ -760,8 +955,8 @@ fn capture(
     );
     drop(initial_display);
 
-    // Poll X11 window/monitor metadata and status on a background thread so XQueryTree/
-    // XGetWindowProperty round-trips never stall the 60 fps video capture loop.
+    // Poll window/monitor metadata and status on a background thread so round-trips
+    // never stall the 60 fps video capture loop.
     let (source_tx, source_rx) =
         std::sync::mpsc::sync_channel::<Result<(Vec<Source>, StreamStatus, Option<Vec<Source>>)>>(4);
     let (refresh_tx, refresh_rx) = std::sync::mpsc::sync_channel::<WatchCommand>(8);
@@ -773,7 +968,7 @@ fn capture(
     std::thread::Builder::new()
         .name("source-watch".into())
         .spawn(move || {
-            let Ok(display) = x11::Display::open() else {
+            let Ok(display) = HostSession::open() else {
                 return;
             };
             let mut last = watch_initial;
@@ -857,7 +1052,11 @@ fn capture(
     let mut measured = Instant::now();
     let mut load_measured = Instant::now();
     let mut cumulative_producer_drops = 0u64;
-    let mut cursor = crate::cursor::CursorTracker::open().ok();
+    let mut cursor = if is_wayland {
+        None
+    } else {
+        crate::cursor::CursorTracker::open().ok()
+    };
     let mut pending_cursor_shape: Option<ServerMessage> = None;
     let period = Duration::from_secs_f64(1.0 / request.fps as f64);
     let mut next_frame = Instant::now();
@@ -890,7 +1089,9 @@ fn capture(
                         false
                     }
                 });
-                for source in &selected {
+                let mut selected = selected;
+                let mut dims_adjusted = false;
+                for source in &mut selected {
                     if tracks.get(&source.id).is_some_and(|t| {
                         t.source.width != source.width || t.source.height != source.height
                     }) {
@@ -919,6 +1120,12 @@ fn capture(
                             seq,
                             tx.clone(),
                         )?;
+                        if track.source.width != source.width || track.source.height != source.height
+                        {
+                            source.width = track.source.width;
+                            source.height = track.source.height;
+                            dims_adjusted = true;
+                        }
                         eprintln!(
                             "Source ready: {} 0x{:x} {:?}, {}x{}; encoder={}; capture={}; quality={}",
                             source.kind,
@@ -940,6 +1147,12 @@ fn capture(
                         }))?;
                         entry.insert(track);
                     }
+                }
+                if dims_adjusted {
+                    if let Some(input) = &input {
+                        input.send(InputCommand::Sources(selected.clone()))?;
+                    }
+                    tx.blocking_send(Output::Control(ServerMessage::Sources(selected.clone())))?;
                 }
                 sources = selected;
                 if let Some(c) = &mut cursor {
@@ -1272,7 +1485,7 @@ async fn serve(conn: Connection) -> Result<()> {
     .await??;
     let request = match first {
         ClientMessage::List => {
-            let sources = tokio::task::spawn_blocking(|| x11::Display::open()?.sources()).await??;
+            let sources = tokio::task::spawn_blocking(|| HostSession::open()?.sources()).await??;
             write_message(&mut send, &ServerMessage::Sources(sources)).await?;
             send.finish()?;
             let _ = tokio::time::timeout(Duration::from_secs(3), send.stopped()).await;

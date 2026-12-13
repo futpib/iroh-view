@@ -178,3 +178,139 @@ fn oneshot_bootstrap_ignores_stale_sockets_serves_authorized_client_and_exits() 
         assert!(status.success(), "oneshot host exited with {status}");
     });
 }
+
+#[test]
+#[ignore = "requires an active Wayland/KWin session"]
+fn oneshot_wayland_bootstrap_streams_live_video_and_accepts_input() {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+
+        // Simulate SSH environment: no DISPLAY, no WAYLAND_DISPLAY, no XAUTHORITY, XDG_SESSION_TYPE=tty.
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(["bootstrap", "--session", "auto", "--no-relay"])
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("XAUTHORITY")
+            .env("XDG_SESSION_TYPE", "tty")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let request =
+            serde_json::to_vec(&serde_json::json!({"version": 1, "client": client.id()})).unwrap();
+        write_frame(child.stdin.as_mut().unwrap(), &request).await;
+
+        let reply_bytes = tokio::time::timeout(
+            Duration::from_secs(15),
+            read_frame(child.stdout.as_mut().unwrap()),
+        )
+        .await
+        .expect("oneshot Wayland bootstrap timed out");
+        let reply: Value = serde_json::from_slice(&reply_bytes).unwrap();
+        assert_eq!(reply["version"], 1);
+        let addr: iroh::EndpointAddr = serde_json::from_value(reply["addr"].clone()).unwrap();
+
+        let conn = client.connect(addr, b"iroh-view/1").await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+
+        let subscribe = serde_json::json!({
+            "Subscribe": {
+                "profile": true,
+                "selection": "Layout",
+                "fps": 30,
+                "bitrate": 12000,
+                "adaptive_bitrate": false,
+                "fec": 0,
+                "qp": null,
+                "encoder": "auto",
+                "audio": true,
+                "input": true,
+                "local_isolated_input": false,
+                "bit10": false,
+                "hdr": false,
+                "yuv444": false,
+                "intra_refresh": false,
+                "capture": "auto",
+                "quality": "auto",
+                "mirror_guard": true
+            }
+        });
+        write_frame(&mut send, &serde_json::to_vec(&subscribe).unwrap()).await;
+
+        // Send benign ReleaseAll to verify input thread starts without error.
+        write_frame(
+            &mut send,
+            &serde_json::to_vec(&serde_json::json!({"Input": "ReleaseAll"})).unwrap(),
+        )
+        .await;
+
+        let mut got_sources = false;
+        let mut got_encoder = false;
+        let mut datagrams = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline && (!got_encoder || datagrams == 0) {
+            tokio::select! {
+                d = conn.read_datagram() => {
+                    let bytes = d.expect("datagram read failed");
+                    assert!(bytes.len() > 32 && (&bytes[..4] == b"IV01" || &bytes[..4] == b"IV02"));
+                    datagrams += 1;
+                }
+                msg = read_frame(&mut recv) => {
+                    let val: Value = serde_json::from_slice(&msg).unwrap();
+                    eprintln!("control msg: {val}");
+                    if let Some(err) = val.get("Error") {
+                        panic!("host reported stream error: {err}");
+                    }
+                    if val.get("Sources").is_some() {
+                        got_sources = true;
+                    }
+                    if let Some(enc) = val.get("Encoder") {
+                        got_encoder = true;
+                        eprintln!("negotiated encoder: {enc}");
+                    }
+                }
+            }
+        }
+        assert!(got_sources, "never received Sources");
+        assert!(got_encoder, "never received Encoder");
+        assert!(datagrams > 0, "never received encoded video datagrams");
+
+        // Keep stream open 1.5s more to verify static desktop keepalive doesn't fail/error.
+        let keepalive_end = tokio::time::Instant::now() + Duration::from_millis(1500);
+        while tokio::time::Instant::now() < keepalive_end {
+            tokio::select! {
+                _ = tokio::time::sleep_until(keepalive_end) => break,
+                d = conn.read_datagram() => {
+                    if d.is_ok() { datagrams += 1; }
+                }
+                msg = read_frame(&mut recv) => {
+                    let val: Value = serde_json::from_slice(&msg).unwrap();
+                    if let Some(err) = val.get("Error") {
+                        panic!("host reported stream error during keepalive: {err}");
+                    }
+                    if let Some(perf) = val.get("Performance") {
+                        eprintln!("performance: {perf}");
+                    }
+                }
+            }
+        }
+        eprintln!("received {datagrams} total video datagrams from live Wayland KWin stream");
+
+        write_frame(&mut send, &serde_json::to_vec("Stop").unwrap()).await;
+        conn.close(0u32.into(), b"done");
+        client.close().await;
+        drop(child.stdin.take());
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("oneshot host did not exit")
+            .unwrap();
+        assert!(status.success(), "oneshot host exited with {status}");
+    });
+}

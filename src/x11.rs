@@ -1,8 +1,8 @@
-use crate::protocol::{Input, MAX_SOURCES, Selection, Source, StreamStatus};
+use crate::protocol::{Input, MAX_SOURCES, Selection, Source, StreamStatus, TouchPhase};
 use anyhow::{Result, bail, ensure};
 use glow::HasContext;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::{CStr, CString},
     path::PathBuf,
     ptr,
@@ -1943,11 +1943,103 @@ impl InputSink {
         let source_id = match input {
             Input::Motion { source, .. }
             | Input::Button { source, .. }
-            | Input::Key { source, .. } => Some(*source),
-            Input::ReleaseAll => None,
+            | Input::Key { source, .. }
+            | Input::Touch {
+                source,
+                phase: TouchPhase::Down | TouchPhase::Motion,
+                ..
+            } => Some(*source),
+            Input::Touch {
+                phase: TouchPhase::Up | TouchPhase::Cancel | TouchPhase::Frame,
+                ..
+            }
+            | Input::ReleaseAll => None,
         };
         let source = source_id.and_then(|id| sources.iter().find(|s| s.id == id));
         if source_id.is_some() && source.is_none() {
+            return;
+        }
+        // Route touchscreen events exclusively through the dedicated /dev/uinput MT Type-B
+        // virtual touchscreen device (XTest has no touch protocol and must stay pointer-only).
+        if let Input::Touch {
+            id,
+            phase,
+            x,
+            y,
+            major,
+            minor,
+            orientation,
+            pressure,
+            ..
+        } = input
+        {
+            if !self.isolated
+                && self.uinput_mode != InputBackendMode::ForceXTest
+                && self.uinput.is_none()
+                && !self.uinput_attempted
+            {
+                self.uinput_attempted = true;
+                match crate::uinput::UinputSink::open() {
+                    Ok(dev) => {
+                        eprintln!("Touch input received: enabled /dev/uinput virtual touchscreen");
+                        self.uinput = Some(dev);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "Touch input received but /dev/uinput is unavailable ({e:#}); grant uinput access for native X11 touchscreen support"
+                        );
+                    }
+                }
+            }
+            if !self.isolated
+                && !self.screen_locked
+                && matches!(phase, TouchPhase::Down)
+                && let Some(s) = source
+                && s.kind == "window"
+            {
+                let _ = self.raise_window(s.id);
+            }
+            if let Some(u) = &mut self.uinput
+                && u.has_touchscreen()
+            {
+                let (root_w, root_h) = unsafe {
+                    (
+                        (self.display.x.XDisplayWidth)(self.display.raw, self.display.screen)
+                            .max(1) as u32,
+                        (self.display.x.XDisplayHeight)(self.display.raw, self.display.screen)
+                            .max(1) as u32,
+                    )
+                };
+                let props = crate::uinput::TouchContactProps {
+                    major: *major,
+                    minor: *minor,
+                    orientation: *orientation,
+                    pressure: *pressure,
+                };
+                match phase {
+                    TouchPhase::Down => {
+                        let s = source.unwrap();
+                        let root_x = s.x + (*x).clamp(0, s.width.saturating_sub(1) as i32);
+                        let root_y = s.y + (*y).clamp(0, s.height.saturating_sub(1) as i32);
+                        let _ = u.touch_down(*id, root_x, root_y, root_w, root_h, props);
+                    }
+                    TouchPhase::Motion => {
+                        let s = source.unwrap();
+                        let root_x = s.x + (*x).clamp(0, s.width.saturating_sub(1) as i32);
+                        let root_y = s.y + (*y).clamp(0, s.height.saturating_sub(1) as i32);
+                        let _ = u.touch_motion(*id, root_x, root_y, root_w, root_h, props);
+                    }
+                    TouchPhase::Up => {
+                        let _ = u.touch_up(*id);
+                    }
+                    TouchPhase::Cancel => {
+                        u.touch_cancel();
+                    }
+                    TouchPhase::Frame => {
+                        let _ = u.touch_frame();
+                    }
+                }
+            }
             return;
         }
         let use_uinput = self.should_use_uinput();
@@ -2323,6 +2415,183 @@ pub(crate) fn pick_window_on_display(display_name: Option<&str>) -> Result<u64> 
     Ok(window)
 }
 
+#[derive(Default)]
+struct Xi2TouchValuators {
+    major_num: Option<i32>,
+    minor_num: Option<i32>,
+    orientation_num: Option<i32>,
+    pressure_num: Option<i32>,
+    pressure_min: f64,
+    pressure_max: f64,
+}
+
+struct Xi2TouchState {
+    xi2: xinput2::XInput2,
+    opcode: i32,
+    direct_devices: HashMap<i32, Xi2TouchValuators>,
+}
+
+impl Xi2TouchState {
+    fn open(display: &Display, window: u64) -> Option<Self> {
+        let mut opcode = 0;
+        let mut event = 0;
+        let mut error = 0;
+        let has_xi = unsafe {
+            (display.x.XQueryExtension)(
+                display.raw,
+                c"XInputExtension".as_ptr(),
+                &mut opcode,
+                &mut event,
+                &mut error,
+            ) != 0
+        };
+        if !has_xi {
+            return None;
+        }
+        let xi2 = xinput2::XInput2::open().ok()?;
+        let mut major = 2;
+        let mut minor = 2;
+        let rc = unsafe { (xi2.XIQueryVersion)(display.raw, &mut major, &mut minor) };
+        if rc != 0 || major < 2 || (major == 2 && minor < 2) {
+            return None;
+        }
+        let mut state = Self {
+            xi2,
+            opcode,
+            direct_devices: HashMap::new(),
+        };
+        state.refresh_and_select(display, window);
+        Some(state)
+    }
+
+    fn refresh_and_select(&mut self, display: &Display, window: u64) {
+        self.direct_devices.clear();
+        let atom_major = display.atom("Abs MT Touch Major");
+        let atom_minor = display.atom("Abs MT Touch Minor");
+        let atom_orient = display.atom("Abs MT Orientation");
+        let atom_pressure = display.atom("Abs MT Pressure");
+
+        unsafe {
+            let mut count = 0;
+            let devs = (self.xi2.XIQueryDevice)(display.raw, xinput2::XIAllDevices, &mut count);
+            if !devs.is_null() {
+                for dev in std::slice::from_raw_parts(devs, count.max(0) as usize) {
+                    if dev._use != xinput2::XISlavePointer || dev.enabled == 0 {
+                        continue;
+                    }
+                    let classes =
+                        std::slice::from_raw_parts(dev.classes, dev.num_classes.max(0) as usize);
+                    let mut is_direct_touch = false;
+                    let mut vals = Xi2TouchValuators::default();
+                    for &cls in classes {
+                        if cls.is_null() {
+                            continue;
+                        }
+                        if (*cls)._type == xinput2::XITouchClass {
+                            let tc = &*(cls as *const xinput2::XITouchClassInfo);
+                            if tc.mode == xinput2::XIDirectTouch {
+                                is_direct_touch = true;
+                            }
+                        } else if (*cls)._type == xinput2::XIValuatorClass {
+                            let vc = &*(cls as *const xinput2::XIValuatorClassInfo);
+                            if vc.label != 0 {
+                                if vc.label == atom_major {
+                                    vals.major_num = Some(vc.number);
+                                } else if vc.label == atom_minor {
+                                    vals.minor_num = Some(vc.number);
+                                } else if vc.label == atom_orient {
+                                    vals.orientation_num = Some(vc.number);
+                                } else if vc.label == atom_pressure && vc.max > vc.min {
+                                    vals.pressure_num = Some(vc.number);
+                                    vals.pressure_min = vc.min;
+                                    vals.pressure_max = vc.max;
+                                }
+                            }
+                        }
+                    }
+                    if is_direct_touch {
+                        self.direct_devices.insert(dev.deviceid, vals);
+                    }
+                }
+                (self.xi2.XIFreeDeviceInfo)(devs);
+            }
+
+            // Always listen for hierarchy changes on XIAllDevices so hotplugged touchscreens work.
+            let mut hier_mask = [0u8; 4];
+            let hb = xinput2::XI_HierarchyChanged as usize;
+            hier_mask[hb >> 3] |= 1 << (hb & 7);
+            let mut masks: Vec<xinput2::XIEventMask> = Vec::with_capacity(self.direct_devices.len() + 1);
+            masks.push(xinput2::XIEventMask {
+                deviceid: xinput2::XIAllDevices,
+                mask_len: hier_mask.len() as i32,
+                mask: hier_mask.as_mut_ptr(),
+            });
+
+            // Select touch events ONLY on direct touchscreen slave devices so touchpads and mice
+            // remain strictly on normal pointer events.
+            let mut touch_mask = [0u8; 4];
+            for ev_type in [
+                xinput2::XI_TouchBegin,
+                xinput2::XI_TouchUpdate,
+                xinput2::XI_TouchEnd,
+            ] {
+                let b = ev_type as usize;
+                touch_mask[b >> 3] |= 1 << (b & 7);
+            }
+            let dev_ids: Vec<i32> = self.direct_devices.keys().copied().collect();
+            for dev_id in dev_ids {
+                masks.push(xinput2::XIEventMask {
+                    deviceid: dev_id,
+                    mask_len: touch_mask.len() as i32,
+                    mask: touch_mask.as_mut_ptr(),
+                });
+            }
+            let _ = (self.xi2.XISelectEvents)(
+                display.raw,
+                window,
+                masks.as_mut_ptr(),
+                masks.len() as i32,
+            );
+            (display.x.XFlush)(display.raw);
+        }
+    }
+
+    unsafe fn decode_valuators(
+        vals: &Xi2TouchValuators,
+        state: &xinput2::XIValuatorState,
+    ) -> (Option<u32>, Option<u32>, Option<i32>, Option<u16>) {
+        if state.mask.is_null() || state.values.is_null() || state.mask_len <= 0 {
+            return (None, None, None, None);
+        }
+        let mask = unsafe { std::slice::from_raw_parts(state.mask, state.mask_len as usize) };
+        let mut major = None;
+        let mut minor = None;
+        let mut orientation = None;
+        let mut pressure = None;
+        let mut val_idx = 0usize;
+        for num in 0..(state.mask_len * 8) {
+            let byte = mask[(num >> 3) as usize];
+            if (byte & (1 << (num & 7))) == 0 {
+                continue;
+            }
+            let v = unsafe { *state.values.add(val_idx) };
+            val_idx += 1;
+            if vals.major_num == Some(num) && v >= 0.0 {
+                major = Some(v.round() as u32);
+            } else if vals.minor_num == Some(num) && v >= 0.0 {
+                minor = Some(v.round() as u32);
+            } else if vals.orientation_num == Some(num) {
+                orientation = Some((v * 10.0).round() as i32);
+            } else if vals.pressure_num == Some(num) {
+                let norm = ((v - vals.pressure_min) / (vals.pressure_max - vals.pressure_min))
+                    .clamp(0.0, 1.0);
+                pressure = Some((norm * 1000.0).round() as u16);
+            }
+        }
+        (major, minor, orientation, pressure)
+    }
+}
+
 pub struct GlWindow {
     pub display: Display,
     pub gl: glow::Context,
@@ -2331,6 +2600,7 @@ pub struct GlWindow {
     pub egl: Option<crate::graphics::Egl>,
     context: glx::GLXContext,
     colormap: u64,
+    xi2_touch: Option<Xi2TouchState>,
     hand_cursor: Option<u64>,
     hand_active: bool,
     remote_cursor: Option<u64>,
@@ -2372,6 +2642,7 @@ impl GlWindow {
             let (window, colormap) = created?;
             match egl.attach(window) {
                 Ok(gl) => {
+                    let xi2_touch = Xi2TouchState::open(&display, window);
                     (display.x.XMapWindow)(display.raw, window);
                     (display.x.XFlush)(display.raw);
                     Ok(Self {
@@ -2382,6 +2653,7 @@ impl GlWindow {
                         egl: Some(egl),
                         context: ptr::null_mut(),
                         colormap,
+                        xi2_touch,
                         hand_cursor: None,
                         hand_active: false,
                         remote_cursor: None,
@@ -2534,6 +2806,7 @@ impl GlWindow {
                     std::mem::transmute(f);
                 swap(display.raw, window, 0);
             }
+            let xi2_touch = Xi2TouchState::open(&display, window);
             (display.x.XMapWindow)(display.raw, window);
             (display.x.XFlush)(display.raw);
             Ok(Self {
@@ -2544,6 +2817,7 @@ impl GlWindow {
                 egl: None,
                 context,
                 colormap,
+                xi2_touch,
                 hand_cursor: None,
                 hand_active: false,
                 remote_cursor: None,
@@ -2749,6 +3023,71 @@ impl GlWindow {
                             down: kind == xlib::KeyPress,
                             time: e.key.time as u32,
                         })
+                    }
+                    xlib::GenericEvent => {
+                        let mut cookie = e.generic_event_cookie;
+                        let mut touch_ev = None;
+                        let mut refresh_hier = false;
+                        if let Some(xi) = self.xi2_touch.as_ref()
+                            && cookie.extension == xi.opcode
+                            && (self.display.x.XGetEventData)(self.display.raw, &mut cookie) != 0
+                        {
+                            match cookie.evtype {
+                                xinput2::XI_HierarchyChanged => {
+                                    refresh_hier = true;
+                                }
+                                xinput2::XI_TouchBegin
+                                | xinput2::XI_TouchUpdate
+                                | xinput2::XI_TouchEnd => {
+                                    if !cookie.data.is_null() {
+                                        let dev = &*(cookie.data as *const xinput2::XIDeviceEvent);
+                                        if let Some(vals) = xi.direct_devices.get(&dev.sourceid) {
+                                            let phase = match cookie.evtype {
+                                                xinput2::XI_TouchBegin => TouchPhase::Down,
+                                                xinput2::XI_TouchUpdate => TouchPhase::Motion,
+                                                _ => TouchPhase::Up,
+                                            };
+                                            let (major, minor, orientation, pressure) =
+                                                Xi2TouchState::decode_valuators(
+                                                    vals,
+                                                    &dev.valuators,
+                                                );
+                                            touch_ev = Some(WindowEvent::Touch {
+                                                id: dev.detail,
+                                                phase,
+                                                x: dev.event_x.round() as i32,
+                                                y: dev.event_y.round() as i32,
+                                                major,
+                                                minor,
+                                                orientation,
+                                                pressure,
+                                            });
+                                        }
+                                    }
+                                }
+                                _ => (),
+                            }
+                            (self.display.x.XFreeEventData)(self.display.raw, &mut cookie);
+                        }
+                        if refresh_hier
+                            && let Some(xi) = self.xi2_touch.as_mut()
+                        {
+                            xi.refresh_and_select(&self.display, self.window);
+                        }
+                        if let Some(te) = touch_ev {
+                            out.push(te);
+                            out.push(WindowEvent::Touch {
+                                id: 0,
+                                phase: TouchPhase::Frame,
+                                x: 0,
+                                y: 0,
+                                major: None,
+                                minor: None,
+                                orientation: None,
+                                pressure: None,
+                            });
+                        }
+                        None
                     }
                     _ => None,
                 }

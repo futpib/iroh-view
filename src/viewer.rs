@@ -585,6 +585,7 @@ struct Canvas {
     overlay_buttons: Vec<crate::overlay::ButtonHit>,
     overlay_hovered: Option<usize>,
     overlay_pressed: Option<usize>,
+    overlay_touch_id: Option<i32>,
     overlay_opaque: bool,
     scale_override: Option<f32>,
     dpi_scale: f32,
@@ -735,6 +736,7 @@ void main() {
                 overlay_buttons: Vec::new(),
                 overlay_hovered: None,
                 overlay_pressed: None,
+                overlay_touch_id: None,
                 overlay_opaque: false,
                 scale_override,
                 dpi_scale,
@@ -1223,6 +1225,27 @@ void main() {
             .map(|s| (s.id, (x - s.x as f32) as i32, (y - s.y as f32) as i32))
     }
 
+    fn map_to_source(&self, source_id: u64, x: i32, y: i32) -> Option<(i32, i32)> {
+        let src = self.sources.iter().find(|s| s.id == source_id)?;
+        let (left, top, scale) = self.viewport();
+        let (bx, by, _, _) = self.bounds();
+        let lx = ((x as f32 - left) / scale + bx - src.x as f32).round() as i32;
+        let ly = ((y as f32 - top) / scale + by - src.y as f32).round() as i32;
+        Some((
+            lx.clamp(0, src.width.saturating_sub(1) as i32),
+            ly.clamp(0, src.height.saturating_sub(1) as i32),
+        ))
+    }
+
+    fn scale_touch_length(&self, len: Option<u32>) -> Option<u32> {
+        let v = len?;
+        let (_, _, scale) = self.viewport();
+        if scale <= 0.0 {
+            return Some(v);
+        }
+        Some(((v as f32) / scale).round().max(0.0) as u32)
+    }
+
     fn draw(
         &mut self,
         host_status: &StreamStatus,
@@ -1557,6 +1580,61 @@ void main() {
                 }
                 (self.overlay_opaque, None)
             }
+            WindowEvent::Touch {
+                id,
+                phase,
+                x,
+                y,
+                ..
+            } => match phase {
+                TouchPhase::Down => {
+                    if let Some(idx) = self.button_at(x, y) {
+                        self.overlay_pressed = Some(idx);
+                        self.overlay_touch_id = Some(id);
+                        self.dirty = true;
+                        return (true, None);
+                    }
+                    (self.overlay_opaque, None)
+                }
+                TouchPhase::Motion => {
+                    if self.overlay_touch_id == Some(id) {
+                        let hit = self.button_at(x, y);
+                        if hit != self.overlay_hovered {
+                            self.overlay_hovered = hit;
+                            self.dirty = true;
+                        }
+                        return (true, None);
+                    }
+                    (self.overlay_opaque, None)
+                }
+                TouchPhase::Up => {
+                    if self.overlay_touch_id == Some(id) {
+                        self.overlay_touch_id = None;
+                        self.overlay_hovered = None;
+                        let pressed = self.overlay_pressed.take();
+                        let hit = self.button_at(x, y);
+                        self.dirty = true;
+                        if let Some(idx) = pressed
+                            && hit == Some(idx)
+                        {
+                            let action = self.overlay_buttons.get(idx).map(|b| b.action.clone());
+                            return (true, action);
+                        }
+                        return (true, None);
+                    }
+                    (self.overlay_opaque, None)
+                }
+                TouchPhase::Cancel => {
+                    if self.overlay_touch_id.take().is_some() {
+                        self.overlay_hovered = None;
+                        self.overlay_pressed = None;
+                        self.dirty = true;
+                        return (true, None);
+                    }
+                    (self.overlay_opaque, None)
+                }
+                TouchPhase::Frame => (self.overlay_touch_id.is_some() || self.overlay_opaque, None),
+            },
             _ => (false, None),
         }
     }
@@ -1952,6 +2030,7 @@ pub async fn run(
     }
     let host_version = peer.host_version.clone();
     let negotiated_capabilities = peer.capabilities.list();
+    let touch_supported = peer.capabilities.has(cap::TOUCH);
     write_message(&mut peer.send, &ClientMessage::Subscribe(request.clone())).await?;
     let wake = Arc::new(WakeFd::new()?);
     let stop = Arc::new(AtomicBool::new(false));
@@ -2147,6 +2226,7 @@ pub async fn run(
             hotkeys,
             scale_override,
             duration,
+            touch_supported,
         )
     });
 
@@ -2208,6 +2288,7 @@ fn ui(
     hotkey_config: HotkeyConfig,
     scale_override: Option<f32>,
     duration: Option<u64>,
+    touch_supported: bool,
 ) -> Result<Stats> {
     let mut stats = Stats {
         decoder: "FFmpeg H264 software; NV12 upload".into(),
@@ -2281,6 +2362,9 @@ fn ui(
     let mut upload_time = crate::metrics::Samples::default();
     let mut present_time = crate::metrics::Samples::default();
     let mut focused = None;
+    let mut active_touches: HashMap<i32, (u64, i32, i32)> = HashMap::new();
+    let mut touch_frame_dirty = false;
+    let mut legacy_touch_id: Option<i32> = None;
     let start = Instant::now();
     let mut last_frame = Instant::now();
     let mut pollfds: Vec<libc::pollfd> = Vec::new();
@@ -2543,6 +2627,10 @@ fn ui(
                         | WindowEvent::Key { down: true, .. }
                         | WindowEvent::Button { down: true, .. }
                         | WindowEvent::Motion { .. }
+                        | WindowEvent::Touch {
+                            phase: TouchPhase::Down,
+                            ..
+                        }
                 ) {
                     active_canvas_id = Some(canvas_id);
                 }
@@ -2753,7 +2841,14 @@ fn ui(
                 if !input_active {
                     continue;
                 }
-                if matches!(event, WindowEvent::Key { down: true, .. })
+                if matches!(
+                    event,
+                    WindowEvent::Key { down: true, .. }
+                        | WindowEvent::Touch {
+                            phase: TouchPhase::Down,
+                            ..
+                        }
+                )
                     && matches!(host_status, StreamStatus::DisplayAsleep)
                     && last_auto_wake
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
@@ -2789,7 +2884,180 @@ fn ui(
                             keysym,
                             down,
                         }),
-                    WindowEvent::FocusOut { .. } if !synthetic_grab_focus => Some(Input::ReleaseAll),
+                    WindowEvent::Touch {
+                        id,
+                        phase,
+                        x,
+                        y,
+                        major,
+                        minor,
+                        orientation,
+                        pressure,
+                    } => {
+                        if touch_supported {
+                            match phase {
+                                TouchPhase::Down => canvas.hit(x, y).map(|(source, sx, sy)| {
+                                    focused = Some(source);
+                                    active_touches.insert(id, (source, sx, sy));
+                                    touch_frame_dirty = true;
+                                    Input::Touch {
+                                        source,
+                                        id,
+                                        phase: TouchPhase::Down,
+                                        x: sx,
+                                        y: sy,
+                                        major: canvas.scale_touch_length(major),
+                                        minor: canvas.scale_touch_length(minor),
+                                        orientation,
+                                        pressure,
+                                    }
+                                }),
+                                TouchPhase::Motion => {
+                                    if let Some(&(source, _, _)) = active_touches.get(&id)
+                                        && let Some((sx, sy)) = canvas.map_to_source(source, x, y)
+                                    {
+                                        active_touches.insert(id, (source, sx, sy));
+                                        touch_frame_dirty = true;
+                                        Some(Input::Touch {
+                                            source,
+                                            id,
+                                            phase: TouchPhase::Motion,
+                                            x: sx,
+                                            y: sy,
+                                            major: canvas.scale_touch_length(major),
+                                            minor: canvas.scale_touch_length(minor),
+                                            orientation,
+                                            pressure,
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                }
+                                TouchPhase::Up => {
+                                    if let Some((source, last_x, last_y)) = active_touches.remove(&id)
+                                    {
+                                        let (sx, sy) = canvas
+                                            .map_to_source(source, x, y)
+                                            .unwrap_or((last_x, last_y));
+                                        touch_frame_dirty = true;
+                                        Some(Input::Touch {
+                                            source,
+                                            id,
+                                            phase: TouchPhase::Up,
+                                            x: sx,
+                                            y: sy,
+                                            major: None,
+                                            minor: None,
+                                            orientation: None,
+                                            pressure: None,
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                }
+                                TouchPhase::Cancel => {
+                                    touch_frame_dirty = false;
+                                    if let Some((_, (source, _, _))) = active_touches.drain().next() {
+                                        Some(Input::Touch {
+                                            source,
+                                            id: 0,
+                                            phase: TouchPhase::Cancel,
+                                            x: 0,
+                                            y: 0,
+                                            major: None,
+                                            minor: None,
+                                            orientation: None,
+                                            pressure: None,
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                }
+                                TouchPhase::Frame => {
+                                    if touch_frame_dirty {
+                                        touch_frame_dirty = false;
+                                        let source = active_touches
+                                            .values()
+                                            .next()
+                                            .map(|(s, _, _)| *s)
+                                            .or(focused)
+                                            .or_else(|| canvas.sources.first().map(|s| s.id))
+                                            .unwrap_or(0);
+                                        Some(Input::Touch {
+                                            source,
+                                            id: 0,
+                                            phase: TouchPhase::Frame,
+                                            x: 0,
+                                            y: 0,
+                                            major: None,
+                                            minor: None,
+                                            orientation: None,
+                                            pressure: None,
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                        } else {
+                            // Best-effort single-finger fallback ONLY when the remote host does
+                            // not advertise the `touch` capability.
+                            match phase {
+                                TouchPhase::Down if legacy_touch_id.is_none() => {
+                                    canvas.hit(x, y).map(|(source, sx, sy)| {
+                                        focused = Some(source);
+                                        legacy_touch_id = Some(id);
+                                        active_touches.insert(id, (source, sx, sy));
+                                        let _ = commands.try_send(ClientMessage::Input(
+                                            Input::Motion {
+                                                source,
+                                                x: sx,
+                                                y: sy,
+                                            },
+                                        ));
+                                        Input::Button {
+                                            source,
+                                            button: 1,
+                                            down: true,
+                                        }
+                                    })
+                                }
+                                TouchPhase::Motion if legacy_touch_id == Some(id) => {
+                                    if let Some(&(source, _, _)) = active_touches.get(&id)
+                                        && let Some((sx, sy)) = canvas.map_to_source(source, x, y)
+                                    {
+                                        active_touches.insert(id, (source, sx, sy));
+                                        Some(Input::Motion {
+                                            source,
+                                            x: sx,
+                                            y: sy,
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                }
+                                TouchPhase::Up | TouchPhase::Cancel
+                                    if legacy_touch_id == Some(id)
+                                        || (phase == TouchPhase::Cancel
+                                            && legacy_touch_id.is_some()) =>
+                                {
+                                    let tid = legacy_touch_id.take().unwrap_or(id);
+                                    active_touches.remove(&tid).map(|(source, _, _)| Input::Button {
+                                        source,
+                                        button: 1,
+                                        down: false,
+                                    })
+                                }
+                                _ => None,
+                            }
+                        }
+                    }
+                    WindowEvent::FocusOut { .. } if !synthetic_grab_focus => {
+                        active_touches.clear();
+                        legacy_touch_id = None;
+                        touch_frame_dirty = false;
+                        Some(Input::ReleaseAll)
+                    }
                     _ => None,
                 };
                 if let Some(input) = input {

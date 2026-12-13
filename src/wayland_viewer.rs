@@ -1,6 +1,7 @@
-use crate::graphics::Egl;
+use crate::{graphics::Egl, protocol::TouchPhase};
 use anyhow::{Result, bail, ensure};
 use std::{
+    collections::HashMap,
     ffi::{CStr, CString, c_char, c_int, c_void},
     ptr,
     sync::OnceLock,
@@ -21,6 +22,16 @@ pub enum WindowEvent {
     Motion { x: i32, y: i32 },
     Button { button: u32, down: bool, x: i32, y: i32, state: u32 },
     Key { keysym: u64, keycode: u32, state: u32, down: bool, time: u32 },
+    Touch {
+        id: i32,
+        phase: TouchPhase,
+        x: i32,
+        y: i32,
+        major: Option<u32>,
+        minor: Option<u32>,
+        orientation: Option<i32>,
+        pressure: Option<u16>,
+    },
 }
 
 // ============================================================================
@@ -112,6 +123,17 @@ struct WlKeyboardListener {
     key: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32, u32)>,
     modifiers: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, u32)>,
     repeat_info: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32)>,
+}
+
+#[repr(C)]
+struct WlTouchListener {
+    down: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, *mut c_void, i32, i32, i32)>,
+    up: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, i32)>,
+    motion: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, u32, i32, i32, i32)>,
+    frame: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    cancel: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    shape: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32, i32)>,
+    orientation: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32)>,
 }
 
 #[repr(C)]
@@ -417,6 +439,7 @@ struct WlClientLib {
     seat_iface: *const WlInterface,
     pointer_iface: *const WlInterface,
     keyboard_iface: *const WlInterface,
+    touch_iface: *const WlInterface,
 }
 
 unsafe impl Send for WlClientLib {}
@@ -480,6 +503,7 @@ fn wl_lib() -> Result<&'static WlClientLib> {
             seat_iface: sym!(client, "wl_seat_interface"),
             pointer_iface: sym!(client, "wl_pointer_interface"),
             keyboard_iface: sym!(client, "wl_keyboard_interface"),
+            touch_iface: sym!(client, "wl_touch_interface"),
         })
     });
     match res {
@@ -854,6 +878,17 @@ impl ShmCursor {
 // Wayland Window state & listeners
 // ============================================================================
 
+#[derive(Clone, Debug)]
+struct PendingTouch {
+    id: i32,
+    phase: TouchPhase,
+    x: i32,
+    y: i32,
+    major: Option<u32>,
+    minor: Option<u32>,
+    orientation: Option<i32>,
+}
+
 struct WlInner {
     lib: &'static WlClientLib,
     display: *mut c_void,
@@ -868,6 +903,7 @@ struct WlInner {
     seat: *mut c_void,
     pointer: *mut c_void,
     keyboard: *mut c_void,
+    touch: *mut c_void,
     cursor_shape_dev: *mut c_void,
     surface: *mut c_void,
     cursor_surface: *mut c_void,
@@ -898,6 +934,8 @@ struct WlInner {
     pointer_y: i32,
     axis_accum_v: f64,
     axis_accum_h: f64,
+    touch_positions: HashMap<i32, (i32, i32)>,
+    pending_touches: Vec<PendingTouch>,
     xkb: Option<XkbState>,
 
     hand_active: bool,
@@ -1358,6 +1396,22 @@ unsafe extern "C" fn on_seat_capabilities(data: *mut c_void, seat: *mut c_void, 
             st.keyboard = k;
         }
     }
+    if (caps & 4) != 0 && st.touch.is_null() {
+        let mut args = [WlArg { o: ptr::null_mut() }];
+        let t = unsafe {
+            (lib.proxy_marshal_array_flags)(seat, 2, lib.touch_iface, ver, 0, args.as_mut_ptr())
+        };
+        if !t.is_null() {
+            unsafe {
+                (lib.proxy_add_listener)(
+                    t,
+                    (&WL_TOUCH_LISTENER as *const WlTouchListener).cast(),
+                    data,
+                );
+            }
+            st.touch = t;
+        }
+    }
 }
 
 unsafe extern "C" fn on_seat_name(_: *mut c_void, _: *mut c_void, _: *const c_char) {}
@@ -1616,6 +1670,203 @@ static WL_KEYBOARD_LISTENER: WlKeyboardListener = WlKeyboardListener {
     repeat_info: Some(on_keyboard_repeat),
 };
 
+unsafe extern "C" fn on_touch_down(
+    data: *mut c_void,
+    _: *mut c_void,
+    _serial: u32,
+    _time: u32,
+    surface: *mut c_void,
+    id: i32,
+    sx: i32,
+    sy: i32,
+) {
+    let st = unsafe { &mut *(data as *mut WlInner) };
+    if surface != st.surface {
+        return;
+    }
+    let (px, py) = st.logical_to_physical(f64::from(sx) / 256.0, f64::from(sy) / 256.0);
+    st.touch_positions.insert(id, (px, py));
+    st.pending_touches.push(PendingTouch {
+        id,
+        phase: TouchPhase::Down,
+        x: px,
+        y: py,
+        major: None,
+        minor: None,
+        orientation: None,
+    });
+}
+
+unsafe extern "C" fn on_touch_up(
+    data: *mut c_void,
+    _: *mut c_void,
+    _serial: u32,
+    _time: u32,
+    id: i32,
+) {
+    let st = unsafe { &mut *(data as *mut WlInner) };
+    if let Some((px, py)) = st.touch_positions.remove(&id) {
+        st.pending_touches.push(PendingTouch {
+            id,
+            phase: TouchPhase::Up,
+            x: px,
+            y: py,
+            major: None,
+            minor: None,
+            orientation: None,
+        });
+    }
+}
+
+unsafe extern "C" fn on_touch_motion(
+    data: *mut c_void,
+    _: *mut c_void,
+    _time: u32,
+    id: i32,
+    sx: i32,
+    sy: i32,
+) {
+    let st = unsafe { &mut *(data as *mut WlInner) };
+    if !st.touch_positions.contains_key(&id) {
+        return;
+    }
+    let (px, py) = st.logical_to_physical(f64::from(sx) / 256.0, f64::from(sy) / 256.0);
+    st.touch_positions.insert(id, (px, py));
+    if let Some(p) = st
+        .pending_touches
+        .iter_mut()
+        .rev()
+        .find(|p| p.id == id && p.phase == TouchPhase::Motion)
+    {
+        p.x = px;
+        p.y = py;
+    } else {
+        st.pending_touches.push(PendingTouch {
+            id,
+            phase: TouchPhase::Motion,
+            x: px,
+            y: py,
+            major: None,
+            minor: None,
+            orientation: None,
+        });
+    }
+}
+
+unsafe extern "C" fn on_touch_shape(
+    data: *mut c_void,
+    _: *mut c_void,
+    id: i32,
+    major_fixed: i32,
+    minor_fixed: i32,
+) {
+    let st = unsafe { &mut *(data as *mut WlInner) };
+    let Some(&(px, py)) = st.touch_positions.get(&id) else {
+        return;
+    };
+    let scale = f64::from(st.physical_width.max(1)) / f64::from(st.logical_width.max(1));
+    let major = ((f64::from(major_fixed) / 256.0).max(0.0) * scale).round() as u32;
+    let minor = ((f64::from(minor_fixed) / 256.0).max(0.0) * scale).round() as u32;
+    if let Some(p) = st.pending_touches.iter_mut().rev().find(|p| p.id == id) {
+        p.major = Some(major);
+        p.minor = Some(minor);
+    } else {
+        st.pending_touches.push(PendingTouch {
+            id,
+            phase: TouchPhase::Motion,
+            x: px,
+            y: py,
+            major: Some(major),
+            minor: Some(minor),
+            orientation: None,
+        });
+    }
+}
+
+unsafe extern "C" fn on_touch_orientation(
+    data: *mut c_void,
+    _: *mut c_void,
+    id: i32,
+    orientation_fixed: i32,
+) {
+    let st = unsafe { &mut *(data as *mut WlInner) };
+    let Some(&(px, py)) = st.touch_positions.get(&id) else {
+        return;
+    };
+    // Convert Wayland degrees (wl_fixed_t) into tenths of a degree.
+    let deg10 = ((f64::from(orientation_fixed) / 256.0) * 10.0).round() as i32;
+    if let Some(p) = st.pending_touches.iter_mut().rev().find(|p| p.id == id) {
+        p.orientation = Some(deg10);
+    } else {
+        st.pending_touches.push(PendingTouch {
+            id,
+            phase: TouchPhase::Motion,
+            x: px,
+            y: py,
+            major: None,
+            minor: None,
+            orientation: Some(deg10),
+        });
+    }
+}
+
+unsafe extern "C" fn on_touch_frame(data: *mut c_void, _: *mut c_void) {
+    let st = unsafe { &mut *(data as *mut WlInner) };
+    if st.pending_touches.is_empty() {
+        return;
+    }
+    for p in st.pending_touches.drain(..) {
+        st.events.push(WindowEvent::Touch {
+            id: p.id,
+            phase: p.phase,
+            x: p.x,
+            y: p.y,
+            major: p.major,
+            minor: p.minor,
+            orientation: p.orientation,
+            pressure: None,
+        });
+    }
+    st.events.push(WindowEvent::Touch {
+        id: 0,
+        phase: TouchPhase::Frame,
+        x: 0,
+        y: 0,
+        major: None,
+        minor: None,
+        orientation: None,
+        pressure: None,
+    });
+}
+
+unsafe extern "C" fn on_touch_cancel(data: *mut c_void, _: *mut c_void) {
+    let st = unsafe { &mut *(data as *mut WlInner) };
+    st.pending_touches.clear();
+    if !st.touch_positions.is_empty() {
+        st.touch_positions.clear();
+        st.events.push(WindowEvent::Touch {
+            id: 0,
+            phase: TouchPhase::Cancel,
+            x: 0,
+            y: 0,
+            major: None,
+            minor: None,
+            orientation: None,
+            pressure: None,
+        });
+    }
+}
+
+static WL_TOUCH_LISTENER: WlTouchListener = WlTouchListener {
+    down: Some(on_touch_down),
+    up: Some(on_touch_up),
+    motion: Some(on_touch_motion),
+    frame: Some(on_touch_frame),
+    cancel: Some(on_touch_cancel),
+    shape: Some(on_touch_shape),
+    orientation: Some(on_touch_orientation),
+};
+
 // ============================================================================
 // Public Native Wayland OpenGL Window
 // ============================================================================
@@ -1650,6 +1901,7 @@ impl WaylandWindow {
             seat: ptr::null_mut(),
             pointer: ptr::null_mut(),
             keyboard: ptr::null_mut(),
+            touch: ptr::null_mut(),
             cursor_shape_dev: ptr::null_mut(),
             surface: ptr::null_mut(),
             cursor_surface: ptr::null_mut(),
@@ -1678,6 +1930,8 @@ impl WaylandWindow {
             pointer_y: 0,
             axis_accum_v: 0.0,
             axis_accum_h: 0.0,
+            touch_positions: HashMap::new(),
+            pending_touches: Vec::new(),
             xkb: XkbState::new(),
             hand_active: false,
             remote_cursor: None,
@@ -2165,6 +2419,7 @@ fn cleanup_wl_inner(inner: &mut WlInner) {
             &mut inner.surface,
             &mut inner.pointer,
             &mut inner.keyboard,
+            &mut inner.touch,
             &mut inner.seat,
             &mut inner.shortcuts_inhibit_mgr,
             &mut inner.cursor_shape_mgr,

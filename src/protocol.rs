@@ -33,6 +33,7 @@ pub mod cap {
     pub const YUV444: &str = "yuv444";
     pub const INTRA_REFRESH: &str = "intra_refresh";
     pub const MIRROR_GUARD: &str = "mirror_guard";
+    pub const TOUCH: &str = "touch";
 }
 
 /// Capabilities advertised by this build of `iroh-view`.
@@ -54,6 +55,7 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     cap::YUV444,
     cap::INTRA_REFRESH,
     cap::MIRROR_GUARD,
+    cap::TOUCH,
 ];
 
 pub fn local_capabilities() -> Vec<String> {
@@ -437,6 +439,15 @@ pub enum ClientMessage {
     Stop,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TouchPhase {
+    Down,
+    Motion,
+    Up,
+    Cancel,
+    Frame,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Input {
     Motion {
@@ -453,6 +464,21 @@ pub enum Input {
         source: u64,
         keysym: u64,
         down: bool,
+    },
+    Touch {
+        source: u64,
+        id: i32,
+        phase: TouchPhase,
+        x: i32,
+        y: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        major: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        minor: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orientation: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pressure: Option<u16>,
     },
     ReleaseAll,
 }
@@ -1328,14 +1354,62 @@ mod tests {
 
         let caps = NegotiatedCapabilities::negotiate(
             LOCAL_CAPABILITIES,
-            &[cap::MONITORS.into(), cap::STATUS.into(), "future_cap".into()],
+            &[cap::MONITORS.into(), cap::STATUS.into(), cap::TOUCH.into(), "future_cap".into()],
         );
         assert!(caps.has(cap::MONITORS));
         assert!(caps.has(cap::STATUS));
+        assert!(caps.has(cap::TOUCH));
         assert!(!caps.has(cap::APPS));
         assert!(!caps.has(cap::FEC));
         assert!(caps.peer_only.contains("future_cap"));
         assert!(caps.local_only.contains(cap::APPS));
+
+        // Verify Input::Touch round-trips cleanly with both full and omitted optional contact metadata.
+        let touch_full = Input::Touch {
+            source: 42,
+            id: 2,
+            phase: TouchPhase::Motion,
+            x: 640,
+            y: 360,
+            major: Some(24),
+            minor: Some(18),
+            orientation: Some(-150),
+            pressure: Some(512),
+        };
+        let encoded = serde_json::to_string(&touch_full).unwrap();
+        let decoded: Input = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            Input::Touch {
+                source: 42,
+                id: 2,
+                phase: TouchPhase::Motion,
+                x: 640,
+                y: 360,
+                major: Some(24),
+                minor: Some(18),
+                orientation: Some(-150),
+                pressure: Some(512),
+            }
+        ));
+        let minimal: Input = serde_json::from_str(
+            r#"{"Touch":{"source":1,"id":0,"phase":"Down","x":10,"y":20}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            minimal,
+            Input::Touch {
+                source: 1,
+                id: 0,
+                phase: TouchPhase::Down,
+                x: 10,
+                y: 20,
+                major: None,
+                minor: None,
+                orientation: None,
+                pressure: None,
+            }
+        ));
 
         let mut req = StreamRequest {
             selection: Selection::Layout,

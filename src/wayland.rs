@@ -1,6 +1,6 @@
 use crate::{
     capture_gpu::GpuFrame,
-    protocol::{Input, MAX_SOURCES, Selection, Source, StreamStatus},
+    protocol::{Input, MAX_SOURCES, Selection, Source, StreamStatus, TouchPhase},
     x11::CapturedFrame,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -88,6 +88,11 @@ const PLASMA_WIN_STATE_EXCLUDE_FROM_CAPTURE: u32 = 0x200000;
 const FAKE_INPUT_AUTHENTICATE: u16 = 0;
 const FAKE_INPUT_BUTTON: u16 = 2;
 const FAKE_INPUT_AXIS: u16 = 3;
+const FAKE_INPUT_TOUCH_DOWN: u16 = 4;
+const FAKE_INPUT_TOUCH_MOTION: u16 = 5;
+const FAKE_INPUT_TOUCH_UP: u16 = 6;
+const FAKE_INPUT_TOUCH_CANCEL: u16 = 7;
+const FAKE_INPUT_TOUCH_FRAME: u16 = 8;
 const FAKE_INPUT_POINTER_MOTION_ABSOLUTE: u16 = 9;
 const FAKE_INPUT_KEYBOARD_KEY: u16 = 10;
 const FAKE_INPUT_DESTROY: u16 = 11;
@@ -2166,6 +2171,7 @@ struct KwinFakeInput {
     keys: HashSet<u16>,
     keysyms: HashSet<u32>,
     buttons: HashSet<u32>,
+    touches: HashSet<u32>,
 }
 
 impl KwinFakeInput {
@@ -2180,7 +2186,7 @@ impl KwinFakeInput {
         let obj_id = conn.bind(g.name, &g.interface, version)?;
         let mut p = WlBuf::new();
         p.string("iroh-view");
-        p.string("Remote desktop keyboard and pointer input");
+        p.string("Remote desktop keyboard, pointer, and touch input");
         conn.send(obj_id, FAKE_INPUT_AUTHENTICATE, &p.bytes)?;
         conn.roundtrip(|_, _, _| {})?;
         Ok(Self {
@@ -2190,6 +2196,7 @@ impl KwinFakeInput {
             keys: HashSet::new(),
             keysyms: HashSet::new(),
             buttons: HashSet::new(),
+            touches: HashSet::new(),
         })
     }
 
@@ -2274,7 +2281,51 @@ impl KwinFakeInput {
         Ok(())
     }
 
+    fn touch_down(&mut self, id: u32, logical_x: f64, logical_y: f64) -> Result<()> {
+        self.drain();
+        let mut p = WlBuf::new();
+        p.u32(id);
+        p.fixed(logical_x);
+        p.fixed(logical_y);
+        self.conn.send(self.obj_id, FAKE_INPUT_TOUCH_DOWN, &p.bytes)?;
+        self.touches.insert(id);
+        Ok(())
+    }
+
+    fn touch_motion(&mut self, id: u32, logical_x: f64, logical_y: f64) -> Result<()> {
+        self.drain();
+        let mut p = WlBuf::new();
+        p.u32(id);
+        p.fixed(logical_x);
+        p.fixed(logical_y);
+        self.conn.send(self.obj_id, FAKE_INPUT_TOUCH_MOTION, &p.bytes)
+    }
+
+    fn touch_up(&mut self, id: u32) -> Result<()> {
+        self.drain();
+        let mut p = WlBuf::new();
+        p.u32(id);
+        self.conn.send(self.obj_id, FAKE_INPUT_TOUCH_UP, &p.bytes)?;
+        self.touches.remove(&id);
+        Ok(())
+    }
+
+    fn touch_cancel(&mut self) -> Result<()> {
+        self.drain();
+        self.touches.clear();
+        self.conn.send(self.obj_id, FAKE_INPUT_TOUCH_CANCEL, &[])?;
+        self.conn.send(self.obj_id, FAKE_INPUT_TOUCH_FRAME, &[])
+    }
+
+    fn touch_frame(&mut self) -> Result<()> {
+        self.drain();
+        self.conn.send(self.obj_id, FAKE_INPUT_TOUCH_FRAME, &[])
+    }
+
     fn release_all(&mut self) {
+        if !self.touches.is_empty() {
+            let _ = self.touch_cancel();
+        }
         let keys: Vec<u16> = self.keys.drain().collect();
         for code in keys {
             let mut p = WlBuf::new();
@@ -2763,11 +2814,131 @@ impl WaylandInputSink {
         let source_id = match input {
             Input::Motion { source, .. }
             | Input::Button { source, .. }
-            | Input::Key { source, .. } => Some(*source),
-            Input::ReleaseAll => None,
+            | Input::Key { source, .. }
+            | Input::Touch {
+                source,
+                phase: TouchPhase::Down | TouchPhase::Motion,
+                ..
+            } => Some(*source),
+            Input::Touch {
+                phase: TouchPhase::Up | TouchPhase::Cancel | TouchPhase::Frame,
+                ..
+            }
+            | Input::ReleaseAll => None,
         };
         let source = source_id.and_then(|id| sources.iter().find(|s| s.id == id));
         if source_id.is_some() && source.is_none() {
+            return;
+        }
+
+        // Handle touchscreen events strictly via native multitouch backends (KWin fake_input
+        // touch or dedicated /dev/uinput MT Type-B virtual touchscreen), keeping mouse/touchpad
+        // pointer devices strictly separate.
+        if let Input::Touch {
+            id,
+            phase,
+            x,
+            y,
+            major,
+            minor,
+            orientation,
+            pressure,
+            ..
+        } = input
+        {
+            let use_fake_touch =
+                self.fake_input.is_some() && (!self.screen_locked || self.uinput.is_none());
+            if use_fake_touch {
+                let mut failed = false;
+                let tid = *id as u32;
+                match phase {
+                    TouchPhase::Down => {
+                        let (lx, ly) = self.map_to_logical(source.unwrap(), *x, *y);
+                        if let Some(fi) = &mut self.fake_input
+                            && fi.touch_down(tid, lx, ly).is_err()
+                        {
+                            failed = true;
+                        }
+                    }
+                    TouchPhase::Motion => {
+                        let (lx, ly) = self.map_to_logical(source.unwrap(), *x, *y);
+                        if let Some(fi) = &mut self.fake_input
+                            && fi.touch_motion(tid, lx, ly).is_err()
+                        {
+                            failed = true;
+                        }
+                    }
+                    TouchPhase::Up => {
+                        if let Some(fi) = &mut self.fake_input
+                            && fi.touch_up(tid).is_err()
+                        {
+                            failed = true;
+                        }
+                    }
+                    TouchPhase::Cancel => {
+                        if let Some(fi) = &mut self.fake_input
+                            && fi.touch_cancel().is_err()
+                        {
+                            failed = true;
+                        }
+                    }
+                    TouchPhase::Frame => {
+                        if let Some(fi) = &mut self.fake_input
+                            && fi.touch_frame().is_err()
+                        {
+                            failed = true;
+                        }
+                    }
+                }
+                if !failed {
+                    return;
+                }
+                eprintln!("KWin fake-input touch failed; falling back to /dev/uinput touchscreen");
+                self.fake_input = None;
+            }
+
+            let mapped_logical = match phase {
+                TouchPhase::Down | TouchPhase::Motion => {
+                    Some(self.map_to_logical(source.unwrap(), *x, *y))
+                }
+                _ => None,
+            };
+            let ws = self.coords.workspace;
+            if let Some(u) = &mut self.uinput
+                && u.has_touchscreen()
+            {
+                let ws_w = ws.width.round().max(1.0) as u32;
+                let ws_h = ws.height.round().max(1.0) as u32;
+                let props = crate::uinput::TouchContactProps {
+                    major: *major,
+                    minor: *minor,
+                    orientation: *orientation,
+                    pressure: *pressure,
+                };
+                match phase {
+                    TouchPhase::Down => {
+                        let (lx, ly) = mapped_logical.unwrap();
+                        let rel_x = (lx - ws.x).round() as i32;
+                        let rel_y = (ly - ws.y).round() as i32;
+                        let _ = u.touch_down(*id, rel_x, rel_y, ws_w, ws_h, props);
+                    }
+                    TouchPhase::Motion => {
+                        let (lx, ly) = mapped_logical.unwrap();
+                        let rel_x = (lx - ws.x).round() as i32;
+                        let rel_y = (ly - ws.y).round() as i32;
+                        let _ = u.touch_motion(*id, rel_x, rel_y, ws_w, ws_h, props);
+                    }
+                    TouchPhase::Up => {
+                        let _ = u.touch_up(*id);
+                    }
+                    TouchPhase::Cancel => {
+                        u.touch_cancel();
+                    }
+                    TouchPhase::Frame => {
+                        let _ = u.touch_frame();
+                    }
+                }
+            }
             return;
         }
 

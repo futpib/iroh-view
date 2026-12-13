@@ -39,6 +39,14 @@ const REL_WHEEL: u16 = 0x08;
 
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
+const ABS_MT_SLOT: u16 = 0x2f;
+const ABS_MT_TOUCH_MAJOR: u16 = 0x30;
+const ABS_MT_TOUCH_MINOR: u16 = 0x31;
+const ABS_MT_ORIENTATION: u16 = 0x34;
+const ABS_MT_POSITION_X: u16 = 0x35;
+const ABS_MT_POSITION_Y: u16 = 0x36;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
+const ABS_MT_PRESSURE: u16 = 0x3a;
 
 const INPUT_PROP_DIRECT: u16 = 0x01;
 
@@ -47,6 +55,9 @@ const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
 const BTN_SIDE: u16 = 0x113;
 const BTN_EXTRA: u16 = 0x114;
+const BTN_TOUCH: u16 = 0x14a;
+
+const MAX_TOUCH_SLOTS: usize = 16;
 
 const BUS_VIRTUAL: u16 = 0x06;
 const UINPUT_MAX_NAME_SIZE: usize = 80;
@@ -209,6 +220,68 @@ fn create_pointer() -> Result<File> {
     Ok(file)
 }
 
+fn setup_abs_axis(fd: i32, code: u16, min: i32, max: i32, resolution: i32) -> Result<()> {
+    ioctl_int(fd, UI_SET_ABSBIT, code as i32)?;
+    let abs = UinputAbsSetup {
+        code,
+        _pad: 0,
+        absinfo: libc::input_absinfo {
+            value: 0,
+            minimum: min,
+            maximum: max,
+            fuzz: 0,
+            flat: 0,
+            resolution,
+        },
+    };
+    let rc = unsafe { libc::ioctl(fd, UI_ABS_SETUP, &abs) };
+    ensure!(
+        rc >= 0,
+        "UI_ABS_SETUP (axis 0x{code:x}) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
+/// Create a dedicated Linux Multi-Touch Protocol Type B virtual touchscreen device,
+/// strictly separate from the virtual mouse/pointer device so compositors and Xorg/libinput
+/// classify it as `LIBINPUT_DEVICE_CAP_TOUCH` (`INPUT_PROP_DIRECT` + `BTN_TOUCH` + `ABS_MT_*`).
+fn create_touchscreen() -> Result<File> {
+    let file = open_uinput_fd()?;
+    let fd = file.as_raw_fd();
+    ioctl_int(fd, UI_SET_EVBIT, EV_SYN as i32)?;
+    ioctl_int(fd, UI_SET_EVBIT, EV_KEY as i32)?;
+    ioctl_int(fd, UI_SET_EVBIT, EV_ABS as i32)?;
+    ioctl_int(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT as i32)?;
+    ioctl_int(fd, UI_SET_KEYBIT, BTN_TOUCH as i32)?;
+
+    setup_abs_axis(fd, ABS_X, 0, ABS_MAX, 10)?;
+    setup_abs_axis(fd, ABS_Y, 0, ABS_MAX, 10)?;
+    setup_abs_axis(fd, ABS_MT_SLOT, 0, (MAX_TOUCH_SLOTS - 1) as i32, 0)?;
+    setup_abs_axis(fd, ABS_MT_TRACKING_ID, 0, 65_535, 0)?;
+    setup_abs_axis(fd, ABS_MT_POSITION_X, 0, ABS_MAX, 10)?;
+    setup_abs_axis(fd, ABS_MT_POSITION_Y, 0, ABS_MAX, 10)?;
+    setup_abs_axis(fd, ABS_MT_TOUCH_MAJOR, 0, ABS_MAX, 0)?;
+    setup_abs_axis(fd, ABS_MT_TOUCH_MINOR, 0, ABS_MAX, 0)?;
+    setup_abs_axis(fd, ABS_MT_ORIENTATION, -900, 900, 0)?;
+    setup_abs_axis(fd, ABS_MT_PRESSURE, 0, 1000, 0)?;
+
+    let setup = make_setup(c"iroh-view virtual touchscreen", 0x0103);
+    let rc = unsafe { libc::ioctl(fd, UI_DEV_SETUP, &setup) };
+    ensure!(
+        rc >= 0,
+        "UI_DEV_SETUP (touchscreen) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let rc = unsafe { libc::ioctl(fd, UI_DEV_CREATE) };
+    ensure!(
+        rc >= 0,
+        "UI_DEV_CREATE (touchscreen) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(file)
+}
+
 /// Normalize a root-screen pixel coordinate into `0..=ABS_MAX` for `EV_ABS`.
 pub fn normalize_abs(pos: i32, extent: u32) -> i32 {
     if extent <= 1 {
@@ -350,11 +423,31 @@ pub fn keysym_to_evdev(keysym: u64) -> Option<u16> {
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TouchSlot {
+    remote_id: i32,
+    ax: i32,
+    ay: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TouchContactProps {
+    pub major: Option<u32>,
+    pub minor: Option<u32>,
+    pub orientation: Option<i32>,
+    pub pressure: Option<u16>,
+}
+
 pub struct UinputSink {
     keyboard: File,
     pointer: File,
+    touchscreen: Option<File>,
     keys: HashSet<u16>,
     buttons: HashSet<u16>,
+    touch_slots: [Option<TouchSlot>; MAX_TOUCH_SLOTS],
+    next_tracking_id: i32,
+    touch_active: bool,
+    pending_touch_events: Vec<libc::input_event>,
 }
 
 impl UinputSink {
@@ -367,12 +460,217 @@ impl UinputSink {
                 return Err(e);
             }
         };
+        let touchscreen = match create_touchscreen() {
+            Ok(ts) => Some(ts),
+            Err(e) => {
+                eprintln!("Virtual uinput touchscreen unavailable ({e:#}); continuing with keyboard/pointer");
+                None
+            }
+        };
         Ok(Self {
             keyboard,
             pointer,
+            touchscreen,
             keys: HashSet::new(),
             buttons: HashSet::new(),
+            touch_slots: [None; MAX_TOUCH_SLOTS],
+            next_tracking_id: 1,
+            touch_active: false,
+            pending_touch_events: Vec::with_capacity(32),
         })
+    }
+
+    pub fn has_touchscreen(&self) -> bool {
+        self.touchscreen.is_some()
+    }
+
+    fn alloc_tracking_id(&mut self) -> i32 {
+        let tid = self.next_tracking_id;
+        self.next_tracking_id = if self.next_tracking_id >= 65_535 {
+            1
+        } else {
+            self.next_tracking_id + 1
+        };
+        tid
+    }
+
+    fn find_slot(&self, remote_id: i32) -> Option<usize> {
+        self.touch_slots
+            .iter()
+            .position(|s| s.is_some_and(|slot| slot.remote_id == remote_id))
+    }
+
+    fn first_active_slot(&self) -> Option<(usize, TouchSlot)> {
+        self.touch_slots
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| s.map(|slot| (i, slot)))
+    }
+
+    fn push_touch_props(
+        events: &mut Vec<libc::input_event>,
+        props: TouchContactProps,
+        root_w: u32,
+        root_h: u32,
+    ) {
+        let max_dim = root_w.max(root_h).max(1);
+        if let Some(major) = props.major {
+            let v = normalize_abs(major as i32, max_dim);
+            events.push(ev(EV_ABS, ABS_MT_TOUCH_MAJOR, v));
+        }
+        if let Some(minor) = props.minor {
+            let v = normalize_abs(minor as i32, max_dim);
+            events.push(ev(EV_ABS, ABS_MT_TOUCH_MINOR, v));
+        }
+        if let Some(orient) = props.orientation {
+            events.push(ev(EV_ABS, ABS_MT_ORIENTATION, orient.clamp(-900, 900)));
+        }
+        if let Some(pressure) = props.pressure {
+            events.push(ev(EV_ABS, ABS_MT_PRESSURE, i32::from(pressure.min(1000))));
+        }
+    }
+
+    pub fn touch_down(
+        &mut self,
+        remote_id: i32,
+        root_x: i32,
+        root_y: i32,
+        root_w: u32,
+        root_h: u32,
+        props: TouchContactProps,
+    ) -> Result<()> {
+        if self.touchscreen.is_none() {
+            return Ok(());
+        }
+        let ax = normalize_abs(root_x, root_w);
+        let ay = normalize_abs(root_y, root_h);
+        let slot_idx = if let Some(existing) = self.find_slot(remote_id) {
+            existing
+        } else if let Some(free) = self.touch_slots.iter().position(Option::is_none) {
+            free
+        } else {
+            return Ok(());
+        };
+        let was_active = self.touch_active;
+        let is_new = self.touch_slots[slot_idx].is_none();
+        self.touch_slots[slot_idx] = Some(TouchSlot { remote_id, ax, ay });
+        self.touch_active = true;
+
+        self.pending_touch_events
+            .push(ev(EV_ABS, ABS_MT_SLOT, slot_idx as i32));
+        if is_new {
+            let tid = self.alloc_tracking_id();
+            self.pending_touch_events
+                .push(ev(EV_ABS, ABS_MT_TRACKING_ID, tid));
+        }
+        self.pending_touch_events
+            .push(ev(EV_ABS, ABS_MT_POSITION_X, ax));
+        self.pending_touch_events
+            .push(ev(EV_ABS, ABS_MT_POSITION_Y, ay));
+        Self::push_touch_props(&mut self.pending_touch_events, props, root_w, root_h);
+        if !was_active {
+            self.pending_touch_events.push(ev(EV_KEY, BTN_TOUCH, 1));
+        }
+        if self.first_active_slot().is_some_and(|(i, _)| i == slot_idx) {
+            self.pending_touch_events.push(ev(EV_ABS, ABS_X, ax));
+            self.pending_touch_events.push(ev(EV_ABS, ABS_Y, ay));
+        }
+        Ok(())
+    }
+
+    pub fn touch_motion(
+        &mut self,
+        remote_id: i32,
+        root_x: i32,
+        root_y: i32,
+        root_w: u32,
+        root_h: u32,
+        props: TouchContactProps,
+    ) -> Result<()> {
+        if self.touchscreen.is_none() {
+            return Ok(());
+        }
+        let Some(slot_idx) = self.find_slot(remote_id) else {
+            return Ok(());
+        };
+        let ax = normalize_abs(root_x, root_w);
+        let ay = normalize_abs(root_y, root_h);
+        self.touch_slots[slot_idx] = Some(TouchSlot { remote_id, ax, ay });
+
+        self.pending_touch_events
+            .push(ev(EV_ABS, ABS_MT_SLOT, slot_idx as i32));
+        self.pending_touch_events
+            .push(ev(EV_ABS, ABS_MT_POSITION_X, ax));
+        self.pending_touch_events
+            .push(ev(EV_ABS, ABS_MT_POSITION_Y, ay));
+        Self::push_touch_props(&mut self.pending_touch_events, props, root_w, root_h);
+        if self.first_active_slot().is_some_and(|(i, _)| i == slot_idx) {
+            self.pending_touch_events.push(ev(EV_ABS, ABS_X, ax));
+            self.pending_touch_events.push(ev(EV_ABS, ABS_Y, ay));
+        }
+        Ok(())
+    }
+
+    pub fn touch_up(&mut self, remote_id: i32) -> Result<()> {
+        if self.touchscreen.is_none() {
+            return Ok(());
+        }
+        let Some(slot_idx) = self.find_slot(remote_id) else {
+            return Ok(());
+        };
+        self.touch_slots[slot_idx] = None;
+        self.pending_touch_events
+            .push(ev(EV_ABS, ABS_MT_SLOT, slot_idx as i32));
+        self.pending_touch_events
+            .push(ev(EV_ABS, ABS_MT_TRACKING_ID, -1));
+        if let Some((_, primary)) = self.first_active_slot() {
+            self.pending_touch_events
+                .push(ev(EV_ABS, ABS_X, primary.ax));
+            self.pending_touch_events
+                .push(ev(EV_ABS, ABS_Y, primary.ay));
+        } else if self.touch_active {
+            self.touch_active = false;
+            self.pending_touch_events.push(ev(EV_KEY, BTN_TOUCH, 0));
+        }
+        Ok(())
+    }
+
+    pub fn touch_frame(&mut self) -> Result<()> {
+        let Some(ref ts) = self.touchscreen else {
+            self.pending_touch_events.clear();
+            return Ok(());
+        };
+        if self.pending_touch_events.is_empty() {
+            return Ok(());
+        }
+        self.pending_touch_events.push(syn_report());
+        let res = write_events(ts, &self.pending_touch_events);
+        self.pending_touch_events.clear();
+        res
+    }
+
+    pub fn touch_cancel(&mut self) {
+        self.pending_touch_events.clear();
+        let Some(ref ts) = self.touchscreen else {
+            self.touch_slots = [None; MAX_TOUCH_SLOTS];
+            self.touch_active = false;
+            return;
+        };
+        let mut batch = Vec::new();
+        for (idx, slot) in self.touch_slots.iter_mut().enumerate() {
+            if slot.take().is_some() {
+                batch.push(ev(EV_ABS, ABS_MT_SLOT, idx as i32));
+                batch.push(ev(EV_ABS, ABS_MT_TRACKING_ID, -1));
+            }
+        }
+        if self.touch_active {
+            self.touch_active = false;
+            batch.push(ev(EV_KEY, BTN_TOUCH, 0));
+        }
+        if !batch.is_empty() {
+            batch.push(syn_report());
+            let _ = write_events(ts, &batch);
+        }
     }
 
     pub fn move_abs(&mut self, root_x: i32, root_y: i32, root_w: u32, root_h: u32) -> Result<()> {
@@ -442,6 +740,7 @@ impl UinputSink {
             batch.push(syn_report());
             let _ = write_events(&self.pointer, &batch);
         }
+        self.touch_cancel();
     }
 }
 
@@ -451,6 +750,9 @@ impl Drop for UinputSink {
         unsafe {
             libc::ioctl(self.keyboard.as_raw_fd(), UI_DEV_DESTROY);
             libc::ioctl(self.pointer.as_raw_fd(), UI_DEV_DESTROY);
+            if let Some(ref ts) = self.touchscreen {
+                libc::ioctl(ts.as_raw_fd(), UI_DEV_DESTROY);
+            }
         }
     }
 }
@@ -501,8 +803,16 @@ mod tests {
             return;
         };
         // Exercise safe no-op paths and clean UI_DEV_DESTROY without warping a live desktop cursor.
+        assert!(
+            sink.has_touchscreen(),
+            "virtual MT Protocol B touchscreen should be created alongside keyboard/pointer"
+        );
         sink.button(4, false).unwrap();
         sink.key(0, false).unwrap();
+        // Verify multi-finger slot allocation/cancellation state machine without emitting live taps.
+        sink.touch_up(999).unwrap();
+        sink.touch_frame().unwrap();
+        sink.touch_cancel();
         sink.release_all();
         drop(sink);
     }

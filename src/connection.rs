@@ -22,9 +22,9 @@ use tokio::{
     process::{Child, Command},
 };
 
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct Target {
-    /// local, ssh:user@host, iroh-ssh:user@ENDPOINT_ID, or a [targets.<name>] preset from config.toml
+    /// local, user@host, ssh:user@host, iroh-ssh:user@ENDPOINT_ID, or a [targets.<name>] preset from config.toml
     pub destination: Option<String>,
     /// Published graphical session name; required remotely when there is more than one.
     #[arg(long)]
@@ -359,21 +359,7 @@ pub async fn connect(target: &ResolvedTarget) -> Result<Peer> {
         write_message(&mut socket, &request).await?;
         tokio::time::timeout(Duration::from_secs(15), read_message(&mut socket)).await??
     } else {
-        let (iroh, destination) = if let Some(d) = target.destination.strip_prefix("iroh-ssh:") {
-            (true, d)
-        } else if let Some(d) = target.destination.strip_prefix("ssh:") {
-            (false, d)
-        } else {
-            bail!("target must be local, ssh:user@host, or iroh-ssh:user@ENDPOINT_ID")
-        };
-        ensure!(
-            !destination.starts_with('-')
-                && !destination.is_empty()
-                && destination
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"@._-:[]".contains(&b)),
-            "invalid SSH destination"
-        );
+        let (iroh, destination) = parse_ssh_destination(&target.destination)?;
         let session = target.session.as_deref().unwrap_or("auto");
         validate_session(session)?;
         let mut command = Command::new("ssh");
@@ -448,9 +434,48 @@ pub async fn connect(target: &ResolvedTarget) -> Result<Peer> {
     })
 }
 
+pub(crate) fn parse_ssh_destination(raw: &str) -> Result<(bool, &str)> {
+    let (iroh, destination) = if let Some(d) = raw.strip_prefix("iroh-ssh:") {
+        (true, d)
+    } else if let Some(d) = raw.strip_prefix("ssh:") {
+        (false, d)
+    } else if let Some((user, host)) = raw.split_once('@')
+        && !user.is_empty()
+        && !host.is_empty()
+        && !user.contains(':')
+    {
+        (false, raw)
+    } else {
+        bail!("target must be local, user@host, ssh:user@host, or iroh-ssh:user@ENDPOINT_ID")
+    };
+    ensure!(
+        !destination.starts_with('-')
+            && !destination.is_empty()
+            && destination
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"@._-:[]".contains(&b)),
+        "invalid SSH destination"
+    );
+    Ok((iroh, destination))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parses_ssh_iroh_ssh_and_bare_user_at_host_destinations() {
+        assert_eq!(parse_ssh_destination("ssh:alice@host").unwrap(), (false, "alice@host"));
+        assert_eq!(parse_ssh_destination("alice@host").unwrap(), (false, "alice@host"));
+        assert_eq!(
+            parse_ssh_destination("iroh-ssh:alice@endpoint123").unwrap(),
+            (true, "alice@endpoint123")
+        );
+        assert!(parse_ssh_destination("unknown-preset").is_err());
+        assert!(parse_ssh_destination("http:alice@host").is_err());
+        assert!(parse_ssh_destination("@host").is_err());
+        assert!(parse_ssh_destination("alice@").is_err());
+        assert!(parse_ssh_destination("-oProxyCommand=bad@host").is_err());
+    }
     #[test]
     fn equivalent_local_display_names_share_a_session() {
         for display in [":0", ":0.0", "unix:0", "unix/:0.0"] {

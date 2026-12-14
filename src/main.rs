@@ -25,14 +25,16 @@ mod wayland_viewer;
 mod x11;
 
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use protocol::{Selection, StreamRequest};
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
-#[derive(Parser)]
+#[derive(Debug, Parser)]
 #[command(
     version = protocol::APP_VERSION,
-    about = "X11 and Wayland windows, applications and displays over Iroh; SSH authentication"
+    about = "X11 and Wayland windows, applications and displays over Iroh; SSH authentication",
+    override_usage = "iroh-view [OPTIONS] <COMMAND>\n       iroh-view [OPTIONS] [DESTINATION] [VIEW OPTIONS]",
+    after_help = "`view` is the default subcommand when no subcommand is given:\n  iroh-view user@hostname [VIEW OPTIONS]  is equivalent to  iroh-view view user@hostname [VIEW OPTIONS]\nRun `iroh-view view --help` to see all viewer options."
 )]
 struct Cli {
     /// Path to a TOML configuration file (default: $XDG_CONFIG_HOME/iroh-view/config.toml).
@@ -45,7 +47,191 @@ struct Cli {
     command: Command,
 }
 
-#[derive(Subcommand)]
+const KNOWN_SUBCOMMANDS: &[&str] = &[
+    "host",
+    "sources",
+    "view",
+    "config",
+    "bootstrap",
+    "probe-display",
+    "fixture",
+    "help",
+];
+
+/// Insert the default `view` subcommand when the user omits an explicit subcommand (e.g.
+/// `iroh-view user@hostname --fullscreen` -> `iroh-view view user@hostname --fullscreen`).
+/// Preserves top-level `--help`/`-h`/`--version`/`-V`, leading global `--config`/`--no-config`
+/// flags, and every explicit subcommand.
+fn normalize_cli_args<I, T>(args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let mut out: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if out.is_empty() {
+        return out;
+    }
+    let mut i = 1;
+    while i < out.len() {
+        let Some(arg) = out[i].to_str() else {
+            // Non-UTF8 positional argument cannot be a subcommand name; treat as `view` arg.
+            out.insert(i, OsString::from("view"));
+            return out;
+        };
+        if arg == "--no-config" || arg.starts_with("--config=") {
+            i += 1;
+            continue;
+        }
+        if arg == "--config" {
+            if i + 1 < out.len() {
+                i += 2;
+                continue;
+            }
+            // Missing value for `--config`: let clap report the exact error.
+            return out;
+        }
+        if matches!(arg, "-h" | "--help" | "-V" | "--version") {
+            return out;
+        }
+        if KNOWN_SUBCOMMANDS.contains(&arg) {
+            return out;
+        }
+        // Any target (e.g. `user@hostname`, `ssh:user@host`, `local`, preset), `--`, or view flag
+        // defaults to the `view` subcommand.
+        out.insert(i, OsString::from("view"));
+        return out;
+    }
+    // No subcommand or positional argument at all (e.g. `iroh-view` or `iroh-view --no-config`):
+    // default to `view`.
+    out.push(OsString::from("view"));
+    out
+}
+
+impl Cli {
+    fn parse_default() -> Self {
+        Self::parse_from(normalize_cli_args(std::env::args_os()))
+    }
+
+    #[cfg(test)]
+    fn try_parse_default<I, T>(args: I) -> std::result::Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString>,
+    {
+        Self::try_parse_from(normalize_cli_args(args))
+    }
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+struct ViewArgs {
+    #[command(flatten)]
+    target: connection::Target,
+    #[arg(long, conflicts_with_all = ["app", "screen", "layout", "pick"])]
+    window: Option<String>,
+    #[arg(long, conflicts_with_all = ["window", "screen", "layout", "pick"])]
+    app: Option<String>,
+    #[arg(long, conflicts_with_all = ["window", "app", "layout", "pick"])]
+    screen: Option<String>,
+    #[arg(long, conflicts_with_all = ["window", "app", "screen", "pick"])]
+    layout: bool,
+    /// Interactively pick a local X11 window by clicking it with a crosshair cursor.
+    #[arg(long, conflicts_with_all = ["window", "app", "screen", "layout"])]
+    pick: bool,
+    /// Present each source in a separate local window.
+    #[arg(long, conflicts_with = "no_separate")]
+    separate: bool,
+    /// Present all sources in a single shared window (overrides separate = true in config.toml).
+    #[arg(long, conflicts_with = "separate")]
+    no_separate: bool,
+    /// Target frame rate (1..240; default: 60).
+    #[arg(long)]
+    fps: Option<u32>,
+    /// Target kbit/s per active video track (default: 12000).
+    #[arg(long)]
+    bitrate: Option<u32>,
+    /// Reduce bitrate during congestion and recover up to the requested target.
+    #[arg(long, conflicts_with_all = ["qp", "no_adaptive_bitrate"])]
+    adaptive_bitrate: bool,
+    /// Disable adaptive bitrate (overrides adaptive_bitrate = true in config.toml).
+    #[arg(long, conflicts_with = "adaptive_bitrate")]
+    no_adaptive_bitrate: bool,
+    /// Add video recovery shards as a percentage of data shards (0..50; default: 0).
+    #[arg(long)]
+    fec: Option<u8>,
+    /// Use a fixed H264/HEVC quantizer (0..51; lower means higher quality) without a bitrate cap.
+    #[arg(long, conflicts_with = "bitrate")]
+    qp: Option<u8>,
+    /// Video encoder: auto (default), hevc, av1, h264_vaapi, hevc_vaapi, av1_vaapi, h264_qsv, hevc_qsv, av1_qsv, h264_nvenc, hevc_nvenc, av1_nvenc, or libx264.
+    #[arg(long)]
+    encoder: Option<String>,
+    /// Encode and present 10-bit P010 video (HEVC/AV1).
+    #[arg(long = "10bit", alias = "bit10")]
+    bit10: bool,
+    /// Signal HDR10 (BT.2020 PQ, implies --10bit) with SDR tone-mapping on SDR displays.
+    #[arg(long)]
+    hdr: bool,
+    /// Encode and present full-chroma YUV 4:4:4 video for crisp text.
+    #[arg(long, conflicts_with_all = ["bit10", "hdr"])]
+    yuv444: bool,
+    /// Enable periodic intra-refresh (NVENC) to avoid IDR bitrate spikes.
+    #[arg(long, conflicts_with = "no_intra_refresh")]
+    intra_refresh: bool,
+    /// Disable periodic intra-refresh (overrides intra_refresh = true in config.toml).
+    #[arg(long, conflicts_with = "intra_refresh")]
+    no_intra_refresh: bool,
+    /// Capture backend: auto (default), x11, kms, or pipewire.
+    #[arg(long)]
+    capture: Option<String>,
+    /// Quality preset: auto (default; adapts preset, bitrate, FEC, and intra-refresh to CPU/GPU load and network), fast, balanced, or high.
+    #[arg(long)]
+    quality: Option<String>,
+    /// Stream host desktop audio (enabled by default for remote hosts; disabled on local/loopback targets to avoid feedback loops).
+    #[arg(long, conflicts_with = "no_audio")]
+    audio: bool,
+    /// Disable host desktop audio streaming.
+    #[arg(long, conflicts_with = "audio")]
+    no_audio: bool,
+    /// Forward keyboard and pointer input (enabled by default for remote connections and local --window/--app/--pick; opt-in for local --screen/--layout).
+    #[arg(long, conflicts_with = "no_input")]
+    input: bool,
+    /// Disable keyboard and pointer input forwarding (read-only view).
+    #[arg(long, conflicts_with = "input")]
+    no_input: bool,
+    /// Enable the hall-of-mirrors guard (overrides mirror_guard = false in config.toml).
+    #[arg(long, conflicts_with = "no_mirror_guard")]
+    mirror_guard: bool,
+    /// Disable the hall-of-mirrors guard that masks local IrohView windows during screen/layout capture.
+    #[arg(long, conflicts_with = "mirror_guard")]
+    no_mirror_guard: bool,
+    /// Start the viewer window in fullscreen mode.
+    #[arg(long, conflicts_with = "no_fullscreen")]
+    fullscreen: bool,
+    /// Start the viewer window windowed (overrides fullscreen = true in config.toml).
+    #[arg(long, conflicts_with = "fullscreen")]
+    no_fullscreen: bool,
+    /// Start with keyboard and pointer grabbed so local OS/WM hotkeys (Alt+Tab, Super, etc.) go through to the remote host.
+    #[arg(long, conflicts_with = "no_grab")]
+    grab: bool,
+    /// Do not grab keyboard and pointer on startup (overrides grab = true in config.toml).
+    #[arg(long, conflicts_with = "grab")]
+    no_grab: bool,
+    /// Viewer hotkey style: moonlight (default: Ctrl+Alt+Shift), looking-glass (escape key), both, or none.
+    #[arg(long)]
+    hotkey_style: Option<String>,
+    /// Modifier chord for Moonlight-style hotkeys (default: ctrl+alt+shift; e.g. ctrl+alt, super+shift, or none).
+    #[arg(long)]
+    hotkey_chord: Option<String>,
+    /// Single escape key for Looking Glass-style hotkeys (e.g. ScrollLock, F12, RightCtrl, RightAlt, Pause, or none).
+    #[arg(long)]
+    escape_key: Option<String>,
+    /// Exit after this many seconds for repeatable measurements.
+    #[arg(long)]
+    duration: Option<u64>,
+    #[arg(long)]
+    stats: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
 enum ConfigCommand {
     /// Print the active configuration file path (respecting --config and IROH_VIEW_CONFIG).
     Path,
@@ -59,7 +245,7 @@ enum ConfigCommand {
     Show,
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, Subcommand)]
 enum Command {
     /// Publish this graphical session to clients authenticated by the OS or SSH.
     Host {
@@ -82,114 +268,8 @@ enum Command {
         #[command(flatten)]
         target: connection::Target,
     },
-    /// Open a window, application, monitor or full display layout.
-    View {
-        #[command(flatten)]
-        target: connection::Target,
-        #[arg(long, conflicts_with_all = ["app", "screen", "layout", "pick"])]
-        window: Option<String>,
-        #[arg(long, conflicts_with_all = ["window", "screen", "layout", "pick"])]
-        app: Option<String>,
-        #[arg(long, conflicts_with_all = ["window", "app", "layout", "pick"])]
-        screen: Option<String>,
-        #[arg(long, conflicts_with_all = ["window", "app", "screen", "pick"])]
-        layout: bool,
-        /// Interactively pick a local X11 window by clicking it with a crosshair cursor.
-        #[arg(long, conflicts_with_all = ["window", "app", "screen", "layout"])]
-        pick: bool,
-        /// Present each source in a separate local window.
-        #[arg(long, conflicts_with = "no_separate")]
-        separate: bool,
-        /// Present all sources in a single shared window (overrides separate = true in config.toml).
-        #[arg(long, conflicts_with = "separate")]
-        no_separate: bool,
-        /// Target frame rate (1..240; default: 60).
-        #[arg(long)]
-        fps: Option<u32>,
-        /// Target kbit/s per active video track (default: 12000).
-        #[arg(long)]
-        bitrate: Option<u32>,
-        /// Reduce bitrate during congestion and recover up to the requested target.
-        #[arg(long, conflicts_with_all = ["qp", "no_adaptive_bitrate"])]
-        adaptive_bitrate: bool,
-        /// Disable adaptive bitrate (overrides adaptive_bitrate = true in config.toml).
-        #[arg(long, conflicts_with = "adaptive_bitrate")]
-        no_adaptive_bitrate: bool,
-        /// Add video recovery shards as a percentage of data shards (0..50; default: 0).
-        #[arg(long)]
-        fec: Option<u8>,
-        /// Use a fixed H264/HEVC quantizer (0..51; lower means higher quality) without a bitrate cap.
-        #[arg(long, conflicts_with = "bitrate")]
-        qp: Option<u8>,
-        /// Video encoder: auto (default), hevc, av1, h264_vaapi, hevc_vaapi, av1_vaapi, h264_qsv, hevc_qsv, av1_qsv, h264_nvenc, hevc_nvenc, av1_nvenc, or libx264.
-        #[arg(long)]
-        encoder: Option<String>,
-        /// Encode and present 10-bit P010 video (HEVC/AV1).
-        #[arg(long = "10bit", alias = "bit10")]
-        bit10: bool,
-        /// Signal HDR10 (BT.2020 PQ, implies --10bit) with SDR tone-mapping on SDR displays.
-        #[arg(long)]
-        hdr: bool,
-        /// Encode and present full-chroma YUV 4:4:4 video for crisp text.
-        #[arg(long, conflicts_with_all = ["bit10", "hdr"])]
-        yuv444: bool,
-        /// Enable periodic intra-refresh (NVENC) to avoid IDR bitrate spikes.
-        #[arg(long, conflicts_with = "no_intra_refresh")]
-        intra_refresh: bool,
-        /// Disable periodic intra-refresh (overrides intra_refresh = true in config.toml).
-        #[arg(long, conflicts_with = "intra_refresh")]
-        no_intra_refresh: bool,
-        /// Capture backend: auto (default), x11, kms, or pipewire.
-        #[arg(long)]
-        capture: Option<String>,
-        /// Quality preset: auto (default; adapts preset, bitrate, FEC, and intra-refresh to CPU/GPU load and network), fast, balanced, or high.
-        #[arg(long)]
-        quality: Option<String>,
-        /// Stream host desktop audio (enabled by default for remote hosts; disabled on local/loopback targets to avoid feedback loops).
-        #[arg(long, conflicts_with = "no_audio")]
-        audio: bool,
-        /// Disable host desktop audio streaming.
-        #[arg(long, conflicts_with = "audio")]
-        no_audio: bool,
-        /// Forward keyboard and pointer input (enabled by default for remote connections and local --window/--app/--pick; opt-in for local --screen/--layout).
-        #[arg(long, conflicts_with = "no_input")]
-        input: bool,
-        /// Disable keyboard and pointer input forwarding (read-only view).
-        #[arg(long, conflicts_with = "input")]
-        no_input: bool,
-        /// Enable the hall-of-mirrors guard (overrides mirror_guard = false in config.toml).
-        #[arg(long, conflicts_with = "no_mirror_guard")]
-        mirror_guard: bool,
-        /// Disable the hall-of-mirrors guard that masks local IrohView windows during screen/layout capture.
-        #[arg(long, conflicts_with = "mirror_guard")]
-        no_mirror_guard: bool,
-        /// Start the viewer window in fullscreen mode.
-        #[arg(long, conflicts_with = "no_fullscreen")]
-        fullscreen: bool,
-        /// Start the viewer window windowed (overrides fullscreen = true in config.toml).
-        #[arg(long, conflicts_with = "fullscreen")]
-        no_fullscreen: bool,
-        /// Start with keyboard and pointer grabbed so local OS/WM hotkeys (Alt+Tab, Super, etc.) go through to the remote host.
-        #[arg(long, conflicts_with = "no_grab")]
-        grab: bool,
-        /// Do not grab keyboard and pointer on startup (overrides grab = true in config.toml).
-        #[arg(long, conflicts_with = "grab")]
-        no_grab: bool,
-        /// Viewer hotkey style: moonlight (default: Ctrl+Alt+Shift), looking-glass (escape key), both, or none.
-        #[arg(long)]
-        hotkey_style: Option<String>,
-        /// Modifier chord for Moonlight-style hotkeys (default: ctrl+alt+shift; e.g. ctrl+alt, super+shift, or none).
-        #[arg(long)]
-        hotkey_chord: Option<String>,
-        /// Single escape key for Looking Glass-style hotkeys (e.g. ScrollLock, F12, RightCtrl, RightAlt, Pause, or none).
-        #[arg(long)]
-        escape_key: Option<String>,
-        /// Exit after this many seconds for repeatable measurements.
-        #[arg(long)]
-        duration: Option<u64>,
-        #[arg(long)]
-        stats: Option<PathBuf>,
-    },
+    /// Open a window, application, monitor or full display layout (default subcommand).
+    View(ViewArgs),
     /// Inspect or initialize the TOML configuration file.
     Config {
         #[command(subcommand)]
@@ -222,13 +302,13 @@ enum Command {
 
 fn main() -> Result<()> {
     vaapi::configure_process_env();
-    let cli = Cli::parse();
+    let cli = Cli::parse_default();
     if let Command::Config { action } = cli.command {
         return run_config_command(action, cli.config.as_deref(), cli.no_config);
     }
     let cfg = if matches!(
         cli.command,
-        Command::Host { .. } | Command::Sources { .. } | Command::View { .. }
+        Command::Host { .. } | Command::Sources { .. } | Command::View(_)
     ) {
         config::load(cli.config.as_deref(), cli.no_config)?.0
     } else {
@@ -255,7 +335,7 @@ fn main() -> Result<()> {
     rt.enable_all();
     // Viewer/sources offload video decode, audio, and UI/GL onto dedicated OS threads; capping
     // Tokio workers to 2 avoids idle worker/migration overhead on thin dual-core laptops.
-    if matches!(command, Command::View { .. } | Command::Sources { .. }) {
+    if matches!(command, Command::View(_) | Command::Sources { .. }) {
         rt.worker_threads(2);
     }
     rt.build()?.block_on(run(command, cfg))
@@ -322,51 +402,54 @@ fn cli_tri_state(pos: bool, neg: bool) -> Option<bool> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolve_view_plan(
     cfg: &config::Config,
-    target: &connection::Target,
-    window: Option<String>,
-    app: Option<String>,
-    screen: Option<String>,
-    layout: bool,
-    pick: bool,
-    separate: bool,
-    no_separate: bool,
-    fps: Option<u32>,
-    bitrate: Option<u32>,
-    adaptive_bitrate: bool,
-    no_adaptive_bitrate: bool,
-    fec: Option<u8>,
-    qp: Option<u8>,
-    encoder: Option<String>,
-    bit10: bool,
-    hdr: bool,
-    yuv444: bool,
-    intra_refresh: bool,
-    no_intra_refresh: bool,
-    capture: Option<String>,
-    quality: Option<String>,
-    audio: bool,
-    no_audio: bool,
-    input: bool,
-    no_input: bool,
-    mirror_guard: bool,
-    no_mirror_guard: bool,
-    fullscreen: bool,
-    no_fullscreen: bool,
-    grab: bool,
-    no_grab: bool,
-    hotkey_style: Option<String>,
-    hotkey_chord: Option<String>,
-    escape_key: Option<String>,
+    args: ViewArgs,
 ) -> Result<(
     connection::ResolvedTarget,
     config::ConfiguredSelection,
     StreamRequest,
     viewer::ViewerOptions,
 )> {
-    let (resolved_target, matched) = cfg.resolve_target(target);
+    let ViewArgs {
+        target,
+        window,
+        app,
+        screen,
+        layout,
+        pick,
+        separate,
+        no_separate,
+        fps,
+        bitrate,
+        adaptive_bitrate,
+        no_adaptive_bitrate,
+        fec,
+        qp,
+        encoder,
+        bit10,
+        hdr,
+        yuv444,
+        intra_refresh,
+        no_intra_refresh,
+        capture,
+        quality,
+        audio,
+        no_audio,
+        input,
+        no_input,
+        mirror_guard,
+        no_mirror_guard,
+        fullscreen,
+        no_fullscreen,
+        grab,
+        no_grab,
+        hotkey_style,
+        hotkey_chord,
+        escape_key,
+        ..
+    } = args;
+    let (resolved_target, matched) = cfg.resolve_target(&target);
     let preset = matched.map(|(_, t)| t);
     let view_cfg = cfg.effective_view(preset);
     let hotkeys_cfg = cfg.effective_hotkeys(preset);
@@ -542,84 +625,11 @@ async fn run(command: Command, cfg: config::Config) -> Result<()> {
             peer.close().await;
             Ok(())
         }
-        Command::View {
-            target,
-            window,
-            app,
-            screen,
-            layout,
-            pick,
-            separate,
-            no_separate,
-            fps,
-            bitrate,
-            adaptive_bitrate,
-            no_adaptive_bitrate,
-            fec,
-            qp,
-            encoder,
-            bit10,
-            hdr,
-            yuv444,
-            intra_refresh,
-            no_intra_refresh,
-            capture,
-            quality,
-            audio,
-            no_audio,
-            input,
-            no_input,
-            mirror_guard,
-            no_mirror_guard,
-            fullscreen,
-            no_fullscreen,
-            grab,
-            no_grab,
-            hotkey_style,
-            hotkey_chord,
-            escape_key,
-            duration,
-            stats,
-        } => {
+        Command::View(args) => {
+            let duration = args.duration;
+            let stats = args.stats.clone();
             let (resolved_target, configured_selection, mut request, mut options) =
-                resolve_view_plan(
-                    &cfg,
-                    &target,
-                    window,
-                    app,
-                    screen,
-                    layout,
-                    pick,
-                    separate,
-                    no_separate,
-                    fps,
-                    bitrate,
-                    adaptive_bitrate,
-                    no_adaptive_bitrate,
-                    fec,
-                    qp,
-                    encoder,
-                    bit10,
-                    hdr,
-                    yuv444,
-                    intra_refresh,
-                    no_intra_refresh,
-                    capture,
-                    quality,
-                    audio,
-                    no_audio,
-                    input,
-                    no_input,
-                    mirror_guard,
-                    no_mirror_guard,
-                    fullscreen,
-                    no_fullscreen,
-                    grab,
-                    no_grab,
-                    hotkey_style,
-                    hotkey_chord,
-                    escape_key,
-                )?;
+                resolve_view_plan(&cfg, args)?;
             if matches!(configured_selection, config::ConfiguredSelection::Pick) {
                 ensure!(
                     resolved_target.destination == "local",
@@ -669,7 +679,17 @@ fn local_hostname() -> Option<String> {
 }
 
 fn extract_ssh_host(destination: &str) -> Option<&str> {
-    let rest = destination.strip_prefix("ssh:")?;
+    let rest = if let Some(r) = destination.strip_prefix("ssh:") {
+        r
+    } else if let Some((user, host)) = destination.split_once('@')
+        && !user.is_empty()
+        && !host.is_empty()
+        && !user.contains(':')
+    {
+        destination
+    } else {
+        return None;
+    };
     let host_part = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
     if let Some(bracketed) = host_part.strip_prefix('[') {
         return bracketed.split(']').next();
@@ -772,54 +792,203 @@ mod tests {
 
     #[test]
     fn cli_accepts_pick_and_no_input_and_rejects_conflicts() {
-        let parsed = Cli::try_parse_from(["iroh-view", "view", "--pick"]).unwrap();
+        let parsed = Cli::try_parse_default(["iroh-view", "view", "--pick"])
+            .unwrap()
+            .command;
         assert!(matches!(
-            parsed.command,
-            Command::View {
+            parsed,
+            Command::View(ViewArgs {
                 pick: true,
                 input: false,
                 no_input: false,
                 ..
-            }
+            })
         ));
         let parsed =
-            Cli::try_parse_from(["iroh-view", "view", "--window", "0x10", "--no-input"]).unwrap();
+            Cli::try_parse_default(["iroh-view", "view", "--window", "0x10", "--no-input"])
+                .unwrap()
+                .command;
         assert!(matches!(
-            parsed.command,
-            Command::View {
+            parsed,
+            Command::View(ViewArgs {
                 no_input: true,
                 input: false,
                 ..
-            }
+            })
         ));
-        assert!(Cli::try_parse_from(["iroh-view", "view", "--pick", "--window", "0x10"]).is_err());
-        assert!(Cli::try_parse_from(["iroh-view", "view", "--input", "--no-input"]).is_err());
-        assert!(Cli::try_parse_from(["iroh-view", "view", "--audio", "--no-audio"]).is_err());
+        assert!(Cli::try_parse_default(["iroh-view", "view", "--pick", "--window", "0x10"]).is_err());
+        assert!(Cli::try_parse_default(["iroh-view", "view", "--input", "--no-input"]).is_err());
+        assert!(Cli::try_parse_default(["iroh-view", "view", "--audio", "--no-audio"]).is_err());
         assert!(
-            Cli::try_parse_from(["iroh-view", "view", "--fullscreen", "--no-fullscreen"]).is_err()
-        );
-        assert!(Cli::try_parse_from(["iroh-view", "view", "--grab", "--no-grab"]).is_err());
-        assert!(
-            Cli::try_parse_from(["iroh-view", "--config", "a.toml", "--no-config", "config", "show"])
+            Cli::try_parse_default(["iroh-view", "view", "--fullscreen", "--no-fullscreen"])
                 .is_err()
         );
-        let parsed =
-            Cli::try_parse_from(["iroh-view", "view", "ssh:alice@remote", "--no-audio"]).unwrap();
+        assert!(Cli::try_parse_default(["iroh-view", "view", "--grab", "--no-grab"]).is_err());
+        assert!(
+            Cli::try_parse_default(["iroh-view", "--config", "a.toml", "--no-config", "config", "show"])
+                .is_err()
+        );
+        let parsed = Cli::try_parse_default(["iroh-view", "view", "ssh:alice@remote", "--no-audio"])
+            .unwrap()
+            .command;
         assert!(matches!(
-            parsed.command,
-            Command::View {
+            parsed,
+            Command::View(ViewArgs {
                 audio: false,
                 no_audio: true,
                 ..
-            }
+            })
         ));
-        let parsed =
-            Cli::try_parse_from(["iroh-view", "config", "init", "--force"]).unwrap();
+        let parsed = Cli::try_parse_default(["iroh-view", "config", "init", "--force"])
+            .unwrap()
+            .command;
         assert!(matches!(
-            parsed.command,
+            parsed,
             Command::Config {
                 action: ConfigCommand::Init { force: true }
             }
+        ));
+    }
+
+    #[test]
+    fn cli_defaults_to_view_subcommand_and_preserves_other_subcommands() {
+        use clap::CommandFactory;
+        // Ensure KNOWN_SUBCOMMANDS stays in sync with clap's actual subcommand list.
+        let mut clap_subs: Vec<String> = Cli::command()
+            .get_subcommands()
+            .map(|c| c.get_name().to_owned())
+            .collect();
+        clap_subs.push("help".into());
+        clap_subs.sort();
+        let mut known: Vec<String> = KNOWN_SUBCOMMANDS.iter().map(|s| (*s).to_owned()).collect();
+        known.sort();
+        assert_eq!(
+            known, clap_subs,
+            "KNOWN_SUBCOMMANDS must match all Command variants"
+        );
+
+        let extract_view = |args: &[&str]| -> (Option<PathBuf>, bool, ViewArgs) {
+            let cli =
+                Cli::try_parse_default(args).unwrap_or_else(|e| panic!("failed {args:?}: {e}"));
+            let cfg = cli.config.clone();
+            let no_cfg = cli.no_config;
+            match cli.command {
+                Command::View(v) => (cfg, no_cfg, v),
+                _ => panic!("expected View for {args:?}"),
+            }
+        };
+
+        // Bare target, ssh: target, preset, flags, and global flags match explicit `view` identically.
+        assert_eq!(
+            extract_view(&["iroh-view", "user@hostname"]),
+            extract_view(&["iroh-view", "view", "user@hostname"])
+        );
+        assert_eq!(
+            extract_view(&["iroh-view", "user@hostname", "--screen", "DP-1", "--fullscreen", "--fps", "30"]),
+            extract_view(&["iroh-view", "view", "user@hostname", "--screen", "DP-1", "--fullscreen", "--fps", "30"])
+        );
+        assert_eq!(
+            extract_view(&["iroh-view", "--fullscreen", "user@hostname"]),
+            extract_view(&["iroh-view", "view", "--fullscreen", "user@hostname"])
+        );
+        assert_eq!(
+            extract_view(&["iroh-view", "--config", "a.toml", "user@hostname", "--no-audio"]),
+            extract_view(&["iroh-view", "--config", "a.toml", "view", "user@hostname", "--no-audio"])
+        );
+        assert_eq!(
+            extract_view(&["iroh-view", "--config=a.toml", "user@hostname"]),
+            extract_view(&["iroh-view", "--config=a.toml", "view", "user@hostname"])
+        );
+        assert_eq!(
+            extract_view(&["iroh-view", "user@hostname", "--no-config"]),
+            extract_view(&["iroh-view", "view", "user@hostname", "--no-config"])
+        );
+        assert_eq!(
+            extract_view(&["iroh-view", "ssh:alice@remote", "--no-audio"]),
+            extract_view(&["iroh-view", "view", "ssh:alice@remote", "--no-audio"])
+        );
+        assert_eq!(
+            extract_view(&["iroh-view", "work"]),
+            extract_view(&["iroh-view", "view", "work"])
+        );
+        assert_eq!(
+            extract_view(&["iroh-view", "--pick"]),
+            extract_view(&["iroh-view", "view", "--pick"])
+        );
+        assert_eq!(
+            extract_view(&["iroh-view"]),
+            extract_view(&["iroh-view", "view"])
+        );
+        assert_eq!(
+            extract_view(&["iroh-view", "--", "host"]).2.target.destination.as_deref(),
+            Some("host")
+        );
+
+        // Targets whose usernames match subcommand names are never mistaken for subcommands.
+        for dest in ["host@example.com", "sources@box", "config@dev", "fixture@lab", "view@host"] {
+            let (_, _, v) = extract_view(&["iroh-view", dest]);
+            assert_eq!(v.target.destination.as_deref(), Some(dest));
+        }
+
+        // Conflicts still apply identically when `view` is omitted.
+        assert!(Cli::try_parse_default(["iroh-view", "--pick", "--window", "0x10"]).is_err());
+        assert!(Cli::try_parse_default(["iroh-view", "user@host", "--input", "--no-input"]).is_err());
+
+        // Top-level --help and --version stay at top level instead of routing to `view`.
+        let help_err = Cli::try_parse_default(["iroh-view", "--help"]).unwrap_err();
+        assert_eq!(help_err.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(help_err.to_string().contains("default subcommand"));
+        let ver_err = Cli::try_parse_default(["iroh-view", "--version"]).unwrap_err();
+        assert_eq!(ver_err.kind(), clap::error::ErrorKind::DisplayVersion);
+
+        // Every other subcommand keeps working (including with global --config/--no-config).
+        assert!(matches!(
+            Cli::try_parse_default(["iroh-view", "host", "--session", "desktop"])
+                .unwrap()
+                .command,
+            Command::Host { session: Some(ref s), .. } if s == "desktop"
+        ));
+        assert!(matches!(
+            Cli::try_parse_default(["iroh-view", "--no-config", "host"])
+                .unwrap()
+                .command,
+            Command::Host { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_default(["iroh-view", "--config=a.toml", "host"])
+                .unwrap()
+                .command,
+            Command::Host { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_default(["iroh-view", "sources", "user@hostname"])
+                .unwrap()
+                .command,
+            Command::Sources { target } if target.destination.as_deref() == Some("user@hostname")
+        ));
+        assert!(matches!(
+            Cli::try_parse_default(["iroh-view", "--config", "a.toml", "config", "show"])
+                .unwrap()
+                .command,
+            Command::Config { action: ConfigCommand::Show }
+        ));
+        assert!(matches!(
+            Cli::try_parse_default(["iroh-view", "bootstrap", "--session", "auto"])
+                .unwrap()
+                .command,
+            Command::Bootstrap { ref session, .. } if session == "auto"
+        ));
+        assert!(matches!(
+            Cli::try_parse_default(["iroh-view", "probe-display"])
+                .unwrap()
+                .command,
+            Command::ProbeDisplay
+        ));
+        assert!(matches!(
+            Cli::try_parse_default(["iroh-view", "fixture", "--windows", "1"])
+                .unwrap()
+                .command,
+            Command::Fixture { windows: 1, .. }
         ));
     }
 
@@ -829,12 +998,15 @@ mod tests {
         assert!(!resolve_audio_mode("local", local, None));
         assert!(resolve_audio_mode("local", local, Some(true)));
         assert!(!resolve_audio_mode("ssh:futpib@localhost", local, None));
+        assert!(!resolve_audio_mode("futpib@localhost", local, None));
         assert!(!resolve_audio_mode("ssh:futpib@127.0.0.1", local, None));
         assert!(!resolve_audio_mode("ssh:futpib@[::1]:2222", local, None));
         assert!(!resolve_audio_mode("ssh:futpib@futpib-desktop", local, None));
+        assert!(!resolve_audio_mode("futpib@futpib-desktop", local, None));
         assert!(!resolve_audio_mode("ssh:futpib@futpib-desktop.local", local, None));
         assert!(resolve_audio_mode("ssh:futpib@futpib-desktop", local, Some(true)));
         assert!(resolve_audio_mode("ssh:futpib@other-box", local, None));
+        assert!(resolve_audio_mode("futpib@other-box", local, None));
         assert!(!resolve_audio_mode("ssh:futpib@other-box", local, Some(false)));
         assert!(resolve_audio_mode("iroh-node-id-target", local, None));
         assert!(!resolve_audio_mode("iroh-node-id-target", local, Some(false)));
@@ -866,87 +1038,13 @@ audio = false
         .unwrap();
 
         // Using the `work` preset with no CLI overrides inherits preset + `[view]` + `[hotkeys]`.
-        let parsed = Cli::try_parse_from(["iroh-view", "view", "work"]).unwrap();
-        let Command::View {
-            target,
-            window,
-            app,
-            screen,
-            layout,
-            pick,
-            separate,
-            no_separate,
-            fps,
-            bitrate,
-            adaptive_bitrate,
-            no_adaptive_bitrate,
-            fec,
-            qp,
-            encoder,
-            bit10,
-            hdr,
-            yuv444,
-            intra_refresh,
-            no_intra_refresh,
-            capture,
-            quality,
-            audio,
-            no_audio,
-            input,
-            no_input,
-            mirror_guard,
-            no_mirror_guard,
-            fullscreen,
-            no_fullscreen,
-            grab,
-            no_grab,
-            hotkey_style,
-            hotkey_chord,
-            escape_key,
-            ..
-        } = parsed.command
-        else {
+        let parsed = Cli::try_parse_default(["iroh-view", "view", "work"])
+            .unwrap()
+            .command;
+        let Command::View(args) = parsed else {
             panic!("expected View command");
         };
-        let (resolved, _, req, opts) = resolve_view_plan(
-            &cfg,
-            &target,
-            window,
-            app,
-            screen,
-            layout,
-            pick,
-            separate,
-            no_separate,
-            fps,
-            bitrate,
-            adaptive_bitrate,
-            no_adaptive_bitrate,
-            fec,
-            qp,
-            encoder,
-            bit10,
-            hdr,
-            yuv444,
-            intra_refresh,
-            no_intra_refresh,
-            capture,
-            quality,
-            audio,
-            no_audio,
-            input,
-            no_input,
-            mirror_guard,
-            no_mirror_guard,
-            fullscreen,
-            no_fullscreen,
-            grab,
-            no_grab,
-            hotkey_style,
-            hotkey_chord,
-            escape_key,
-        )
-        .unwrap();
+        let (resolved, _, req, opts) = resolve_view_plan(&cfg, args).unwrap();
         assert_eq!(resolved.destination, "ssh:alice@workstation");
         assert_eq!(req.selection, Selection::Screen("DP-0".into()));
         assert_eq!(req.bitrate, 30000);
@@ -960,7 +1058,7 @@ audio = false
         assert_eq!(opts.hotkeys.escape_key.unwrap().label, "F12");
 
         // Explicit CLI flags override preset and config cleanly.
-        let parsed = Cli::try_parse_from([
+        let parsed = Cli::try_parse_default([
             "iroh-view",
             "view",
             "work",
@@ -974,87 +1072,12 @@ audio = false
             "--hotkey-style",
             "moonlight",
         ])
-        .unwrap();
-        let Command::View {
-            target,
-            window,
-            app,
-            screen,
-            layout,
-            pick,
-            separate,
-            no_separate,
-            fps,
-            bitrate,
-            adaptive_bitrate,
-            no_adaptive_bitrate,
-            fec,
-            qp,
-            encoder,
-            bit10,
-            hdr,
-            yuv444,
-            intra_refresh,
-            no_intra_refresh,
-            capture,
-            quality,
-            audio,
-            no_audio,
-            input,
-            no_input,
-            mirror_guard,
-            no_mirror_guard,
-            fullscreen,
-            no_fullscreen,
-            grab,
-            no_grab,
-            hotkey_style,
-            hotkey_chord,
-            escape_key,
-            ..
-        } = parsed.command
-        else {
+        .unwrap()
+        .command;
+        let Command::View(args) = parsed else {
             panic!("expected View command");
         };
-        let (_, _, req, opts) = resolve_view_plan(
-            &cfg,
-            &target,
-            window,
-            app,
-            screen,
-            layout,
-            pick,
-            separate,
-            no_separate,
-            fps,
-            bitrate,
-            adaptive_bitrate,
-            no_adaptive_bitrate,
-            fec,
-            qp,
-            encoder,
-            bit10,
-            hdr,
-            yuv444,
-            intra_refresh,
-            no_intra_refresh,
-            capture,
-            quality,
-            audio,
-            no_audio,
-            input,
-            no_input,
-            mirror_guard,
-            no_mirror_guard,
-            fullscreen,
-            no_fullscreen,
-            grab,
-            no_grab,
-            hotkey_style,
-            hotkey_chord,
-            escape_key,
-        )
-        .unwrap();
+        let (_, _, req, opts) = resolve_view_plan(&cfg, args).unwrap();
         assert_eq!(req.selection, Selection::Layout);
         assert_eq!(req.qp, Some(26));
         assert!(req.audio);
@@ -1070,92 +1093,19 @@ audio = false
     fn auto_pick_display_is_enabled_only_when_no_selection_is_explicit() {
         let cfg = config::Config::default();
         let resolve = |args: &[&str], cfg: &config::Config| {
-            let parsed = Cli::try_parse_from(args).unwrap();
-            let Command::View {
-                target,
-                window,
-                app,
-                screen,
-                layout,
-                pick,
-                separate,
-                no_separate,
-                fps,
-                bitrate,
-                adaptive_bitrate,
-                no_adaptive_bitrate,
-                fec,
-                qp,
-                encoder,
-                bit10,
-                hdr,
-                yuv444,
-                intra_refresh,
-                no_intra_refresh,
-                capture,
-                quality,
-                audio,
-                no_audio,
-                input,
-                no_input,
-                mirror_guard,
-                no_mirror_guard,
-                fullscreen,
-                no_fullscreen,
-                grab,
-                no_grab,
-                hotkey_style,
-                hotkey_chord,
-                escape_key,
-                ..
-            } = parsed.command
-            else {
+            let parsed = Cli::try_parse_default(args).unwrap().command;
+            let Command::View(view_args) = parsed else {
                 panic!("expected View");
             };
-            resolve_view_plan(
-                cfg,
-                &target,
-                window,
-                app,
-                screen,
-                layout,
-                pick,
-                separate,
-                no_separate,
-                fps,
-                bitrate,
-                adaptive_bitrate,
-                no_adaptive_bitrate,
-                fec,
-                qp,
-                encoder,
-                bit10,
-                hdr,
-                yuv444,
-                intra_refresh,
-                no_intra_refresh,
-                capture,
-                quality,
-                audio,
-                no_audio,
-                input,
-                no_input,
-                mirror_guard,
-                no_mirror_guard,
-                fullscreen,
-                no_fullscreen,
-                grab,
-                no_grab,
-                hotkey_style,
-                hotkey_chord,
-                escape_key,
-            )
-            .unwrap()
-            .3
-            .auto_pick_display
+            resolve_view_plan(cfg, view_args)
+                .unwrap()
+                .3
+                .auto_pick_display
         };
         assert!(resolve(&["iroh-view", "view", "ssh:alice@host"], &cfg));
+        assert!(resolve(&["iroh-view", "ssh:alice@host"], &cfg));
         assert!(resolve(&["iroh-view", "view"], &cfg));
+        assert!(resolve(&["iroh-view"], &cfg));
         assert!(!resolve(
             &["iroh-view", "view", "ssh:alice@host", "--layout"],
             &cfg

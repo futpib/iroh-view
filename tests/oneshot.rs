@@ -262,9 +262,13 @@ fn oneshot_wayland_bootstrap_streams_live_video_and_accepts_input() {
 
         let mut got_sources = false;
         let mut got_encoder = false;
+        let mut got_cursor_shape = false;
+        let mut got_cursor_pos = false;
         let mut datagrams = 0usize;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-        while tokio::time::Instant::now() < deadline && (!got_encoder || datagrams == 0) {
+        while tokio::time::Instant::now() < deadline
+            && (!got_encoder || !got_cursor_shape || !got_cursor_pos || datagrams == 0)
+        {
             tokio::select! {
                 d = conn.read_datagram() => {
                     let bytes = d.expect("datagram read failed");
@@ -273,22 +277,39 @@ fn oneshot_wayland_bootstrap_streams_live_video_and_accepts_input() {
                 }
                 msg = read_frame(&mut recv) => {
                     let val: Value = serde_json::from_slice(&msg).unwrap();
-                    eprintln!("control msg: {val}");
                     if let Some(err) = val.get("Error") {
                         panic!("host reported stream error: {err}");
                     }
                     if val.get("Sources").is_some() {
                         got_sources = true;
-                    }
-                    if let Some(enc) = val.get("Encoder") {
+                        eprintln!("control msg: {val}");
+                    } else if let Some(enc) = val.get("Encoder") {
                         got_encoder = true;
                         eprintln!("negotiated encoder: {enc}");
+                    } else if let Some(shape) = val.get("CursorShape") {
+                        let w = shape["width"].as_u64().unwrap_or(0);
+                        let h = shape["height"].as_u64().unwrap_or(0);
+                        let xhot = shape["xhot"].as_u64().unwrap_or(u64::MAX);
+                        let yhot = shape["yhot"].as_u64().unwrap_or(u64::MAX);
+                        let rgba_len = shape["rgba"].as_array().map_or(0, Vec::len);
+                        assert!(w > 0 && h > 0 && w <= 128 && h <= 128, "invalid cursor dims: {w}x{h}");
+                        assert!(xhot < w && yhot < h, "hotspot ({xhot},{yhot}) out of {w}x{h}");
+                        assert_eq!(rgba_len, (w * h * 4) as usize, "cursor rgba length mismatch");
+                        eprintln!("received CursorShape: {w}x{h} hot=({xhot},{yhot}) bytes={rgba_len}");
+                        got_cursor_shape = true;
+                    } else if let Some(pos) = val.get("CursorPos") {
+                        eprintln!("received CursorPos: {pos}");
+                        got_cursor_pos = true;
+                    } else {
+                        eprintln!("control msg: {val}");
                     }
                 }
             }
         }
         assert!(got_sources, "never received Sources");
         assert!(got_encoder, "never received Encoder");
+        assert!(got_cursor_shape, "never received CursorShape from Wayland host");
+        assert!(got_cursor_pos, "never received CursorPos from Wayland host");
         assert!(datagrams > 0, "never received encoded video datagrams");
 
         // Keep stream open 1.5s more to verify static desktop keepalive doesn't fail/error.

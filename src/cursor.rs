@@ -79,6 +79,7 @@ pub fn is_available() -> bool {
     api().is_ok()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CursorShapeData {
     pub width: u16,
     pub height: u16,
@@ -87,6 +88,56 @@ pub struct CursorShapeData {
     pub rgba: Vec<u8>,
 }
 
+impl CursorShapeData {
+    /// 1x1 fully transparent cursor bitmap used when the remote cursor is hidden (or embedded in
+    /// the video stream on a capture backend without separate cursor metadata).
+    pub fn hidden() -> Self {
+        Self {
+            width: 1,
+            height: 1,
+            xhot: 0,
+            yhot: 0,
+            rgba: vec![0, 0, 0, 0],
+        }
+    }
+
+    /// Build a `CursorShapeData` from arbitrary source dimensions and per-pixel RGBA lookup,
+    /// downsampling cleanly if the cursor exceeds 128x128 so control messages stay compact and
+    /// satisfy X11/Wayland native cursor limits.
+    pub fn from_pixels(
+        src_w: usize,
+        src_h: usize,
+        xhot: i32,
+        yhot: i32,
+        mut pixel_rgba: impl FnMut(usize, usize) -> [u8; 4],
+    ) -> Self {
+        if src_w == 0 || src_h == 0 {
+            return Self::hidden();
+        }
+        let scale = (src_w.max(src_h).div_ceil(128)).max(1);
+        let dst_w = src_w.div_ceil(scale);
+        let dst_h = src_h.div_ceil(scale);
+        let mut rgba = Vec::with_capacity(dst_w * dst_h * 4);
+        for y in 0..dst_h {
+            let sy = (y * scale).min(src_h - 1);
+            for x in 0..dst_w {
+                let sx = (x * scale).min(src_w - 1);
+                rgba.extend_from_slice(&pixel_rgba(sx, sy));
+            }
+        }
+        let clamped_xhot = (xhot.max(0) as usize / scale).min(dst_w - 1) as u16;
+        let clamped_yhot = (yhot.max(0) as usize / scale).min(dst_h - 1) as u16;
+        Self {
+            width: dst_w as u16,
+            height: dst_h as u16,
+            xhot: clamped_xhot,
+            yhot: clamped_yhot,
+            rgba,
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct CursorPoll {
     pub shape: Option<CursorShapeData>,
     pub pos: Option<(i32, i32, bool)>,

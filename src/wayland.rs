@@ -1,5 +1,6 @@
 use crate::{
     capture_gpu::GpuFrame,
+    cursor::{CursorPoll, CursorShapeData},
     protocol::{Input, MAX_SOURCES, Selection, Source, StreamStatus, TouchPhase},
     x11::CapturedFrame,
 };
@@ -58,7 +59,9 @@ const KDE_OUTPUT_ORDER_EVENT_OUTPUT: u16 = 0;
 const ZKDE_SCREENCAST_STREAM_OUTPUT: u16 = 0;
 const ZKDE_SCREENCAST_STREAM_WINDOW: u16 = 1;
 const ZKDE_SCREENCAST_STREAM_REGION: u16 = 4;
+const ZKDE_SCREENCAST_POINTER_HIDDEN: u32 = 1;
 const ZKDE_SCREENCAST_POINTER_EMBEDDED: u32 = 2;
+const ZKDE_SCREENCAST_POINTER_METADATA: u32 = 4;
 
 const ZKDE_SCREENCAST_STREAM_CLOSE: u16 = 0;
 const ZKDE_SCREENCAST_STREAM_EVENT_CLOSED: u16 = 0;
@@ -3084,10 +3087,12 @@ const SPA_CHOICE_FLAGS: u32 = 4;
 
 const SPA_TYPE_OBJECT_FORMAT: u32 = 262_147;
 const SPA_TYPE_OBJECT_PARAM_BUFFERS: u32 = 262_148;
+const SPA_TYPE_OBJECT_PARAM_META: u32 = 262_149;
 
 const SPA_PARAM_ENUM_FORMAT: u32 = 3;
 const SPA_PARAM_FORMAT: u32 = 4;
 const SPA_PARAM_BUFFERS: u32 = 5;
+const SPA_PARAM_META: u32 = 6;
 
 const SPA_FORMAT_MEDIA_TYPE: u32 = 1;
 const SPA_FORMAT_MEDIA_SUBTYPE: u32 = 2;
@@ -3102,12 +3107,23 @@ const SPA_MEDIA_SUBTYPE_RAW: u32 = 1;
 const SPA_PARAM_BUFFERS_BUFFERS: u32 = 1;
 const SPA_PARAM_BUFFERS_DATA_TYPE: u32 = 6;
 
+const SPA_PARAM_META_TYPE: u32 = 1;
+const SPA_PARAM_META_SIZE: u32 = 2;
+
+const SPA_META_CURSOR: u32 = 5;
+
 const SPA_POD_PROP_FLAG_DONT_FIXATE: u32 = 1 << 4;
 
 const SPA_VIDEO_FORMAT_RGBX: u32 = 7;
 const SPA_VIDEO_FORMAT_BGRX: u32 = 8;
+const SPA_VIDEO_FORMAT_XRGB: u32 = 9;
+const SPA_VIDEO_FORMAT_XBGR: u32 = 10;
 const SPA_VIDEO_FORMAT_RGBA: u32 = 11;
 const SPA_VIDEO_FORMAT_BGRA: u32 = 12;
+const SPA_VIDEO_FORMAT_ARGB: u32 = 13;
+const SPA_VIDEO_FORMAT_ABGR: u32 = 14;
+
+const SPA_CHUNK_FLAG_CORRUPTED: i32 = 1 << 0;
 
 const SPA_DATA_MEM_PTR: u32 = 1;
 const SPA_DATA_MEM_FD: u32 = 2;
@@ -3143,10 +3159,50 @@ struct SpaData {
 }
 
 #[repr(C)]
+struct SpaMeta {
+    meta_type: u32,
+    size: u32,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct SpaPoint {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct SpaRectangle {
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct SpaMetaCursor {
+    id: u32,
+    flags: u32,
+    position: SpaPoint,
+    hotspot: SpaPoint,
+    bitmap_offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct SpaMetaBitmap {
+    format: u32,
+    size: SpaRectangle,
+    stride: i32,
+    offset: u32,
+}
+
+#[repr(C)]
 struct SpaBuffer {
     n_metas: u32,
     n_datas: u32,
-    metas: *mut c_void,
+    metas: *mut SpaMeta,
     datas: *mut SpaData,
 }
 
@@ -3509,6 +3565,23 @@ fn build_param_buffers_pod(allow_dmabuf: bool) -> PodBuf {
     b
 }
 
+fn build_param_meta_cursor_pod() -> PodBuf {
+    let mut b = PodBuf::new();
+    let obj = b.begin_object(SPA_TYPE_OBJECT_PARAM_META, SPA_PARAM_META);
+    b.prop_id(SPA_PARAM_META_TYPE, SPA_META_CURSOR);
+    let header =
+        (std::mem::size_of::<SpaMetaCursor>() + std::mem::size_of::<SpaMetaBitmap>()) as i32;
+    // Accept any compositor cursor buffer up to 512x512 RGBA (covers 4x HiDPI cursors).
+    b.prop_range_int(
+        SPA_PARAM_META_SIZE,
+        header + 64 * 64 * 4,
+        header,
+        header + 512 * 512 * 4,
+    );
+    b.end_object(obj);
+    b
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct NegotiatedFormat {
     spa_format: u32,
@@ -3646,12 +3719,29 @@ unsafe extern "C" fn free_pw_dma_lease(opaque: *mut libc::c_void, _: *mut u8) {
     unsafe { drop(Box::from_raw(opaque.cast::<PwDmaLease>())) };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PipeWireCursorMode {
+    Metadata,
+    Embedded,
+    Hidden,
+}
+
+#[derive(Default)]
+struct PipeWireCursorState {
+    shape: Option<CursorShapeData>,
+    shape_gen: u64,
+    pos: Option<(i32, i32)>,
+    hidden: bool,
+}
+
 struct StreamState {
     stream: *mut c_void,
     fps: u32,
     allow_dmabuf: AtomicBool,
+    want_cursor_meta: bool,
     format: Mutex<NegotiatedFormat>,
     latest: Mutex<Option<CapturedFrame>>,
+    cursor: Mutex<PipeWireCursorState>,
     cond: Condvar,
     error: Mutex<Option<String>>,
     stopped: AtomicBool,
@@ -3716,9 +3806,167 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     *st.format.lock().unwrap() = fmt;
     let use_dmabuf = st.allow_dmabuf.load(Ordering::Acquire) && fmt.has_modifier;
     let buf_pod = build_param_buffers_pod(use_dmabuf);
-    let mut ptrs = [buf_pod.as_ptr()];
-    unsafe {
-        let _ = (lib.stream_update_params)(st.stream, ptrs.as_mut_ptr(), 1);
+    if st.want_cursor_meta {
+        let meta_cursor_pod = build_param_meta_cursor_pod();
+        let mut ptrs = [buf_pod.as_ptr(), meta_cursor_pod.as_ptr()];
+        unsafe {
+            let _ = (lib.stream_update_params)(st.stream, ptrs.as_mut_ptr(), ptrs.len() as c_uint);
+        }
+    } else {
+        let mut ptrs = [buf_pod.as_ptr()];
+        unsafe {
+            let _ = (lib.stream_update_params)(st.stream, ptrs.as_mut_ptr(), 1);
+        }
+    }
+}
+
+fn convert_spa_cursor_bitmap(
+    format: u32,
+    width: usize,
+    height: usize,
+    stride: usize,
+    xhot: i32,
+    yhot: i32,
+    bytes: &[u8],
+) -> Option<CursorShapeData> {
+    if width == 0 || height == 0 || stride < width * 4 {
+        return None;
+    }
+    let needed = (height - 1).checked_mul(stride)?.checked_add(width * 4)?;
+    if bytes.len() < needed {
+        return None;
+    }
+    let shape = match format {
+        SPA_VIDEO_FORMAT_BGRA => CursorShapeData::from_pixels(width, height, xhot, yhot, |x, y| {
+            let off = y * stride + x * 4;
+            [bytes[off + 2], bytes[off + 1], bytes[off], bytes[off + 3]]
+        }),
+        SPA_VIDEO_FORMAT_BGRX => CursorShapeData::from_pixels(width, height, xhot, yhot, |x, y| {
+            let off = y * stride + x * 4;
+            [bytes[off + 2], bytes[off + 1], bytes[off], 255]
+        }),
+        SPA_VIDEO_FORMAT_RGBA => CursorShapeData::from_pixels(width, height, xhot, yhot, |x, y| {
+            let off = y * stride + x * 4;
+            [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]
+        }),
+        SPA_VIDEO_FORMAT_RGBX => CursorShapeData::from_pixels(width, height, xhot, yhot, |x, y| {
+            let off = y * stride + x * 4;
+            [bytes[off], bytes[off + 1], bytes[off + 2], 255]
+        }),
+        SPA_VIDEO_FORMAT_ARGB => CursorShapeData::from_pixels(width, height, xhot, yhot, |x, y| {
+            let off = y * stride + x * 4;
+            [bytes[off + 1], bytes[off + 2], bytes[off + 3], bytes[off]]
+        }),
+        SPA_VIDEO_FORMAT_XRGB => CursorShapeData::from_pixels(width, height, xhot, yhot, |x, y| {
+            let off = y * stride + x * 4;
+            [bytes[off + 1], bytes[off + 2], bytes[off + 3], 255]
+        }),
+        SPA_VIDEO_FORMAT_ABGR => CursorShapeData::from_pixels(width, height, xhot, yhot, |x, y| {
+            let off = y * stride + x * 4;
+            [bytes[off + 3], bytes[off + 2], bytes[off + 1], bytes[off]]
+        }),
+        SPA_VIDEO_FORMAT_XBGR => CursorShapeData::from_pixels(width, height, xhot, yhot, |x, y| {
+            let off = y * stride + x * 4;
+            [bytes[off + 3], bytes[off + 2], bytes[off + 1], 255]
+        }),
+        _ => return None,
+    };
+    Some(shape)
+}
+
+unsafe fn parse_spa_meta_cursor(buf: &SpaBuffer, state: &mut PipeWireCursorState) {
+    if buf.n_metas == 0 || buf.metas.is_null() {
+        return;
+    }
+    let metas = unsafe { std::slice::from_raw_parts(buf.metas, buf.n_metas as usize) };
+    let cursor_hdr_len = std::mem::size_of::<SpaMetaCursor>();
+    let bitmap_hdr_len = std::mem::size_of::<SpaMetaBitmap>();
+    for meta in metas {
+        if meta.meta_type != SPA_META_CURSOR
+            || meta.data.is_null()
+            || (meta.size as usize) < cursor_hdr_len
+        {
+            continue;
+        }
+        let meta_size = meta.size as usize;
+        let base = meta.data.cast::<u8>();
+        let cursor = unsafe { std::ptr::read_unaligned(base.cast::<SpaMetaCursor>()) };
+        if cursor.id == 0 {
+            continue;
+        }
+        if cursor.bitmap_offset != 0 {
+            let bmp_off = cursor.bitmap_offset as usize;
+            if bmp_off >= cursor_hdr_len && bmp_off.saturating_add(bitmap_hdr_len) <= meta_size {
+                let bmp =
+                    unsafe { std::ptr::read_unaligned(base.add(bmp_off).cast::<SpaMetaBitmap>()) };
+                if bmp.format != 0 {
+                    if bmp.offset == 0 || bmp.size.width == 0 || bmp.size.height == 0 {
+                        let hidden = CursorShapeData::hidden();
+                        if state.shape.as_ref() != Some(&hidden) {
+                            state.shape = Some(hidden);
+                            state.shape_gen = state.shape_gen.wrapping_add(1);
+                        }
+                        state.hidden = true;
+                    } else if (bmp.offset as usize) >= bitmap_hdr_len && bmp.stride > 0 {
+                        let pix_off = bmp_off.saturating_add(bmp.offset as usize);
+                        if pix_off < meta_size {
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(base.add(pix_off), meta_size - pix_off)
+                            };
+                            if let Some(shape) = convert_spa_cursor_bitmap(
+                                bmp.format,
+                                bmp.size.width as usize,
+                                bmp.size.height as usize,
+                                bmp.stride as usize,
+                                cursor.hotspot.x,
+                                cursor.hotspot.y,
+                                bytes,
+                            ) {
+                                if std::env::var_os("IROH_VIEW_TRACE").is_some()
+                                    && state.shape.as_ref() != Some(&shape)
+                                {
+                                    eprintln!(
+                                        "pw cursor bitmap: fmt={} {}x{} hot=({},{}) pos=({},{})",
+                                        bmp.format,
+                                        shape.width,
+                                        shape.height,
+                                        shape.xhot,
+                                        shape.yhot,
+                                        cursor.position.x,
+                                        cursor.position.y,
+                                    );
+                                }
+                                if state.shape.as_ref() != Some(&shape) {
+                                    state.shape = Some(shape);
+                                    state.shape_gen = state.shape_gen.wrapping_add(1);
+                                }
+                                state.hidden = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        state.pos = Some((cursor.position.x, cursor.position.y));
+    }
+}
+
+unsafe fn spa_buffer_has_video(buf: &SpaBuffer) -> bool {
+    if buf.n_datas == 0 || buf.datas.is_null() {
+        return false;
+    }
+    let first = unsafe { &*buf.datas };
+    if first.chunk.is_null() {
+        return false;
+    }
+    let chunk = unsafe { &*first.chunk };
+    if (chunk.flags & SPA_CHUNK_FLAG_CORRUPTED) != 0 || chunk.size == 0 {
+        return false;
+    }
+    if first.data_type == SPA_DATA_DMABUF {
+        first.fd >= 0
+    } else {
+        !first.data.is_null()
     }
 }
 
@@ -3728,37 +3976,68 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
         return;
     }
     let Ok(lib) = pw() else { return };
-    // Drain to the newest available PipeWire buffer to minimize latency.
+    // Drain to the newest available PipeWire video buffer to minimize latency, while inspecting
+    // SPA_META_Cursor on every dequeued buffer in FIFO order so cursor bitmap changes are never
+    // skipped by a subsequent position-only or cursor-only buffer.
     let mut latest_buf: *mut PwBuffer = ptr::null_mut();
+    let mut latest_has_video = false;
     loop {
         let b = unsafe { (lib.stream_dequeue_buffer)(st.stream) };
         if b.is_null() {
             break;
         }
-        if !latest_buf.is_null() {
+        if unsafe { !(*b).buffer.is_null() } {
+            let spa_buf = unsafe { &*(*b).buffer };
+            if st.want_cursor_meta {
+                let mut cursor_guard = st.cursor.lock().unwrap();
+                unsafe { parse_spa_meta_cursor(spa_buf, &mut cursor_guard) };
+            }
+            let has_video = unsafe { spa_buffer_has_video(spa_buf) };
+            if has_video {
+                if !latest_buf.is_null() {
+                    unsafe {
+                        (lib.stream_queue_buffer)(st.stream, latest_buf);
+                    }
+                }
+                latest_buf = b;
+                latest_has_video = true;
+            } else if !latest_has_video {
+                if !latest_buf.is_null() {
+                    unsafe {
+                        (lib.stream_queue_buffer)(st.stream, latest_buf);
+                    }
+                }
+                latest_buf = b;
+            } else {
+                unsafe {
+                    (lib.stream_queue_buffer)(st.stream, b);
+                }
+            }
+        } else {
             unsafe {
-                (lib.stream_queue_buffer)(st.stream, latest_buf);
+                (lib.stream_queue_buffer)(st.stream, b);
             }
         }
-        latest_buf = b;
     }
     if latest_buf.is_null() {
         return;
     }
-    let fmt = *st.format.lock().unwrap();
-    if fmt.width > 0 && fmt.height > 0 {
-        let allow_dmabuf = st.allow_dmabuf.load(Ordering::Acquire);
-        let captured =
-            unsafe { extract_pipewire_frame(&*(*latest_buf).buffer, fmt, allow_dmabuf) };
-        match captured {
-            Ok(frame) => {
-                *st.latest.lock().unwrap() = Some(frame);
-                st.cond.notify_one();
+    if latest_has_video {
+        let fmt = *st.format.lock().unwrap();
+        if fmt.width > 0 && fmt.height > 0 {
+            let allow_dmabuf = st.allow_dmabuf.load(Ordering::Acquire);
+            let captured =
+                unsafe { extract_pipewire_frame(&*(*latest_buf).buffer, fmt, allow_dmabuf) };
+            match captured {
+                Ok(frame) => {
+                    *st.latest.lock().unwrap() = Some(frame);
+                    st.cond.notify_one();
+                }
+                Err(e) if std::env::var_os("IROH_VIEW_TRACE").is_some() => {
+                    eprintln!("pw extract_pipewire_frame error: {e:#}");
+                }
+                Err(_) => (),
             }
-            Err(e) if std::env::var_os("IROH_VIEW_TRACE").is_some() => {
-                eprintln!("pw extract_pipewire_frame error: {e:#}");
-            }
-            Err(_) => (),
         }
     }
     unsafe {
@@ -3921,15 +4200,25 @@ enum PipeWireSource {
         handle: KwinStreamHandle,
         node_id: u32,
         object_serial: Option<u64>,
+        cursor_mode: PipeWireCursorMode,
     },
     Portal {
         _session: PortalSessionHandle,
         pw_fd: OwnedFd,
         node_id: u32,
+        cursor_mode: PipeWireCursorMode,
     },
 }
 
-fn negotiate_kwin_screencast(target: &CaptureTarget) -> Result<PipeWireSource> {
+impl PipeWireSource {
+    fn cursor_mode(&self) -> PipeWireCursorMode {
+        match self {
+            Self::Kwin { cursor_mode, .. } | Self::Portal { cursor_mode, .. } => *cursor_mode,
+        }
+    }
+}
+
+fn negotiate_kwin_screencast(target: &CaptureTarget, cursor_metadata: bool) -> Result<PipeWireSource> {
     let mut conn = connect_wayland_with_kwin_permissions()?;
     let sc_global = conn
         .find_global("zkde_screencast_unstable_v1")
@@ -3937,6 +4226,11 @@ fn negotiate_kwin_screencast(target: &CaptureTarget) -> Result<PipeWireSource> {
         .context("KWin zkde_screencast_unstable_v1 not available")?;
     let sc_version = sc_global.version.min(6);
     let sc_id = conn.bind(sc_global.name, &sc_global.interface, sc_version)?;
+    let (pointer_mode, cursor_mode) = if cursor_metadata {
+        (ZKDE_SCREENCAST_POINTER_METADATA, PipeWireCursorMode::Metadata)
+    } else {
+        (ZKDE_SCREENCAST_POINTER_EMBEDDED, PipeWireCursorMode::Embedded)
+    };
 
     let stream_id = match target {
         CaptureTarget::KwinOutput { name } => {
@@ -3960,7 +4254,7 @@ fn negotiate_kwin_screencast(target: &CaptureTarget) -> Result<PipeWireSource> {
             let mut p = WlBuf::new();
             p.u32(sid);
             p.u32(wl_output_id);
-            p.u32(ZKDE_SCREENCAST_POINTER_EMBEDDED);
+            p.u32(pointer_mode);
             conn.send(sc_id, ZKDE_SCREENCAST_STREAM_OUTPUT, &p.bytes)?;
             sid
         }
@@ -3983,7 +4277,7 @@ fn negotiate_kwin_screencast(target: &CaptureTarget) -> Result<PipeWireSource> {
             p.u32(*height);
             // Scale 0.0 instructs KWin >= v5 to pick the highest scale factor in the region.
             p.fixed(if sc_version >= 5 { 0.0 } else { 1.0 });
-            p.u32(ZKDE_SCREENCAST_POINTER_EMBEDDED);
+            p.u32(pointer_mode);
             conn.send(sc_id, ZKDE_SCREENCAST_STREAM_REGION, &p.bytes)?;
             sid
         }
@@ -3992,7 +4286,7 @@ fn negotiate_kwin_screencast(target: &CaptureTarget) -> Result<PipeWireSource> {
             let mut p = WlBuf::new();
             p.u32(sid);
             p.string(uuid);
-            p.u32(ZKDE_SCREENCAST_POINTER_EMBEDDED);
+            p.u32(pointer_mode);
             conn.send(sc_id, ZKDE_SCREENCAST_STREAM_WINDOW, &p.bytes)?;
             sid
         }
@@ -4046,6 +4340,7 @@ fn negotiate_kwin_screencast(target: &CaptureTarget) -> Result<PipeWireSource> {
         handle: KwinStreamHandle { conn, stream_id },
         node_id,
         object_serial,
+        cursor_mode,
     })
 }
 
@@ -4136,11 +4431,24 @@ fn portal_request<'a>(
     Ok(results)
 }
 
+fn select_portal_cursor_mode(avail_cursors: u32, cursor_metadata: bool) -> (Option<u32>, PipeWireCursorMode) {
+    if cursor_metadata && (avail_cursors & ZKDE_SCREENCAST_POINTER_METADATA) != 0 {
+        (Some(ZKDE_SCREENCAST_POINTER_METADATA), PipeWireCursorMode::Metadata)
+    } else if (avail_cursors & ZKDE_SCREENCAST_POINTER_EMBEDDED) != 0 {
+        (Some(ZKDE_SCREENCAST_POINTER_EMBEDDED), PipeWireCursorMode::Embedded)
+    } else if (avail_cursors & ZKDE_SCREENCAST_POINTER_HIDDEN) != 0 {
+        (Some(ZKDE_SCREENCAST_POINTER_HIDDEN), PipeWireCursorMode::Hidden)
+    } else {
+        (None, PipeWireCursorMode::Hidden)
+    }
+}
+
 fn negotiate_screencast_portal_once(
     source_kind: &str,
     key: &str,
     use_restore_token: bool,
     attempt: u32,
+    cursor_metadata: bool,
 ) -> Result<PipeWireSource> {
     let conn = Connection::session().context("connect to session D-Bus for Wayland portal")?;
     let proxy = Proxy::new(
@@ -4185,10 +4493,9 @@ fn negotiate_screencast_portal_once(
     };
     let mut sel_opts = HashMap::new();
     sel_opts.insert("types", Value::from(desired_types));
-    if (avail_cursors & 2) != 0 {
-        sel_opts.insert("cursor_mode", Value::from(2u32)); // EMBEDDED
-    } else if (avail_cursors & 1) != 0 {
-        sel_opts.insert("cursor_mode", Value::from(1u32)); // HIDDEN
+    let (portal_cursor_val, cursor_mode) = select_portal_cursor_mode(avail_cursors, cursor_metadata);
+    if let Some(mode_val) = portal_cursor_val {
+        sel_opts.insert("cursor_mode", Value::from(mode_val));
     }
     if portal_version >= 4 {
         sel_opts.insert("persist_mode", Value::from(2u32));
@@ -4249,19 +4556,24 @@ fn negotiate_screencast_portal_once(
         _session: PortalSessionHandle { conn, session_path },
         pw_fd: OwnedFd::from(fd),
         node_id,
+        cursor_mode,
     })
 }
 
-fn negotiate_screencast_portal(source_kind: &str, key: &str) -> Result<PipeWireSource> {
+fn negotiate_screencast_portal(
+    source_kind: &str,
+    key: &str,
+    cursor_metadata: bool,
+) -> Result<PipeWireSource> {
     let had_token = load_portal_restore_token(key).is_some();
-    match negotiate_screencast_portal_once(source_kind, key, true, 1) {
+    match negotiate_screencast_portal_once(source_kind, key, true, 1, cursor_metadata) {
         Ok(src) => Ok(src),
         Err(first_err) if had_token => {
             eprintln!(
                 "Portal restore token failed ({first_err:#}); clearing cached token and retrying"
             );
             clear_portal_restore_token(key);
-            negotiate_screencast_portal_once(source_kind, key, false, 2)
+            negotiate_screencast_portal_once(source_kind, key, false, 2, cursor_metadata)
         }
         Err(err) => Err(err),
     }
@@ -4318,12 +4630,17 @@ pub struct PipeWireCapture {
     fps: u32,
     dma_active: bool,
     is_kwin: bool,
+    cursor_mode: PipeWireCursorMode,
+    cursor_capable: bool,
+    last_cursor_shape_gen: u64,
+    last_cursor_pos: Option<(i32, i32, bool)>,
+    embedded_cursor_suppressed: bool,
 }
 
 unsafe impl Send for PipeWireCapture {}
 
 impl PipeWireCapture {
-    pub fn open(fps: u32) -> Result<Self> {
+    pub fn open(fps: u32, cursor_metadata: bool) -> Result<Self> {
         // Auto-prefer KWin native screencast if available, otherwise XDG Portal.
         if let Ok(display) = WaylandDisplay::open()
             && display.has_kwin_screencast()
@@ -4331,7 +4648,7 @@ impl PipeWireCapture {
             && let Some(first) = sources.first()
         {
             let target = display.capture_target_for(first, true);
-            return Self::open_target(target, fps, true);
+            return Self::open_target(target, fps, true, cursor_metadata);
         }
         Self::open_target(
             CaptureTarget::Portal {
@@ -4340,37 +4657,49 @@ impl PipeWireCapture {
             },
             fps,
             true,
+            cursor_metadata,
         )
     }
 
-    pub fn open_target(target: CaptureTarget, fps: u32, allow_dmabuf: bool) -> Result<Self> {
+    pub fn open_target(
+        target: CaptureTarget,
+        fps: u32,
+        allow_dmabuf: bool,
+        cursor_metadata: bool,
+    ) -> Result<Self> {
         let lib = pw()?;
         let source = match target {
             CaptureTarget::Portal { source_kind, key } => {
-                negotiate_screencast_portal(&source_kind, &key)?
+                negotiate_screencast_portal(&source_kind, &key, cursor_metadata)?
             }
             CaptureTarget::WlrOutput { name } => {
-                negotiate_screencast_portal("screen", &format!("screen-{name}"))?
+                negotiate_screencast_portal("screen", &format!("screen-{name}"), cursor_metadata)?
             }
-            CaptureTarget::WlrLayout => negotiate_screencast_portal("layout", "layout")?,
-            other => match negotiate_kwin_screencast(&other) {
+            CaptureTarget::WlrLayout => {
+                negotiate_screencast_portal("layout", "layout", cursor_metadata)?
+            }
+            other => match negotiate_kwin_screencast(&other, cursor_metadata) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!(
                         "KWin screencast unavailable ({e:#}); falling back to XDG ScreenCast portal"
                     );
-                    negotiate_screencast_portal("layout", "layout")?
+                    negotiate_screencast_portal("layout", "layout", cursor_metadata)?
                 }
             },
         };
         let is_kwin = matches!(source, PipeWireSource::Kwin { .. });
+        let cursor_mode = source.cursor_mode();
+        let want_cursor_meta = cursor_mode == PipeWireCursorMode::Metadata;
 
         let state = Arc::new(StreamState {
             stream: ptr::null_mut(),
             fps,
             allow_dmabuf: AtomicBool::new(allow_dmabuf),
+            want_cursor_meta,
             format: Mutex::new(NegotiatedFormat::default()),
             latest: Mutex::new(None),
+            cursor: Mutex::new(PipeWireCursorState::default()),
             cond: Condvar::new(),
             error: Mutex::new(None),
             stopped: AtomicBool::new(false),
@@ -4394,6 +4723,7 @@ impl PipeWireCapture {
                     handle,
                     node_id,
                     object_serial,
+                    ..
                 } => {
                     let core = (lib.context_connect)(context, ptr::null_mut(), 0);
                     if core.is_null() {
@@ -4408,6 +4738,7 @@ impl PipeWireCapture {
                     _session,
                     pw_fd,
                     node_id,
+                    ..
                 } => {
                     let raw_fd = pw_fd.into_raw_fd();
                     let core = (lib.context_connect_fd)(context, raw_fd, ptr::null_mut(), 0);
@@ -4520,6 +4851,11 @@ impl PipeWireCapture {
                 fps,
                 dma_active: allow_dmabuf,
                 is_kwin,
+                cursor_mode,
+                cursor_capable: cursor_metadata,
+                last_cursor_shape_gen: 0,
+                last_cursor_pos: None,
+                embedded_cursor_suppressed: false,
             };
 
             // Wait briefly for initial PipeWire format negotiation + first frame so callers
@@ -4578,6 +4914,78 @@ impl PipeWireCapture {
             return Some(true);
         }
         Some(self.state.latest.lock().unwrap().is_some())
+    }
+
+    pub fn reset_cursor(&mut self) {
+        self.last_cursor_shape_gen = 0;
+        self.last_cursor_pos = None;
+        self.embedded_cursor_suppressed = false;
+    }
+
+    pub fn current_cursor_shape(&self) -> Option<CursorShapeData> {
+        if !self.cursor_capable {
+            return None;
+        }
+        match self.cursor_mode {
+            PipeWireCursorMode::Metadata => self.state.cursor.lock().unwrap().shape.clone(),
+            PipeWireCursorMode::Embedded => Some(CursorShapeData::hidden()),
+            PipeWireCursorMode::Hidden => None,
+        }
+    }
+
+    pub fn poll_cursor(&mut self, source: &Source) -> Option<CursorPoll> {
+        if !self.cursor_capable {
+            return None;
+        }
+        match self.cursor_mode {
+            PipeWireCursorMode::Metadata => {
+                let guard = self.state.cursor.lock().unwrap();
+                let shape = if guard.shape_gen != self.last_cursor_shape_gen {
+                    self.last_cursor_shape_gen = guard.shape_gen;
+                    guard.shape.clone()
+                } else {
+                    None
+                };
+                let pos = if let Some((px, py)) = guard.pos {
+                    let cx = source.x.saturating_add(px);
+                    let cy = source.y.saturating_add(py);
+                    let visible = !guard.hidden
+                        && px >= 0
+                        && py >= 0
+                        && px < source.width as i32
+                        && py < source.height as i32;
+                    let next_pos = (cx, cy, visible);
+                    if self.last_cursor_pos != Some(next_pos) || shape.is_some() {
+                        self.last_cursor_pos = Some(next_pos);
+                        Some(next_pos)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if shape.is_some() || pos.is_some() {
+                    Some(CursorPoll { shape, pos })
+                } else {
+                    None
+                }
+            }
+            PipeWireCursorMode::Embedded => {
+                // Fallback for portals that only support embedded cursors: send a 1x1 transparent
+                // native cursor so the viewer hides its local OS cursor while hovering and avoids
+                // rendering a duplicate cursor on top of the embedded stream cursor.
+                if !self.embedded_cursor_suppressed {
+                    self.embedded_cursor_suppressed = true;
+                    Some(CursorPoll {
+                        shape: Some(CursorShapeData::hidden()),
+                        pos: Some((source.x, source.y, false)),
+                    })
+                } else {
+                    None
+                }
+            }
+            PipeWireCursorMode::Hidden => None,
+        }
     }
 
     pub fn disable_gpu(&mut self, error: &anyhow::Error) {
@@ -4725,12 +5133,14 @@ pub struct WlrScreencopyCapture {
     height: u32,
     canvas: Video,
     damaged: bool,
+    cursor_capable: bool,
+    embedded_cursor_suppressed: bool,
 }
 
 unsafe impl Send for WlrScreencopyCapture {}
 
 impl WlrScreencopyCapture {
-    pub fn open_output(output_name: Option<&str>) -> Result<Self> {
+    pub fn open_output(output_name: Option<&str>, cursor_capable: bool) -> Result<Self> {
         let mut conn = WlConn::connect()?;
         let shm_g = conn
             .find_global("wl_shm")
@@ -4813,6 +5223,8 @@ impl WlrScreencopyCapture {
             height,
             canvas,
             damaged: true,
+            cursor_capable,
+            embedded_cursor_suppressed: false,
         };
         // Perform one synchronous capture immediately so dimensions match actual compositor buffers.
         cap.capture_all_blocking()?;
@@ -5127,6 +5539,29 @@ impl WlrScreencopyCapture {
         Some(true)
     }
 
+    pub fn reset_cursor(&mut self) {
+        self.embedded_cursor_suppressed = false;
+    }
+
+    pub fn current_cursor_shape(&self) -> Option<CursorShapeData> {
+        self.cursor_capable.then(CursorShapeData::hidden)
+    }
+
+    pub fn poll_cursor(&mut self, source: &Source) -> Option<CursorPoll> {
+        // wlr-screencopy has no separate cursor metadata channel; the compositor overlays the
+        // remote cursor into the SHM frame. Send a 1x1 transparent native cursor once so the
+        // viewer hides its local OS cursor while hovering and avoids a duplicate cursor.
+        if self.cursor_capable && !self.embedded_cursor_suppressed {
+            self.embedded_cursor_suppressed = true;
+            Some(CursorPoll {
+                shape: Some(CursorShapeData::hidden()),
+                pos: Some((source.x, source.y, false)),
+            })
+        } else {
+            None
+        }
+    }
+
     pub fn frame(&mut self) -> Result<CapturedFrame> {
         if self.outputs.len() == 1 {
             if self.outputs[0].pending_frame.is_some() {
@@ -5182,11 +5617,12 @@ impl WaylandCapture {
         fps: u32,
         allow_dmabuf: bool,
         force_pipewire: bool,
+        cursor_metadata: bool,
     ) -> Result<Self> {
         let target = display.capture_target_for(source, force_pipewire);
         match target {
             CaptureTarget::WlrOutput { ref name } => {
-                match WlrScreencopyCapture::open_output(Some(name)) {
+                match WlrScreencopyCapture::open_output(Some(name), cursor_metadata) {
                     Ok(cap) => Ok(Self::WlrScreencopy(cap)),
                     Err(e) => {
                         eprintln!(
@@ -5199,36 +5635,41 @@ impl WaylandCapture {
                             },
                             fps,
                             allow_dmabuf,
+                            cursor_metadata,
                         )?))
                     }
                 }
             }
-            CaptureTarget::WlrLayout => match WlrScreencopyCapture::open_output(None) {
-                Ok(cap) => Ok(Self::WlrScreencopy(cap)),
-                Err(e) => {
-                    eprintln!(
-                        "wlr-screencopy unavailable ({e:#}); falling back to XDG ScreenCast portal"
-                    );
-                    Ok(Self::PipeWire(PipeWireCapture::open_target(
-                        CaptureTarget::Portal {
-                            source_kind: "layout".into(),
-                            key: "layout".into(),
-                        },
-                        fps,
-                        allow_dmabuf,
-                    )?))
+            CaptureTarget::WlrLayout => {
+                match WlrScreencopyCapture::open_output(None, cursor_metadata) {
+                    Ok(cap) => Ok(Self::WlrScreencopy(cap)),
+                    Err(e) => {
+                        eprintln!(
+                            "wlr-screencopy unavailable ({e:#}); falling back to XDG ScreenCast portal"
+                        );
+                        Ok(Self::PipeWire(PipeWireCapture::open_target(
+                            CaptureTarget::Portal {
+                                source_kind: "layout".into(),
+                                key: "layout".into(),
+                            },
+                            fps,
+                            allow_dmabuf,
+                            cursor_metadata,
+                        )?))
+                    }
                 }
-            },
+            }
             other => Ok(Self::PipeWire(PipeWireCapture::open_target(
                 other,
                 fps,
                 allow_dmabuf,
+                cursor_metadata,
             )?)),
         }
     }
 
-    pub fn open_portal(fps: u32) -> Result<Self> {
-        Ok(Self::PipeWire(PipeWireCapture::open(fps)?))
+    pub fn open_portal(fps: u32, cursor_metadata: bool) -> Result<Self> {
+        Ok(Self::PipeWire(PipeWireCapture::open(fps, cursor_metadata)?))
     }
 
     pub fn dimensions(&self) -> Option<(u32, u32)> {
@@ -5255,6 +5696,27 @@ impl WaylandCapture {
     pub fn disable_gpu(&mut self, error: &anyhow::Error) {
         if let Self::PipeWire(p) = self {
             p.disable_gpu(error);
+        }
+    }
+
+    pub fn reset_cursor(&mut self) {
+        match self {
+            Self::PipeWire(p) => p.reset_cursor(),
+            Self::WlrScreencopy(w) => w.reset_cursor(),
+        }
+    }
+
+    pub fn current_cursor_shape(&self) -> Option<CursorShapeData> {
+        match self {
+            Self::PipeWire(p) => p.current_cursor_shape(),
+            Self::WlrScreencopy(w) => w.current_cursor_shape(),
+        }
+    }
+
+    pub fn poll_cursor(&mut self, source: &Source) -> Option<CursorPoll> {
+        match self {
+            Self::PipeWire(p) => p.poll_cursor(source),
+            Self::WlrScreencopy(w) => w.poll_cursor(source),
         }
     }
 
@@ -5456,5 +5918,279 @@ mod tests {
         // Verify default XKB keymap generation works on Linux when libxkbcommon is installed.
         let km = build_default_xkb_keymap().expect("build_default_xkb_keymap");
         assert!(km.len() > 100 && km.ends_with(&[0]));
+    }
+
+    #[test]
+    fn spa_meta_cursor_parses_bitmap_hotspot_position_hidden_and_video_check() {
+        // Verify ParamMeta cursor pod is 8-byte aligned.
+        let meta_pod = build_param_meta_cursor_pod();
+        assert!(meta_pod.words.len().is_multiple_of(2));
+
+        // Verify portal cursor mode priority: Metadata > Embedded > Hidden when cursor_metadata=true.
+        assert_eq!(
+            select_portal_cursor_mode(1 | 2 | 4, true),
+            (Some(4), PipeWireCursorMode::Metadata)
+        );
+        assert_eq!(
+            select_portal_cursor_mode(1 | 2, true),
+            (Some(2), PipeWireCursorMode::Embedded)
+        );
+        assert_eq!(
+            select_portal_cursor_mode(1, true),
+            (Some(1), PipeWireCursorMode::Hidden)
+        );
+        assert_eq!(
+            select_portal_cursor_mode(1 | 2 | 4, false),
+            (Some(2), PipeWireCursorMode::Embedded)
+        );
+
+        // Build a synthetic SPA_META_Cursor buffer with a 2x2 BGRA bitmap and hotspot (1, 0).
+        let cursor_hdr_len = std::mem::size_of::<SpaMetaCursor>();
+        let bmp_hdr_len = std::mem::size_of::<SpaMetaBitmap>();
+        let pixels: [u8; 16] = [
+            0x11, 0x55, 0xAA, 0xFF, // BGRA -> RGBA (0xAA, 0x55, 0x11, 0xFF)
+            0x10, 0x20, 0x40, 0x80, // BGRA -> RGBA (0x40, 0x20, 0x10, 0x80)
+            0x00, 0x00, 0x00, 0x00, // transparent
+            0xFF, 0xFF, 0xFF, 0xFF, // white
+        ];
+        let mut blob = vec![0u8; cursor_hdr_len + bmp_hdr_len + pixels.len()];
+        let cursor_hdr = SpaMetaCursor {
+            id: 1,
+            flags: 0,
+            position: SpaPoint { x: 320, y: 240 },
+            hotspot: SpaPoint { x: 1, y: 0 },
+            bitmap_offset: cursor_hdr_len as u32,
+        };
+        let bmp_hdr = SpaMetaBitmap {
+            format: SPA_VIDEO_FORMAT_BGRA,
+            size: SpaRectangle {
+                width: 2,
+                height: 2,
+            },
+            stride: 8,
+            offset: bmp_hdr_len as u32,
+        };
+        unsafe {
+            ptr::write_unaligned(blob.as_mut_ptr().cast::<SpaMetaCursor>(), cursor_hdr);
+            ptr::write_unaligned(
+                blob.as_mut_ptr().add(cursor_hdr_len).cast::<SpaMetaBitmap>(),
+                bmp_hdr,
+            );
+        }
+        blob[cursor_hdr_len + bmp_hdr_len..].copy_from_slice(&pixels);
+
+        let mut meta = SpaMeta {
+            meta_type: SPA_META_CURSOR,
+            size: blob.len() as u32,
+            data: blob.as_mut_ptr().cast(),
+        };
+        let mut chunk = SpaChunk {
+            offset: 0,
+            size: 0, // cursor-only buffer
+            stride: 0,
+            flags: 0,
+        };
+        let mut data = SpaData {
+            data_type: SPA_DATA_MEM_PTR,
+            flags: 0,
+            fd: -1,
+            mapoffset: 0,
+            maxsize: 0,
+            data: ptr::null_mut(),
+            chunk: &mut chunk,
+        };
+        let spa_buf = SpaBuffer {
+            n_metas: 1,
+            n_datas: 1,
+            metas: &mut meta,
+            datas: &mut data,
+        };
+
+        assert!(
+            unsafe { !spa_buffer_has_video(&spa_buf) },
+            "cursor-only buffer with chunk.size == 0 must not be treated as video"
+        );
+
+        let mut state = PipeWireCursorState::default();
+        unsafe { parse_spa_meta_cursor(&spa_buf, &mut state) };
+        assert_eq!(state.shape_gen, 1);
+        assert_eq!(state.pos, Some((320, 240)));
+        assert!(!state.hidden);
+        let shape = state.shape.as_ref().expect("cursor shape parsed");
+        assert_eq!((shape.width, shape.height, shape.xhot, shape.yhot), (2, 2, 1, 0));
+        assert_eq!(
+            shape.rgba,
+            vec![
+                0xAA, 0x55, 0x11, 0xFF, //
+                0x40, 0x20, 0x10, 0x80, //
+                0x00, 0x00, 0x00, 0x00, //
+                0xFF, 0xFF, 0xFF, 0xFF, //
+            ]
+        );
+
+        // Position-only update (bitmap_offset = 0) must keep existing shape and shape_gen.
+        let move_hdr = SpaMetaCursor {
+            id: 1,
+            flags: 0,
+            position: SpaPoint { x: 400, y: 500 },
+            hotspot: SpaPoint { x: 0, y: 0 },
+            bitmap_offset: 0,
+        };
+        unsafe {
+            ptr::write_unaligned(blob.as_mut_ptr().cast::<SpaMetaCursor>(), move_hdr);
+            parse_spa_meta_cursor(&spa_buf, &mut state);
+        }
+        assert_eq!(state.shape_gen, 1);
+        assert_eq!(state.pos, Some((400, 500)));
+        assert!(!state.hidden);
+
+        // Hidden cursor bitmap (offset = 0) must switch to 1x1 transparent and bump shape_gen.
+        let hidden_bmp = SpaMetaBitmap {
+            format: SPA_VIDEO_FORMAT_BGRA,
+            size: SpaRectangle {
+                width: 0,
+                height: 0,
+            },
+            stride: 0,
+            offset: 0,
+        };
+        unsafe {
+            ptr::write_unaligned(blob.as_mut_ptr().cast::<SpaMetaCursor>(), cursor_hdr);
+            ptr::write_unaligned(
+                blob.as_mut_ptr().add(cursor_hdr_len).cast::<SpaMetaBitmap>(),
+                hidden_bmp,
+            );
+            parse_spa_meta_cursor(&spa_buf, &mut state);
+        }
+        assert_eq!(state.shape_gen, 2);
+        assert!(state.hidden);
+        assert_eq!(state.shape, Some(CursorShapeData::hidden()));
+    }
+
+    #[test]
+    fn live_kwin_pipewire_cursor_metadata_smoke() {
+        let Ok(display) = WaylandDisplay::open() else {
+            eprintln!("No Wayland display; skipping live KWin cursor metadata test");
+            return;
+        };
+        if !display.has_kwin_screencast() {
+            eprintln!("KWin screencast not available; skipping live KWin cursor metadata test");
+            return;
+        }
+        let Ok(sources) = display.select(&Selection::Layout) else {
+            return;
+        };
+        let Some(mut src) = sources.into_iter().next() else {
+            return;
+        };
+        let target = display.capture_target_for(&src, true);
+        let mut cap = PipeWireCapture::open_target(target, 30, true, true)
+            .expect("open KWin PipeWire capture with cursor metadata");
+        if let Some((w, h)) = cap.dimensions() {
+            src.width = w;
+            src.height = h;
+        }
+        let frame = cap.frame().expect("capture live KWin PipeWire frame");
+        assert!(
+            matches!(frame, CapturedFrame::Gpu(_) | CapturedFrame::Cpu(_)),
+            "expected valid captured frame"
+        );
+        // Wait briefly for cursor metadata to arrive (initial buffer usually carries it).
+        let mut got_poll = None;
+        for _ in 0..20 {
+            if let Some(poll) = cap.poll_cursor(&src) {
+                got_poll = Some(poll);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let poll = got_poll.expect("expected SPA_META_Cursor update from live KWin stream");
+        eprintln!(
+            "live KWin cursor metadata: shape={:?} pos={:?} backend={}",
+            poll.shape.as_ref().map(|s| (s.width, s.height, s.xhot, s.yhot, s.rgba.len())),
+            poll.pos,
+            cap.name(),
+        );
+        assert!(
+            poll.shape.is_some() || poll.pos.is_some(),
+            "expected cursor shape or position from live KWin"
+        );
+        drop(cap);
+
+        // Compare CPU frames from METADATA (no cursor in video) vs EMBEDDED (cursor baked in)
+        // to verify exact cursor omission, bounding box alignment (position vs hotspot), and pixel format.
+        let target_meta = display.capture_target_for(&src, true);
+        let target_emb = display.capture_target_for(&src, true);
+        let mut cap_meta = PipeWireCapture::open_target(target_meta, 30, false, true)
+            .expect("open KWin CPU capture (metadata)");
+        let mut cap_emb = PipeWireCapture::open_target(target_emb, 30, false, false)
+            .expect("open KWin CPU capture (embedded)");
+        let f_meta = cap_meta.frame().expect("meta cpu frame");
+        let f_emb = cap_emb.frame().expect("emb cpu frame");
+        let poll_meta = cap_meta.poll_cursor(&src);
+        if let (CapturedFrame::Cpu(vm), CapturedFrame::Cpu(ve)) = (f_meta, f_emb) {
+            let w = vm.width().min(ve.width()) as usize;
+            let h = vm.height().min(ve.height()) as usize;
+            let sm = vm.stride(0);
+            let se = ve.stride(0);
+            let dm = vm.data(0);
+            let de = ve.data(0);
+            let (mut min_x, mut min_y, mut max_x, mut max_y, mut diff_cnt) =
+                (usize::MAX, usize::MAX, 0usize, 0usize, 0usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let om = y * sm + x * 4;
+                    let oe = y * se + x * 4;
+                    if dm[om..om + 3] != de[oe..oe + 3] {
+                        diff_cnt += 1;
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            eprintln!(
+                "METADATA vs EMBEDDED diff: count={diff_cnt} bbox=({min_x}..={max_x}, {min_y}..={max_y}) meta_poll={:?}",
+                poll_meta.as_ref().map(|p| (
+                    p.shape.as_ref().map(|s| (s.width, s.height, s.xhot, s.yhot)),
+                    p.pos
+                ))
+            );
+            if let Some(shape) = poll_meta.as_ref().and_then(|p| p.shape.as_ref()) {
+                let (mut smin_x, mut smin_y, mut smax_x, mut smax_y) =
+                    (usize::MAX, usize::MAX, 0usize, 0usize);
+                for y in 0..shape.height as usize {
+                    for x in 0..shape.width as usize {
+                        let a = shape.rgba[(y * shape.width as usize + x) * 4 + 3];
+                        if a > 0 {
+                            smin_x = smin_x.min(x);
+                            smin_y = smin_y.min(y);
+                            smax_x = smax_x.max(x);
+                            smax_y = smax_y.max(y);
+                        }
+                    }
+                }
+                eprintln!(
+                    "shape opaque bbox inside bitmap: ({smin_x}..={smax_x}, {smin_y}..={smax_y})"
+                );
+                if let Some((cx, cy, true)) = poll_meta.as_ref().and_then(|p| p.pos)
+                    && diff_cnt > 0
+                    && diff_cnt <= usize::from(shape.width) * usize::from(shape.height)
+                {
+                    let exp_min_x = (cx - i32::from(shape.xhot) + smin_x as i32).max(0) as usize;
+                    let exp_max_x = (cx - i32::from(shape.xhot) + smax_x as i32).max(0) as usize;
+                    let exp_min_y = (cy - i32::from(shape.yhot) + smin_y as i32).max(0) as usize;
+                    let exp_max_y = (cy - i32::from(shape.yhot) + smax_y as i32).max(0) as usize;
+                    assert!(
+                        min_x >= exp_min_x.saturating_sub(1)
+                            && max_x <= exp_max_x + 1
+                            && min_y >= exp_min_y.saturating_sub(1)
+                            && max_y <= exp_max_y + 1,
+                        "METADATA vs EMBEDDED diff bbox ({min_x}..={max_x}, {min_y}..={max_y}) did not match cursor metadata bbox ({exp_min_x}..={exp_max_x}, {exp_min_y}..={exp_max_y})"
+                    );
+                }
+            }
+        }
     }
 }

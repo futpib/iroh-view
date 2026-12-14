@@ -527,6 +527,7 @@ impl CaptureBackend {
         gpu: bool,
         requested: &str,
         mirror_guard: bool,
+        cursor_metadata: bool,
     ) -> Result<Self> {
         let env_cap = std::env::var("IROH_VIEW_CAPTURE").unwrap_or_default();
         let mode = Self::resolve_mode(requested, &env_cap);
@@ -539,9 +540,10 @@ impl CaptureBackend {
                     fps,
                     gpu,
                     force_pipewire,
+                    cursor_metadata,
                 )?
             } else {
-                crate::wayland::WaylandCapture::open_portal(fps)?
+                crate::wayland::WaylandCapture::open_portal(fps, cursor_metadata)?
             };
             return Ok(Self::PipeWire(wl_cap));
         }
@@ -670,6 +672,26 @@ impl CaptureBackend {
             Self::Kms { .. } => None,
         }
     }
+
+    fn reset_cursor(&mut self) {
+        if let Self::PipeWire(pw) = self {
+            pw.reset_cursor();
+        }
+    }
+
+    fn current_cursor_shape(&self) -> Option<crate::cursor::CursorShapeData> {
+        match self {
+            Self::PipeWire(pw) => pw.current_cursor_shape(),
+            Self::X11(_) | Self::Kms { .. } => None,
+        }
+    }
+
+    fn poll_cursor(&mut self, source: &Source) -> Option<crate::cursor::CursorPoll> {
+        match self {
+            Self::PipeWire(pw) => pw.poll_cursor(source),
+            Self::X11(_) | Self::Kms { .. } => None,
+        }
+    }
 }
 
 struct Track {
@@ -701,6 +723,7 @@ impl Track {
         options: EncodeOptions,
         capture_choice: &str,
         mirror_guard: bool,
+        cursor_metadata: bool,
         sequence: Arc<AtomicU64>,
         tx: mpsc::Sender<Output>,
     ) -> Result<Self> {
@@ -712,6 +735,7 @@ impl Track {
                 allow_dmabuf,
                 capture_choice,
                 mirror_guard,
+                cursor_metadata,
             )?;
             if let Some((pw_w, pw_h)) = capture.dimensions()
                 && pw_w >= 2
@@ -758,6 +782,7 @@ impl Track {
                 preparer.gpu_conversion(),
                 capture_choice,
                 mirror_guard,
+                cursor_metadata,
             )?;
             (encoder, preparer, capture)
         };
@@ -956,6 +981,7 @@ fn capture(
     stop: Arc<AtomicBool>,
     input: Option<std::sync::mpsc::SyncSender<InputCommand>>,
     load: Arc<Mutex<LiveHostLoad>>,
+    cursor_capable: bool,
 ) -> Result<()> {
     let initial_display = HostSession::open()?;
     let is_wayland = initial_display.is_wayland();
@@ -1101,6 +1127,7 @@ fn capture(
     } else {
         crate::cursor::CursorTracker::open().ok()
     };
+    let mut active_wayland_cursor_track: Option<u64> = None;
     let mut pending_cursor_shape: Option<ServerMessage> = None;
     let period = Duration::from_secs_f64(1.0 / request.fps as f64);
     let mut next_frame = Instant::now();
@@ -1167,6 +1194,7 @@ fn capture(
                             },
                             &request.capture,
                             mirror_guard,
+                            cursor_capable,
                             seq,
                             tx.clone(),
                         )?;
@@ -1207,6 +1235,11 @@ fn capture(
                 sources = selected;
                 if let Some(c) = &mut cursor {
                     c.reset();
+                } else {
+                    active_wayland_cursor_track = None;
+                    for t in tracks.values_mut() {
+                        t.capture.reset_cursor();
+                    }
                 }
             }
             if reported_status.as_ref() != Some(&selection_status) {
@@ -1290,6 +1323,7 @@ fn capture(
                             },
                             &request.capture,
                             mirror_guard,
+                            cursor_capable,
                             seq,
                             tx.clone(),
                         )?;
@@ -1416,26 +1450,76 @@ fn capture(
             }
         }
         let flush_cursor = |cursor: &mut Option<crate::cursor::CursorTracker>,
+                            tracks: &mut HashMap<u64, Track>,
+                            active_wl_track: &mut Option<u64>,
                             pending_shape: &mut Option<ServerMessage>,
                             sources: &[Source]| {
-            if let Some(c) = cursor
-                && let Ok(update) = c.poll(sources)
-            {
-                if let Some(shape) = update.shape {
-                    *pending_shape = Some(ServerMessage::CursorShape {
-                        width: shape.width,
-                        height: shape.height,
-                        xhot: shape.xhot,
-                        yhot: shape.yhot,
-                        rgba: shape.rgba,
-                    });
+            if let Some(c) = cursor {
+                if let Ok(update) = c.poll(sources) {
+                    if let Some(shape) = update.shape {
+                        *pending_shape = Some(ServerMessage::CursorShape {
+                            width: shape.width,
+                            height: shape.height,
+                            xhot: shape.xhot,
+                            yhot: shape.yhot,
+                            rgba: shape.rgba,
+                        });
+                    }
+                    if let Some((x, y, visible)) = update.pos {
+                        let _ = tx.try_send(Output::Control(ServerMessage::CursorPos {
+                            x,
+                            y,
+                            visible,
+                        }));
+                    }
                 }
-                if let Some((x, y, visible)) = update.pos {
-                    let _ = tx.try_send(Output::Control(ServerMessage::CursorPos {
-                        x,
-                        y,
-                        visible,
-                    }));
+            } else {
+                let mut visible_update: Option<(u64, crate::cursor::CursorPoll)> = None;
+                let mut hidden_update: Option<(u64, crate::cursor::CursorPoll)> = None;
+                for (&id, track) in tracks.iter_mut() {
+                    if let Some(poll) = track.capture.poll_cursor(&track.source) {
+                        let is_visible = poll.pos.is_some_and(|(_, _, vis)| vis);
+                        if is_visible {
+                            visible_update = Some((id, poll));
+                        } else if *active_wl_track == Some(id) || active_wl_track.is_none() {
+                            hidden_update = Some((id, poll));
+                        }
+                    }
+                }
+                let chosen = if let Some((id, mut poll)) = visible_update {
+                    let switched = *active_wl_track != Some(id);
+                    *active_wl_track = Some(id);
+                    if switched && poll.shape.is_none() {
+                        poll.shape = tracks
+                            .get(&id)
+                            .and_then(|t| t.capture.current_cursor_shape());
+                    }
+                    Some(poll)
+                } else if let Some((id, poll)) = hidden_update {
+                    if *active_wl_track == Some(id) {
+                        *active_wl_track = None;
+                    }
+                    Some(poll)
+                } else {
+                    None
+                };
+                if let Some(update) = chosen {
+                    if let Some(shape) = update.shape {
+                        *pending_shape = Some(ServerMessage::CursorShape {
+                            width: shape.width,
+                            height: shape.height,
+                            xhot: shape.xhot,
+                            yhot: shape.yhot,
+                            rgba: shape.rgba,
+                        });
+                    }
+                    if let Some((x, y, visible)) = update.pos {
+                        let _ = tx.try_send(Output::Control(ServerMessage::CursorPos {
+                            x,
+                            y,
+                            visible,
+                        }));
+                    }
                 }
             }
             if let Some(msg) = pending_shape.take()
@@ -1445,7 +1529,13 @@ fn capture(
                 *pending_shape = Some(unsent);
             }
         };
-        flush_cursor(&mut cursor, &mut pending_cursor_shape, &sources);
+        flush_cursor(
+            &mut cursor,
+            &mut tracks,
+            &mut active_wayland_cursor_track,
+            &mut pending_cursor_shape,
+            &sources,
+        );
         if auto_quality && load_measured.elapsed() >= Duration::from_millis(500) {
             let window = (request.fps as usize).max(15);
             let mut max_p95_ms = 0.0f64;
@@ -1517,7 +1607,13 @@ fn capture(
                     break;
                 }
                 sleep_until_precise(cur + cursor_step);
-                flush_cursor(&mut cursor, &mut pending_cursor_shape, &sources);
+                flush_cursor(
+                    &mut cursor,
+                    &mut tracks,
+                    &mut active_wayland_cursor_track,
+                    &mut pending_cursor_shape,
+                    &sources,
+                );
             }
         }
     }
@@ -1649,6 +1745,7 @@ async fn serve(
     let worker_stop = stop.clone();
     let capture_input = input_tx.clone();
     let capture_load = host_load.clone();
+    let cursor_capable = caps.has(cap::CURSOR);
     std::thread::Builder::new()
         .name("video-capture".into())
         .spawn(move || {
@@ -1659,6 +1756,7 @@ async fn serve(
                 worker_stop,
                 capture_input,
                 capture_load,
+                cursor_capable,
             ) {
                 let _ = tx.blocking_send(Output::Control(ServerMessage::Error(format!(
                     "capture: {e:#}"

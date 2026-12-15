@@ -281,9 +281,9 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
 }
 
 /// Run an ephemeral, single-client host directly inside `iroh-view bootstrap` when no
-/// persistent host session is published on the remote machine. Authorizes only the
-/// SSH-authenticated `authorized_client`, writes `BootstrapReply` to stdout, serves
-/// that single connection (`List` or `Subscribe`), and exits as soon as it ends.
+/// persistent host session is published. Authorizes only the authenticated
+/// `authorized_client`, writes `BootstrapReply` to stdout, serves that single connection
+/// (`List` or `Subscribe`), and exits as soon as it ends.
 pub async fn run_oneshot(
     authorized_client: EndpointId,
     viewer_version: Option<String>,

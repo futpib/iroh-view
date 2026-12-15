@@ -24,6 +24,10 @@ impl Drop for XvfbGuard {
 }
 
 fn spawn_xvfb() -> Option<XvfbGuard> {
+    spawn_xvfb_with_size("640x480x24")
+}
+
+fn spawn_xvfb_with_size(geometry: &str) -> Option<XvfbGuard> {
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return None;
@@ -35,7 +39,7 @@ fn spawn_xvfb() -> Option<XvfbGuard> {
         "-noreset",
         "-screen",
         "0",
-        "640x480x24",
+        geometry,
         "-displayfd",
         &write_fd.to_string(),
     ])
@@ -343,4 +347,254 @@ fn oneshot_wayland_bootstrap_streams_live_video_and_accepts_input() {
             .unwrap();
         assert!(status.success(), "oneshot host exited with {status}");
     });
+}
+
+fn create_private_runtime_dir() -> tempfile::TempDir {
+    let runtime = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let session_dir = runtime.path().join("iroh-view");
+    std::fs::create_dir(&session_dir).unwrap();
+    std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    runtime
+}
+
+#[test]
+fn local_sources_and_view_use_oneshot_host_and_ignore_stale_sockets() {
+    let Some(xvfb) = spawn_xvfb() else {
+        eprintln!("Xvfb not available; skipping local oneshot test");
+        return;
+    };
+    let runtime = create_private_runtime_dir();
+    let session_dir = runtime.path().join("iroh-view");
+    // Leave behind a stale socket + unlocked lock file + stale metadata JSON.
+    let stale_sock = session_dir.join("x11-stale.sock");
+    drop(std::os::unix::net::UnixListener::bind(&stale_sock).unwrap());
+    std::fs::write(session_dir.join("x11-stale.lock"), b"").unwrap();
+    std::fs::write(
+        session_dir.join("x11-stale.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "name": "x11-stale",
+            "display": xvfb.display,
+            "root": 0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // `iroh-view sources local`, omitted target (`iroh-view sources`), and explicit `--session auto`
+    // must all launch a one-shot local host automatically and return the 640x480 layout.
+    for args in [
+        &["--no-config", "sources", "local"][..],
+        &["--no-config", "sources"][..],
+        &["--no-config", "sources", "local", "--session", "auto"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(args)
+            .env("DISPLAY", &xvfb.display)
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("XDG_SESSION_TYPE", "x11")
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "args {args:?} failed ({}): {stderr}",
+            output.status
+        );
+        assert!(
+            stderr.contains("One-shot host ready"),
+            "expected one-shot host for {args:?}, got stderr: {stderr}"
+        );
+        let msg: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let sources = msg["Sources"].as_array().expect("expected Sources array");
+        assert!(
+            sources
+                .iter()
+                .any(|s| s["kind"] == "layout" && s["width"] == 640 && s["height"] == 480),
+            "expected 640x480 layout for {args:?}, got: {msg}"
+        );
+    }
+
+    // Explicit non-existent `--session` must fail cleanly without starting a one-shot host.
+    let missing = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+        .args(["--no-config", "sources", "local", "--session", "missing"])
+        .env("DISPLAY", &xvfb.display)
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_SESSION_TYPE", "x11")
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let missing_stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        missing_stderr.contains("is not published"),
+        "expected not-published error, got: {missing_stderr}"
+    );
+
+    // `iroh-view view local` must also bootstrap a one-shot host rather than failing with
+    // "session not published".
+    let stats_path = runtime.path().join("view-local-stats.json");
+    let view_out = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+        .args([
+            "--no-config",
+            "view",
+            "local",
+            "--layout",
+            "--encoder",
+            "libx264",
+            "--no-audio",
+            "--duration",
+            "1",
+            "--stats",
+        ])
+        .arg(&stats_path)
+        .env("DISPLAY", &xvfb.display)
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_SESSION_TYPE", "x11")
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("IROH_VIEW_GPU_IMPORT", "0")
+        .env("IROH_VIEW_GPU_CAPTURE", "0")
+        .output()
+        .unwrap();
+    let view_stderr = String::from_utf8_lossy(&view_out.stderr);
+    assert!(
+        view_stderr.contains("One-shot host ready"),
+        "expected `iroh-view view local` to start a one-shot host, stderr: {view_stderr}"
+    );
+    assert!(
+        !view_stderr.contains("session not published"),
+        "unexpected session-not-published error: {view_stderr}"
+    );
+    if view_out.status.success() {
+        let stats: Value = serde_json::from_slice(&std::fs::read(&stats_path).unwrap()).unwrap();
+        assert!(
+            stats["frames"].as_u64().unwrap_or(0) > 0,
+            "expected decoded frames from local one-shot view, got: {stats}"
+        );
+    } else {
+        // Headless Xvfb environments without GLX/EGL may fail only when creating the GL context,
+        // after one-shot bootstrap + Iroh connection already succeeded.
+        assert!(
+            view_stderr.contains("Viewer authenticated"),
+            "view local failed before completing one-shot Iroh handshake: {view_stderr}"
+        );
+    }
+}
+
+#[test]
+fn local_reuses_live_same_display_host_and_isolates_other_displays() {
+    let Some(xvfb_a) = spawn_xvfb_with_size("640x480x24") else {
+        eprintln!("Xvfb not available; skipping local session isolation test");
+        return;
+    };
+    let Some(xvfb_b) = spawn_xvfb_with_size("800x600x24") else {
+        eprintln!("Second Xvfb unavailable; skipping local session isolation test");
+        return;
+    };
+    let runtime = create_private_runtime_dir();
+
+    // Start a persistent host on display A with a custom session name.
+    struct HostGuard(Child);
+    impl Drop for HostGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _host = HostGuard(
+        Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(["--no-config", "host", "--no-relay", "--session", "custom-a"])
+            .env("DISPLAY", &xvfb_a.display)
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("XDG_SESSION_TYPE", "x11")
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let info_path = runtime.path().join("iroh-view/custom-a.json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !info_path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "persistent host did not publish custom-a.json"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // From display A: `sources local` (auto) reuses the live `custom-a` host without one-shot.
+    let same_auto = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+        .args(["--no-config", "sources", "local"])
+        .env("DISPLAY", &xvfb_a.display)
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_SESSION_TYPE", "x11")
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .output()
+        .unwrap();
+    let same_stderr = String::from_utf8_lossy(&same_auto.stderr);
+    assert!(same_auto.status.success(), "{same_stderr}");
+    assert!(
+        !same_stderr.contains("One-shot host ready"),
+        "expected live persistent host reuse on display A, got stderr: {same_stderr}"
+    );
+    let same_msg: Value = serde_json::from_slice(&same_auto.stdout).unwrap();
+    assert!(
+        same_msg["Sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["kind"] == "layout" && s["width"] == 640 && s["height"] == 480),
+        "expected 640x480 layout from display A host: {same_msg}"
+    );
+
+    // From display B: `sources local` (auto) ignores display A's host and launches a one-shot
+    // host on display B (800x600).
+    let other_auto = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+        .args(["--no-config", "sources", "local"])
+        .env("DISPLAY", &xvfb_b.display)
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_SESSION_TYPE", "x11")
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .output()
+        .unwrap();
+    let other_stderr = String::from_utf8_lossy(&other_auto.stderr);
+    assert!(other_auto.status.success(), "{other_stderr}");
+    assert!(
+        other_stderr.contains("One-shot host ready"),
+        "expected display B to start its own one-shot host, got stderr: {other_stderr}"
+    );
+    let other_msg: Value = serde_json::from_slice(&other_auto.stdout).unwrap();
+    assert!(
+        other_msg["Sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["kind"] == "layout" && s["width"] == 800 && s["height"] == 600),
+        "expected 800x600 layout from display B one-shot host: {other_msg}"
+    );
+
+    // From display B: explicitly targeting display A's session locally must be rejected.
+    let cross_session = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+        .args(["--no-config", "sources", "local", "--session", "custom-a"])
+        .env("DISPLAY", &xvfb_b.display)
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_SESSION_TYPE", "x11")
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .output()
+        .unwrap();
+    assert!(!cross_session.status.success());
+    let cross_stderr = String::from_utf8_lossy(&cross_session.stderr);
+    assert!(
+        cross_stderr.contains("local connections must use the same graphical session"),
+        "expected same-session rejection, got: {cross_stderr}"
+    );
 }

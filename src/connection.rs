@@ -26,7 +26,7 @@ use tokio::{
 pub struct Target {
     /// local, user@host, ssh:user@host, iroh-ssh:user@ENDPOINT_ID, or a [targets.<name>] preset from config.toml
     pub destination: Option<String>,
-    /// Published graphical session name; required remotely when there is more than one.
+    /// Published graphical session name; required when more than one live session is published (default: auto, starting a one-shot host if none is running).
     #[arg(long)]
     pub session: Option<String>,
     /// Path to the iroh-view binary on the remote host (default: iroh-view).
@@ -214,19 +214,99 @@ fn find_live_sessions(dir: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
+fn read_session_info(dir: &Path, name: &str) -> Result<SessionInfo> {
+    let bytes = std::fs::read(dir.join(format!("{name}.json")))
+        .with_context(|| format!("missing metadata for published session '{name}'"))?;
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid metadata for published session '{name}'"))
+}
+
+#[derive(Clone, Copy)]
+struct X11Identity {
+    display: (u32, u32),
+    root: u64,
+}
+
+struct LocalDisplayProbe {
+    wayland_display: Option<String>,
+    x11: Option<Result<X11Identity, String>>,
+}
+
+impl LocalDisplayProbe {
+    fn new() -> Self {
+        Self {
+            wayland_display: std::env::var("WAYLAND_DISPLAY")
+                .ok()
+                .filter(|v| !v.is_empty()),
+            x11: None,
+        }
+    }
+
+    fn verify(&mut self, info: &SessionInfo) -> Result<()> {
+        if let Some(expected_wl) = info.display.strip_prefix("wayland:") {
+            ensure!(
+                self.wayland_display.as_deref() == Some(expected_wl),
+                "local connections must use the same graphical session; use SSH for another session"
+            );
+            return Ok(());
+        }
+        let current = self.x11.get_or_insert_with(|| {
+            x11::init().map_err(|e| format!("{e:#}"))?;
+            let display = x11::Display::open().map_err(|e| format!("{e:#}"))?;
+            let parsed = local_display(&display.name()).map_err(|e| format!("{e:#}"))?;
+            Ok(X11Identity {
+                display: parsed,
+                root: display.root(),
+            })
+        });
+        let current = match current {
+            Ok(v) => *v,
+            Err(msg) => bail!("{msg}"),
+        };
+        ensure!(
+            local_display(&info.display)? == current.display && info.root == current.root,
+            "local connections must use the same graphical session; use SSH for another session"
+        );
+        Ok(())
+    }
+}
+
+fn find_live_sessions_for_bootstrap(dir: &Path, local: bool) -> Result<Vec<String>> {
+    let live = find_live_sessions(dir)?;
+    if !local {
+        return Ok(live);
+    }
+    let mut probe = LocalDisplayProbe::new();
+    Ok(live
+        .into_iter()
+        .filter(|name| {
+            read_session_info(dir, name)
+                .and_then(|info| probe.verify(&info))
+                .is_ok()
+        })
+        .collect())
+}
+
+fn session_not_published_msg(session: &str) -> String {
+    format!(
+        "graphical session '{session}' is not published; run `iroh-view host --session {session}` inside it (or omit --session to start a one-shot host)"
+    )
+}
+
 /// Returns true when `bootstrap --session <session>` has no live published host and
 /// should prepare the desktop environment to run a one-shot in-process host.
-pub fn needs_oneshot_host(session: &str) -> bool {
+pub fn needs_oneshot_host(session: &str, local: bool) -> bool {
     if session != "auto" {
         return false;
     }
-    match runtime_dir().and_then(|dir| find_live_sessions(&dir)) {
+    match runtime_dir().and_then(|dir| find_live_sessions_for_bootstrap(&dir, local)) {
         Ok(live) => live.is_empty(),
         Err(_) => true,
     }
 }
 
-pub async fn bootstrap_stdio(session: &str, no_relay: bool) -> Result<()> {
+pub async fn bootstrap_stdio(session: &str, no_relay: bool, local: bool) -> Result<()> {
+    validate_session(session)?;
     let request: BootstrapRequest = tokio::time::timeout(
         Duration::from_secs(30),
         read_message(&mut tokio::io::stdin()),
@@ -236,7 +316,7 @@ pub async fn bootstrap_stdio(session: &str, no_relay: bool) -> Result<()> {
     let mut live_socket = None;
     if session == "auto" {
         let live = match runtime_dir() {
-            Ok(dir) => find_live_sessions(&dir)?,
+            Ok(dir) => find_live_sessions_for_bootstrap(&dir, local)?,
             Err(_) => Vec::new(),
         };
         if live.len() > 1 {
@@ -270,11 +350,18 @@ pub async fn bootstrap_stdio(session: &str, no_relay: bool) -> Result<()> {
             .await;
         }
     } else {
-        let socket = UnixStream::connect(socket_path(session)?).await.with_context(|| {
-            format!(
-                "graphical session '{session}' is not published; run `iroh-view host --session {session}` inside it (or omit --session to start a one-shot host)"
-            )
-        })?;
+        let dir = runtime_dir()?;
+        let socket_file = socket_path(session)?;
+        if local {
+            if !is_session_live(&dir, session) {
+                bail!("{}", session_not_published_msg(session));
+            }
+            let info = read_session_info(&dir, session)?;
+            LocalDisplayProbe::new().verify(&info)?;
+        }
+        let socket = UnixStream::connect(&socket_file)
+            .await
+            .with_context(|| session_not_published_msg(session))?;
         live_socket = Some(socket);
     }
 
@@ -284,7 +371,8 @@ pub async fn bootstrap_stdio(session: &str, no_relay: bool) -> Result<()> {
         "session socket belongs to another user"
     );
     write_message(&mut socket, &request).await?;
-    let reply: BootstrapReply = read_message(&mut socket).await?;
+    let reply: BootstrapReply =
+        tokio::time::timeout(Duration::from_secs(15), read_message(&mut socket)).await??;
     write_message(&mut tokio::io::stdout(), &reply).await?;
     Ok(())
 }
@@ -324,44 +412,22 @@ impl Peer {
     }
 }
 
-pub async fn connect(target: &ResolvedTarget) -> Result<Peer> {
-    let local = target.destination == "local";
-    let endpoint = endpoint(target.no_relay || local).await?;
-    let request = BootstrapRequest::new(endpoint.id());
-    let mut child = None;
-    let reply: BootstrapReply = if local {
-        let default = session_name()?;
-        let name = target.session.as_deref().unwrap_or(&default);
-        validate_session(name)?;
-        let info: SessionInfo = serde_json::from_slice(
-            &std::fs::read(runtime_dir()?.join(format!("{name}.json")))
-                .context("session not published; start iroh-view host")?,
-        )?;
-        if let Some(expected_wl) = info.display.strip_prefix("wayland:") {
-            let current_wl = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
-            ensure!(
-                current_wl == expected_wl,
-                "local connections must use the same graphical session; use SSH for another session"
-            );
-        } else {
-            let display = x11::Display::open()?;
-            ensure!(
-                local_display(&info.display)? == local_display(&display.name())?
-                    && info.root == display.root(),
-                "local connections must use the same graphical session; use SSH for another session"
-            );
+fn build_bootstrap_command(
+    target: &ResolvedTarget,
+    local: bool,
+    session: &str,
+    no_relay: bool,
+) -> Result<(Command, Duration, &'static str)> {
+    if local {
+        let exe = std::env::current_exe().context("cannot locate iroh-view executable")?;
+        let mut command = Command::new(exe);
+        command.args(["bootstrap", "--session", session, "--local"]);
+        if no_relay {
+            command.arg("--no-relay");
         }
-        let mut socket = UnixStream::connect(socket_path(name)?).await?;
-        ensure!(
-            socket.peer_cred()?.uid() == unsafe { libc::geteuid() },
-            "session socket belongs to another user"
-        );
-        write_message(&mut socket, &request).await?;
-        tokio::time::timeout(Duration::from_secs(15), read_message(&mut socket)).await??
+        Ok((command, Duration::from_secs(30), "local"))
     } else {
         let (iroh, destination) = parse_ssh_destination(&target.destination)?;
-        let session = target.session.as_deref().unwrap_or("auto");
-        validate_session(session)?;
         let mut command = Command::new("ssh");
         command.args(["-T", "-a", "-o", "ClearAllForwardings=yes"]);
         if iroh {
@@ -375,42 +441,63 @@ pub async fn connect(target: &ResolvedTarget) -> Result<Peer> {
             shell_quote(&target.remote_binary),
             shell_quote(session)
         );
-        if target.no_relay {
+        if no_relay {
             remote_cmd.push_str(" --no-relay");
         }
         command.arg(destination).arg(remote_cmd);
-        let mut c = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()?;
-        write_message(c.stdin.as_mut().unwrap(), &request).await?;
-        let reply = match tokio::time::timeout(
-            Duration::from_secs(120),
-            read_message(c.stdout.as_mut().unwrap()),
-        )
+        Ok((command, Duration::from_secs(120), "SSH"))
+    }
+}
+
+async fn bootstrap_child_error(c: &mut Child, label: &str, err: anyhow::Error) -> anyhow::Error {
+    drop(c.stdin.take());
+    let status = tokio::time::timeout(Duration::from_secs(3), c.wait())
         .await
-        .context("SSH bootstrap timed out")?
-        {
-            Ok(reply) => reply,
-            Err(e) => {
-                drop(c.stdin.take());
-                let status = tokio::time::timeout(Duration::from_secs(3), c.wait())
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok());
-                if let Some(status) = status
-                    && !status.success()
-                {
-                    bail!("SSH bootstrap failed ({status})");
-                }
-                return Err(e).context("SSH bootstrap failed");
-            }
-        };
-        child = Some(c);
-        reply
+        .ok()
+        .and_then(|r| r.ok());
+    if let Some(status) = status
+        && !status.success()
+    {
+        return anyhow::anyhow!("{label} bootstrap failed ({status})");
+    }
+    err.context(format!("{label} bootstrap failed"))
+}
+
+async fn run_bootstrap_command(
+    mut command: Command,
+    request: &BootstrapRequest,
+    timeout: Duration,
+    label: &str,
+) -> Result<(BootstrapReply, Child)> {
+    let mut c = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("failed to start {label} bootstrap"))?;
+    if let Err(e) = write_message(c.stdin.as_mut().unwrap(), request).await {
+        return Err(bootstrap_child_error(&mut c, label, e).await);
+    }
+    let reply = match tokio::time::timeout(timeout, read_message(c.stdout.as_mut().unwrap()))
+        .await
+        .with_context(|| format!("{label} bootstrap timed out"))?
+    {
+        Ok(reply) => reply,
+        Err(e) => return Err(bootstrap_child_error(&mut c, label, e).await),
     };
+    Ok((reply, c))
+}
+
+pub async fn connect(target: &ResolvedTarget) -> Result<Peer> {
+    let local = target.destination == "local";
+    let no_relay = target.no_relay || local;
+    let session = target.session.as_deref().unwrap_or("auto");
+    validate_session(session)?;
+    let (command, timeout, label) = build_bootstrap_command(target, local, session, no_relay)?;
+    let endpoint = endpoint(no_relay).await?;
+    let request = BootstrapRequest::new(endpoint.id());
+    let (reply, child) = run_bootstrap_command(command, &request, timeout, label).await?;
     let capabilities = NegotiatedCapabilities::for_peer(&reply.capabilities);
     log_version_exchange(
         "viewer",
@@ -428,7 +515,7 @@ pub async fn connect(target: &ResolvedTarget) -> Result<Peer> {
         conn,
         send,
         recv,
-        child,
+        child: Some(child),
         host_version: reply.app_version,
         capabilities,
     })
@@ -526,6 +613,71 @@ mod tests {
         assert_eq!(
             find_live_sessions(dir.path()).unwrap(),
             vec!["x11-live".to_owned()]
+        );
+    }
+
+    #[test]
+    fn build_bootstrap_command_uses_bootstrap_for_local_and_all_ssh_paths() {
+        let base = ResolvedTarget {
+            destination: "local".into(),
+            session: None,
+            remote_binary: "iroh-view".into(),
+            ssh_option: Vec::new(),
+            no_relay: false,
+        };
+        let (cmd, _, label) = build_bootstrap_command(&base, true, "auto", true).unwrap();
+        assert_eq!(label, "local");
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            ["bootstrap", "--session", "auto", "--local", "--no-relay"]
+        );
+
+        let ssh_target = ResolvedTarget {
+            destination: "alice@host".into(),
+            session: None,
+            remote_binary: "/opt/iroh-view".into(),
+            ssh_option: vec!["Port=2222".into()],
+            no_relay: true,
+        };
+        let (cmd, _, label) = build_bootstrap_command(&ssh_target, false, "auto", true).unwrap();
+        assert_eq!(label, "SSH");
+        assert_eq!(cmd.as_std().get_program(), "ssh");
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"alice@host".to_owned()));
+        assert!(args.contains(&"Port=2222".to_owned()));
+        assert_eq!(
+            args.last().unwrap(),
+            "'/opt/iroh-view' bootstrap --session 'auto' --no-relay"
+        );
+
+        let iroh_ssh_target = ResolvedTarget {
+            destination: "iroh-ssh:alice@endpoint123".into(),
+            session: Some("desk".into()),
+            remote_binary: "iroh-view".into(),
+            ssh_option: Vec::new(),
+            no_relay: false,
+        };
+        let (cmd, _, label) =
+            build_bootstrap_command(&iroh_ssh_target, false, "desk", false).unwrap();
+        assert_eq!(label, "SSH");
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"ProxyCommand=iroh-ssh proxy %h:%p".to_owned()));
+        assert_eq!(
+            args.last().unwrap(),
+            "'iroh-view' bootstrap --session 'desk'"
         );
     }
 }

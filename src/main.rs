@@ -281,6 +281,8 @@ enum Command {
         session: String,
         #[arg(long)]
         no_relay: bool,
+        #[arg(long)]
+        local: bool,
     },
     #[command(hide = true)]
     ProbeDisplay,
@@ -316,7 +318,7 @@ fn main() -> Result<()> {
     };
     let command = cli.command;
     if matches!(command, Command::Host { .. })
-        || matches!(command, Command::Bootstrap { ref session, .. } if connection::needs_oneshot_host(session))
+        || matches!(command, Command::Bootstrap { ref session, local, .. } if connection::needs_oneshot_host(session, local))
     {
         desktop::prepare_host()?;
     }
@@ -611,9 +613,11 @@ async fn run(command: Command, cfg: config::Config) -> Result<()> {
             mirror_guard::set_host_default(effective_mirror_guard);
             host::run(effective_session, effective_no_relay).await
         }
-        Command::Bootstrap { session, no_relay } => {
-            connection::bootstrap_stdio(&session, no_relay).await
-        }
+        Command::Bootstrap {
+            session,
+            no_relay,
+            local,
+        } => connection::bootstrap_stdio(&session, no_relay, local).await,
         Command::ProbeDisplay => desktop::probe(),
         Command::Config { .. } => unreachable!("handled before runtime startup"),
         Command::Sources { target } => {

@@ -79,8 +79,21 @@ Live display switching and viewer hotkeys work over the existing Iroh connection
 - `Ctrl+Alt+Shift+X` / `F` (`<Esc>+F`) — toggle fullscreen
 - `Ctrl+Alt+Shift+Z` (tap `<Esc>` / `<Esc>+Z`) — grab/ungrab keyboard & pointer (`XGrabKeyboard` + `XGrabPointer`) so OS/WM system hotkeys (`Alt+Tab`, `Super`, `Super+1..9`, `Alt+F4`, `Alt+Drag`, etc.) go straight through to the remote host; stays grabbed or released until toggled again (or pass `--grab` / `grab = true` in `config.toml` to start grabbed)
 - `Ctrl+Alt+Shift+I` (`<Esc>+I`) — pause/resume remote input forwarding
+- `Ctrl+Alt+Shift+V` (`<Esc>+V`) — one-shot send of local clipboard text to the remote machine (continuous local → remote sync stays off)
+- `Ctrl+Alt+Shift+C` (`<Esc>+C`) — toggle per-session two-way (`local ↔ remote`) clipboard sync (always starts off on every new session and is never saved to config)
 - `Ctrl+Alt+Shift+H` (hold `<Esc>`) — toggle the hotkey cheatsheet overlay (also shown while connecting and for ~1 s after the first remote frame)
 - `Ctrl+Alt+Shift+Q` (`<Esc>+Q`) — quit viewer
+
+## Clipboard sync
+
+Clipboard sync is enabled by default for remote connections (disabled by default for same-display `local` targets; override with `--clipboard` / `--no-clipboard` or `clipboard = false` in `config.toml`) and uses a safe one-way default:
+
+- **Default direction: remote → local only.** Copying text on the remote machine being viewed automatically updates the local viewer's clipboard. The local viewer's clipboard is **never** watched, read, or sent to the remote machine by default, enforced on the local viewer side in the clipboard worker, the non-UI policy controller, and a wire-level outbound gate in the QUIC control writer.
+- **Local → remote is strictly opt-in per session** (always off on every new session and never persisted in `config.toml`):
+  - **One-shot send:** press `Ctrl+Alt+Shift+V` (`<Esc>+V`) or click **`[V] SEND CLIPBOARD ONCE`** in the Switcher (`Ctrl+Alt+Shift+M`) to send the current local clipboard text to the remote machine once while keeping continuous local → remote sync off.
+  - **Per-session two-way toggle:** press `Ctrl+Alt+Shift+C` (`<Esc>+C`) or click **`[C] LOCAL->REMOTE: OFF`** in the Switcher to enable live `local ↔ remote` sync for the current session only (turning it on never retroactively sends pre-existing local clipboard contents). While two-way is active, the viewer displays an unmistakable Amber **`CLIP: TWO-WAY  [CLICK TO STOP]`** corner pill (click to return to remote → local only) and updates the window title from `[Clip: Remote->Local]` to `[Clip: TWO-WAY!]`.
+- **Read-only sessions (`--no-input`)** allow remote → local copy while blocking local → remote writes on both sides.
+- **Supported vs unsupported:** plain UTF-8 text on the standard `CLIPBOARD` selection up to **256 KiB**, over native X11 (`XFixes` selection events + `INCR`) and native Wayland (`ext_data_control_manager_v1` / `zwlr_data_control_manager_v1`, with XWayland fallback). Images, file/URI lists, rich HTML/RTF formatting, and `PRIMARY` (middle-click highlight) selections are not synced and are cleanly ignored. Clipboard contents are never logged.
 
 ## Configuration file
 
@@ -97,7 +110,7 @@ iroh-view config init
 iroh-view config show
 ```
 
-Supported sections are `[hotkeys]`, `[view]`, `[host]`, and named `[targets.<name>]` presets (invoked via `iroh-view view <name>` or `iroh-view sources <name>`). Precedence is **explicit CLI flags > environment variables > `[targets.<name>]` > `[view]` / `[hotkeys]` / `[host]` > built-in defaults**. Boolean config options can be reversed on the CLI with `--no-fullscreen`, `--no-grab`, `--no-separate`, `--no-adaptive-bitrate`, `--no-intra-refresh`, `--no-audio`, `--no-input`, `--mirror-guard` / `--no-mirror-guard`, and `--relay` / `--no-relay`.
+Supported sections are `[hotkeys]`, `[view]`, `[host]`, and named `[targets.<name>]` presets (invoked via `iroh-view view <name>` or `iroh-view sources <name>`). Precedence is **explicit CLI flags > environment variables > `[targets.<name>]` > `[view]` / `[hotkeys]` / `[host]` > built-in defaults**. Boolean config options can be reversed on the CLI with `--no-fullscreen`, `--no-grab`, `--no-separate`, `--no-adaptive-bitrate`, `--no-intra-refresh`, `--no-audio`, `--no-input`, `--clipboard` / `--no-clipboard`, `--mirror-guard` / `--no-mirror-guard`, and `--relay` / `--no-relay`.
 
 ```toml
 [hotkeys]
@@ -208,7 +221,7 @@ Set `IROH_VIEW_GPU_CAPTURE=0` on the host to force MIT-SHM capture. On X11, the 
 
 Native same-machine testing on an Intel UHD GPU demonstrated approximately 59 fps per 640×360 window for two simultaneous tracks. Single-window streams also passed through SSH and iroh-ssh bootstrap. This establishes working media and authentication paths, **not LAN/WAN latency or parity with Sunshine/Moonlight**. See [validation.md](validation.md) for the exact tested scope.
 
-[Performance measurements](performance.md) track improvements against the initial prototype, including local SSH/iroh-ssh, audio, simulated-network checks, and 4K60 multi-vendor benchmarks (8-bit, 10-bit P010/HDR10, YUV 4:4:4, AV1 CUDA decode, and WAN loss recovery). Those changes preserve the SSH bootstrap and Iroh protocol structure. Clipboard sharing, Wayland input injection (EIS/RemoteDesktop portal), and per-app audio are not implemented yet. The host currently shares one X11 screen's monitor layout (or one Wayland ScreenCast portal stream); multiple independent X screens require separate host sessions.
+[Performance measurements](performance.md) track improvements against the initial prototype, including local SSH/iroh-ssh, audio, simulated-network checks, and 4K60 multi-vendor benchmarks (8-bit, 10-bit P010/HDR10, YUV 4:4:4, AV1 CUDA decode, and WAN loss recovery). Those changes preserve the SSH bootstrap and Iroh protocol structure. Wayland input injection (EIS/RemoteDesktop portal) and per-app audio are not implemented yet. The host currently shares one X11 screen's monitor layout (or one Wayland ScreenCast portal stream); multiple independent X screens require separate host sessions.
 
 ## Verification
 

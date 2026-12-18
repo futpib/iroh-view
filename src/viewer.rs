@@ -1,5 +1,8 @@
 use crate::{
     audio,
+    clipboard::{
+        ClipboardController, ClipboardDirection, ClipboardSendGate, ClipboardWorker, OneShotError,
+    },
     codec::{DecodePreference, Decoder, VideoCodec},
     connection::Peer,
     cuda::{self, CudaGlRegistration, SurfaceFormat},
@@ -61,6 +64,8 @@ enum OverlaySpec {
         selected_idx: usize,
         fullscreen: bool,
         input_grabbed: bool,
+        clipboard_direction: ClipboardDirection,
+        clipboard_can_send: bool,
     },
     Cheatsheet {
         config: HotkeyConfig,
@@ -74,6 +79,11 @@ enum OverlaySpec {
         title: String,
         lines: Vec<String>,
         accent: Accent,
+    },
+    CornerBadge {
+        label: String,
+        accent: Accent,
+        action: CardAction,
     },
 }
 
@@ -514,6 +524,13 @@ impl ViewerWindow {
         }
     }
 
+    fn set_title(&self, title: &str) {
+        match self {
+            Self::X11(w) => w.set_title(title),
+            Self::Wayland(w) => w.set_title(title),
+        }
+    }
+
     fn grab_input(&mut self) -> Result<()> {
         match self {
             Self::X11(w) => w.grab_input(),
@@ -566,6 +583,7 @@ impl ViewerWindow {
 
 struct Canvas {
     window: ViewerWindow,
+    base_title: String,
     program: glow::Program,
     uniforms: Uniforms,
     vao: glow::VertexArray,
@@ -594,9 +612,16 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(title: &str, width: u32, height: u32, scale_override: Option<f32>) -> Result<Self> {
+    fn new(
+        base_title: &str,
+        clipboard_direction: ClipboardDirection,
+        width: u32,
+        height: u32,
+        scale_override: Option<f32>,
+    ) -> Result<Self> {
+        let full_title = format!("{base_title} {}", clipboard_direction.title_tag());
         let window = ViewerWindow::new(
-            title,
+            &full_title,
             "IrohView",
             width.min(1280),
             height.min(720),
@@ -717,6 +742,7 @@ void main() {
             let gpu_import_enabled = std::env::var("IROH_VIEW_GPU_IMPORT").as_deref() != Ok("0");
             Ok(Self {
                 window,
+                base_title: base_title.to_owned(),
                 program,
                 uniforms,
                 vao,
@@ -744,6 +770,11 @@ void main() {
                 sw_nv12: SwNv12Converter::default(),
             })
         }
+    }
+
+    fn set_clipboard_title(&self, direction: ClipboardDirection) {
+        self.window
+            .set_title(&format!("{} {}", self.base_title, direction.title_tag()));
     }
 
     fn refresh_dpi_scale(&mut self) {
@@ -1391,6 +1422,8 @@ void main() {
                             selected_idx,
                             fullscreen,
                             input_grabbed,
+                            clipboard_direction,
+                            clipboard_can_send,
                         } => crate::overlay::render_switcher_rgba(
                             ow,
                             oh,
@@ -1400,6 +1433,8 @@ void main() {
                             *selected_idx,
                             *fullscreen,
                             *input_grabbed,
+                            *clipboard_direction,
+                            *clipboard_can_send,
                             hovered,
                             pressed,
                             self.dpi_scale,
@@ -1440,6 +1475,20 @@ void main() {
                                 self.dpi_scale,
                             ),
                             Vec::new(),
+                        ),
+                        OverlaySpec::CornerBadge {
+                            label,
+                            accent,
+                            action,
+                        } => crate::overlay::render_corner_badge_rgba(
+                            ow,
+                            oh,
+                            label,
+                            *accent,
+                            action.clone(),
+                            hovered,
+                            pressed,
+                            self.dpi_scale,
                         ),
                     };
                     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
@@ -2031,6 +2080,8 @@ pub async fn run(
     let host_version = peer.host_version.clone();
     let negotiated_capabilities = peer.capabilities.list();
     let touch_supported = peer.capabilities.has(cap::TOUCH);
+    let clipboard_supported = peer.capabilities.has(cap::CLIPBOARD);
+    let clipboard_gate = Arc::new(ClipboardSendGate::new());
     write_message(&mut peer.send, &ClientMessage::Subscribe(request.clone())).await?;
     let wake = Arc::new(WakeFd::new()?);
     let stop = Arc::new(AtomicBool::new(false));
@@ -2038,7 +2089,7 @@ pub async fn run(
     let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeEvent>(32);
     let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<MediaFrame>(8);
     let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-    let (command_tx, mut command_rx) = mpsc::channel(256);
+    let (command_tx, command_rx) = mpsc::channel(256);
     let (source_tx, mut source_rx) = tokio::sync::watch::channel(Vec::<u64>::new());
     let conn = peer.conn.clone();
     let recovered = Arc::new(AtomicU64::new(0));
@@ -2202,13 +2253,12 @@ pub async fn run(
         }
     });
 
-    let writer = tokio::spawn(async move {
-        while let Some(message) = command_rx.recv().await {
-            if write_message(&mut peer.send, &message).await.is_err() {
-                break;
-            }
-        }
-    });
+    let writer_clipboard_gate = clipboard_gate.clone();
+    let writer = tokio::spawn(run_outbound_writer(
+        peer.send,
+        command_rx,
+        writer_clipboard_gate,
+    ));
 
     let result = tokio::task::block_in_place(|| {
         ui(
@@ -2217,6 +2267,7 @@ pub async fn run(
             decode_pref_atomic,
             export_vaapi_flag,
             command_tx,
+            clipboard_gate,
             wake,
             &request,
             separate,
@@ -2227,6 +2278,7 @@ pub async fn run(
             scale_override,
             duration,
             touch_supported,
+            clipboard_supported,
         )
     });
 
@@ -2272,6 +2324,23 @@ pub async fn run(
     Ok(())
 }
 
+async fn run_outbound_writer<W: tokio::io::AsyncWrite + Unpin>(
+    mut send: W,
+    mut command_rx: mpsc::Receiver<ClientMessage>,
+    clipboard_gate: Arc<ClipboardSendGate>,
+) {
+    while let Some(message) = command_rx.recv().await {
+        // Hard wire-level enforcement: drop outbound local clipboard data unless
+        // per-session local->remote sync is enabled or an explicit one-shot permit was granted.
+        if !clipboard_gate.allow_outbound_message(&message) {
+            continue;
+        }
+        if write_message(&mut send, &message).await.is_err() {
+            break;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ui(
     control: std::sync::mpsc::Receiver<ServerMessage>,
@@ -2279,6 +2348,7 @@ fn ui(
     decode_pref_atomic: Arc<AtomicU8>,
     export_vaapi_flag: Arc<AtomicBool>,
     commands: mpsc::Sender<ClientMessage>,
+    clipboard_gate: Arc<ClipboardSendGate>,
     wake: Arc<WakeFd>,
     request: &StreamRequest,
     separate: bool,
@@ -2289,6 +2359,7 @@ fn ui(
     scale_override: Option<f32>,
     duration: Option<u64>,
     touch_supported: bool,
+    clipboard_supported: bool,
 ) -> Result<Stats> {
     let mut stats = Stats {
         decoder: "FFmpeg H264 software; NV12 upload".into(),
@@ -2328,6 +2399,38 @@ fn ui(
     let mut active_selection = request.selection.clone();
     let input_allowed = request.input;
     let mut input_active = request.input;
+    let mut clipboard = ClipboardController::new(
+        request.clipboard && clipboard_supported,
+        input_allowed,
+    );
+    let (local_clip_tx, local_clip_rx) = std::sync::mpsc::sync_channel::<String>(16);
+    let clipboard_worker = if request.clipboard && clipboard_supported {
+        let clip_wake = wake.clone();
+        // `initial_watch_local = false`: under default policy the viewer MUST NOT watch or read
+        // local clipboard changes so host secrets can never leak to the remote guest.
+        match ClipboardWorker::spawn(should_use_wayland_viewer(), false, move |text| {
+            if local_clip_tx.try_send(text).is_ok() {
+                clip_wake.signal();
+            }
+        }) {
+            Ok(worker) => {
+                eprintln!(
+                    "Clipboard sync ready ({}; direction: remote -> local only; local -> remote is opt-in per session)",
+                    worker.backend_name()
+                );
+                Some(worker)
+            }
+            Err(e) => {
+                eprintln!(
+                    "Clipboard sync unavailable ({e:#}); continuing without clipboard sync"
+                );
+                clipboard = ClipboardController::new(false, false);
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut fullscreen = initial_fullscreen;
     let mut grab_desired = initial_grab && input_allowed && hotkey_config.is_enabled();
     let mut grab_canvas: Option<u64> = None;
@@ -2410,7 +2513,7 @@ fn ui(
                         if !matches!(host_status, StreamStatus::Active) {
                             last_frame = Instant::now();
                             if drm_presenter.is_none() && canvases.is_empty() {
-                                let mut canvas = Canvas::new("IrohView", 1280, 720, scale_override)?;
+                                let mut canvas = Canvas::new("IrohView", clipboard.direction(), 1280, 720, scale_override)?;
                                 canvas.set_cursor_mode(input_active, request.local_isolated_input);
                                 if fullscreen {
                                     canvas.window.set_fullscreen(true);
@@ -2452,6 +2555,13 @@ fn ui(
                         canvas.set_cursor_pos(x, y, visible);
                     }
                     last_cursor_pos = Some((x, y, visible));
+                }
+                ServerMessage::Clipboard { text } => {
+                    if let Some(to_apply) = clipboard.on_remote_clipboard(text)
+                        && let Some(worker) = &clipboard_worker
+                    {
+                        worker.set_text(to_apply);
+                    }
                 }
                 ServerMessage::Encoder {
                     source,
@@ -2505,7 +2615,7 @@ fn ui(
                             && let std::collections::hash_map::Entry::Vacant(entry) =
                                 canvases.entry(0)
                         {
-                            let mut canvas = Canvas::new("IrohView", 1280, 720, scale_override)?;
+                            let mut canvas = Canvas::new("IrohView", clipboard.direction(), 1280, 720, scale_override)?;
                             canvas.set_cursor_mode(input_active, request.local_isolated_input);
                             if fullscreen {
                                 canvas.window.set_fullscreen(true);
@@ -2534,6 +2644,7 @@ fn ui(
                         {
                             let mut canvas = Canvas::new(
                                 if separate { &source.title } else { "IrohView" },
+                                clipboard.direction(),
                                 if separate { source.width } else { 1280 },
                                 if separate { source.height } else { 720 },
                                 scale_override,
@@ -2579,6 +2690,13 @@ fn ui(
                         );
                     }
                 }
+            }
+        }
+
+        // 1b. Outbound local -> remote clipboard changes (only produced when explicitly opted in).
+        while let Ok(local_text) = local_clip_rx.try_recv() {
+            if let Some(msg) = clipboard.on_local_clipboard_change(local_text) {
+                let _ = commands.try_send(msg);
             }
         }
 
@@ -3254,6 +3372,116 @@ fn ui(
                         ));
                     }
                 }
+                CardAction::ToggleClipboardSend => {
+                    let next = !clipboard.is_local_to_remote_enabled();
+                    match clipboard.set_local_to_remote(next, &clipboard_gate) {
+                        Ok(enabled) => {
+                            if let Some(worker) = &clipboard_worker {
+                                worker.set_watch_local(enabled);
+                            }
+                            let dir = clipboard.direction();
+                            for canvas in canvases.values() {
+                                canvas.set_clipboard_title(dir);
+                            }
+                            toast = Some(if enabled {
+                                (
+                                    "CLIPBOARD: TWO-WAY (LOCAL <-> REMOTE)".into(),
+                                    "Local clipboard syncs to remote this session only (Ctrl+Alt+Shift+C to stop)".into(),
+                                    Accent::Amber,
+                                    Instant::now(),
+                                )
+                            } else {
+                                (
+                                    "CLIPBOARD: REMOTE -> LOCAL ONLY".into(),
+                                    "Safe default restored; local clipboard will not be sent to remote".into(),
+                                    Accent::Blue,
+                                    Instant::now(),
+                                )
+                            });
+                        }
+                        Err(reason) => {
+                            toast = Some((
+                                "CLIPBOARD SEND UNAVAILABLE".into(),
+                                reason.into(),
+                                Accent::Amber,
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                }
+                CardAction::SendClipboardOnce => {
+                    let read_result = if let Some(worker) = &clipboard_worker {
+                        worker.read_once(Duration::from_millis(600))
+                    } else {
+                        Err(anyhow::anyhow!("clipboard sync is disabled for this session"))
+                    };
+                    match read_result {
+                        Ok(maybe_text) => {
+                            match clipboard.prepare_one_shot_send(maybe_text, &clipboard_gate) {
+                                Ok((msg, bytes)) => {
+                                    let _ = commands.try_send(msg);
+                                    let sub = if clipboard.is_local_to_remote_enabled() {
+                                        format!("Sent {bytes} bytes to remote clipboard")
+                                    } else {
+                                        format!(
+                                            "Sent {bytes} bytes (one-shot; continuous local->remote remains OFF)"
+                                        )
+                                    };
+                                    toast = Some((
+                                        "CLIPBOARD SENT TO REMOTE".into(),
+                                        sub,
+                                        Accent::Blue,
+                                        Instant::now(),
+                                    ));
+                                }
+                                Err(OneShotError::Disabled) => {
+                                    toast = Some((
+                                        "CLIPBOARD DISABLED".into(),
+                                        "Clipboard sync is disabled for this session".into(),
+                                        Accent::Amber,
+                                        Instant::now(),
+                                    ));
+                                }
+                                Err(OneShotError::ReadOnly) => {
+                                    toast = Some((
+                                        "CLIPBOARD SEND BLOCKED".into(),
+                                        "Session is read-only (--no-input)".into(),
+                                        Accent::Amber,
+                                        Instant::now(),
+                                    ));
+                                }
+                                Err(OneShotError::Empty) => {
+                                    toast = Some((
+                                        "CLIPBOARD EMPTY OR NON-TEXT".into(),
+                                        "Only UTF-8 text is supported (images/files ignored)".into(),
+                                        Accent::Amber,
+                                        Instant::now(),
+                                    ));
+                                }
+                                Err(OneShotError::TooLarge { bytes, max }) => {
+                                    toast = Some((
+                                        "CLIPBOARD TOO LARGE".into(),
+                                        format!(
+                                            "{} KB exceeds {} KB limit",
+                                            bytes.div_ceil(1024),
+                                            max / 1024
+                                        ),
+                                        Accent::Amber,
+                                        Instant::now(),
+                                    ));
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            toast = Some((
+                                "CLIPBOARD READ FAILED".into(),
+                                "Could not read local desktop clipboard".into(),
+                                Accent::Amber,
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                }
             }
             for canvas in canvases.values_mut() {
                 canvas.overlay_hovered = None;
@@ -3457,6 +3685,8 @@ fn ui(
                     selected_idx: selected,
                     fullscreen,
                     input_grabbed: grab_canvas.is_some(),
+                    clipboard_direction: clipboard.direction(),
+                    clipboard_can_send: clipboard.can_send_to_remote(),
                 }),
                 ModalOverlay::Cheatsheet => Some(OverlaySpec::Cheatsheet {
                     config: hotkey_state.config.clone(),
@@ -3477,10 +3707,18 @@ fn ui(
         } else if post_connect_banner_active
             && !matches!(host_status, StreamStatus::ScreenLocked { .. })
         {
+            let mut lines = hotkey_state.config.compact_cheatsheet_lines();
+            lines.push(clipboard.direction().status_label().into());
             Some(OverlaySpec::TopBanner {
                 title: format!("HOTKEYS ({})", hotkey_state.config.style.label()),
-                lines: hotkey_state.config.compact_cheatsheet_lines(),
+                lines,
                 accent: Accent::Blue,
+            })
+        } else if clipboard.direction() == ClipboardDirection::TwoWay {
+            Some(OverlaySpec::CornerBadge {
+                label: "CLIP: TWO-WAY  [CLICK TO STOP]".into(),
+                accent: Accent::Amber,
+                action: CardAction::ToggleClipboardSend,
             })
         } else {
             None
@@ -3655,6 +3893,8 @@ fn hotkey_to_card_action(
         HotkeyAction::ToggleFullscreen => Some(CardAction::ToggleFullscreen),
         HotkeyAction::ToggleGrab => Some(CardAction::ToggleGrab),
         HotkeyAction::ToggleInput => Some(CardAction::ToggleInput),
+        HotkeyAction::ToggleClipboardSend => Some(CardAction::ToggleClipboardSend),
+        HotkeyAction::SendClipboardOnce => Some(CardAction::SendClipboardOnce),
         HotkeyAction::Quit => Some(CardAction::CloseViewer),
     }
 }
@@ -4016,5 +4256,85 @@ mod tests {
         )
         .unwrap();
         assert!(asleep.is_opaque_full());
+    }
+
+    #[test]
+    fn viewer_writer_gate_blocks_host_to_guest_clipboard_by_default_and_allows_explicit_opt_in() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (client_write, mut server_read) = tokio::io::duplex(64 * 1024);
+            let (tx, rx) = mpsc::channel(16);
+            let gate = Arc::new(ClipboardSendGate::new());
+            let writer_task = tokio::spawn(run_outbound_writer(client_write, rx, gate.clone()));
+
+            // 1. Default state: outbound host->guest clipboard MUST be dropped before the wire.
+            tx.send(ClientMessage::Clipboard {
+                text: ClipboardText::new("host-secret-password".into()).unwrap(),
+            })
+            .await
+            .unwrap();
+            tx.send(ClientMessage::Keyframe(1)).await.unwrap();
+            let first: ClientMessage = read_message(&mut server_read).await.unwrap();
+            assert!(
+                matches!(first, ClientMessage::Keyframe(1)),
+                "expected blocked clipboard to never reach wire, got {first:?}"
+            );
+
+            // 2. Explicit one-shot permit sends exactly ONE clipboard message, then blocks again.
+            gate.grant_one_shot();
+            tx.send(ClientMessage::Clipboard {
+                text: ClipboardText::new("explicit-once".into()).unwrap(),
+            })
+            .await
+            .unwrap();
+            tx.send(ClientMessage::Clipboard {
+                text: ClipboardText::new("must-not-leak-second".into()).unwrap(),
+            })
+            .await
+            .unwrap();
+            tx.send(ClientMessage::Keyframe(2)).await.unwrap();
+            let second: ClientMessage = read_message(&mut server_read).await.unwrap();
+            assert!(
+                matches!(second, ClientMessage::Clipboard { ref text } if text.as_str() == "explicit-once"),
+                "expected one-shot clipboard message, got {second:?}"
+            );
+            let third: ClientMessage = read_message(&mut server_read).await.unwrap();
+            assert!(
+                matches!(third, ClientMessage::Keyframe(2)),
+                "expected second clipboard after one-shot to be dropped, got {third:?}"
+            );
+
+            // 3. Explicit per-session opt-in enables continuous send, and toggling off blocks again.
+            gate.set_continuous(true);
+            tx.send(ClientMessage::Clipboard {
+                text: ClipboardText::new("continuous-two-way".into()).unwrap(),
+            })
+            .await
+            .unwrap();
+            let fourth: ClientMessage = read_message(&mut server_read).await.unwrap();
+            assert!(
+                matches!(fourth, ClientMessage::Clipboard { ref text } if text.as_str() == "continuous-two-way"),
+                "expected continuous clipboard message, got {fourth:?}"
+            );
+
+            gate.set_continuous(false);
+            tx.send(ClientMessage::Clipboard {
+                text: ClipboardText::new("secret-after-disable".into()).unwrap(),
+            })
+            .await
+            .unwrap();
+            tx.send(ClientMessage::Stop).await.unwrap();
+            let fifth: ClientMessage = read_message(&mut server_read).await.unwrap();
+            assert!(
+                matches!(fifth, ClientMessage::Stop),
+                "expected clipboard after disabling continuous mode to be dropped, got {fifth:?}"
+            );
+
+            drop(tx);
+            writer_task.await.unwrap();
+        });
     }
 }

@@ -5,6 +5,7 @@
 //! GPU badge pixmaps, and DRM KMS placeholders).
 
 use crate::{
+    clipboard::ClipboardDirection,
     hotkeys::HotkeyConfig,
     protocol::{HostAction, Selection, Source, StreamStatus},
 };
@@ -47,6 +48,8 @@ pub enum CardAction {
     ToggleFullscreen,
     ToggleGrab,
     ToggleInput,
+    ToggleClipboardSend,
+    SendClipboardOnce,
     ToggleSwitcher,
     ToggleCheatsheet,
     CloseOverlay,
@@ -936,6 +939,76 @@ pub fn render_top_banner_rgba(
     canvas.data
 }
 
+/// Render a compact clickable top-right corner indicator pill (transparent everywhere else),
+/// used to keep active opt-in modes such as two-way clipboard sync unmistakable on screen.
+pub fn render_corner_badge_rgba(
+    width: u32,
+    height: u32,
+    label: &str,
+    accent: Accent,
+    action: CardAction,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+    dpi_scale: f32,
+) -> (Vec<u8>, Vec<ButtonHit>) {
+    let mut canvas = PixelBuf::new(width as usize, height as usize, false);
+    let cw = width as i32;
+    let ch = height as i32;
+    if cw < 120 || ch < 60 || label.is_empty() {
+        return (canvas.data, Vec::new());
+    }
+    let scale = effective_card_scale(width, height, dpi_scale);
+    let fit_limit = ((cw as f32 / 640.0).min(ch as f32 / 360.0)).max(0.5);
+    let s = scale.min(fit_limit).clamp(1.0, 2.5);
+    let px = |base: f32| -> i32 { (base * s).round().max(1.0) as i32 };
+    let text_scale = s.round().clamp(1.0, 2.0) as i32;
+
+    let pad_x = px(12.0);
+    let pad_y = px(7.0);
+    let margin = px(14.0);
+    let border_t = px(1.5);
+    let pill_w = (text_width(label, text_scale) + pad_x * 2).min(cw - margin * 2);
+    let pill_h = 8 * text_scale + pad_y * 2;
+    let pill_x = (cw - margin - pill_w).max(margin);
+    let pill_y = margin;
+
+    let accent_rgba = accent.rgba();
+    let is_pressed = pressed == Some(0);
+    let is_hovered = hovered == Some(0);
+    let (fill, border) = if is_pressed {
+        (blend_rgb(CARD_BG, accent_rgba, 30, 100), accent_rgba)
+    } else if is_hovered {
+        (
+            blend_rgb(CARD_BG, accent_rgba, 48, 100),
+            blend_rgb(accent_rgba, TEXT_PRIMARY, 30, 100),
+        )
+    } else {
+        (blend_rgb([0x16, 0x18, 0x22, 0xe8], accent_rgba, 22, 100), accent_rgba)
+    };
+    let shadow = px(2.0);
+    canvas.fill_rect(
+        pill_x + shadow,
+        pill_y + shadow,
+        pill_w,
+        pill_h,
+        [0x00, 0x00, 0x00, 0x80],
+    );
+    canvas.fill_rect(pill_x, pill_y, pill_w, pill_h, fill);
+    canvas.stroke_rect(pill_x, pill_y, pill_w, pill_h, border_t, border);
+    let lx = pill_x + (pill_w - text_width(label, text_scale)).max(4) / 2;
+    let ly = pill_y + (pill_h - 8 * text_scale) / 2 + i32::from(is_pressed);
+    draw_text(&mut canvas, lx, ly, label, text_scale, TEXT_PRIMARY);
+
+    let hits = vec![ButtonHit {
+        x: pill_x,
+        y: pill_y,
+        width: pill_w,
+        height: pill_h,
+        action,
+    }];
+    (canvas.data, hits)
+}
+
 /// Render the full interactive DPI-aware Hotkey Cheatsheet modal over a dimmed translucent
 /// backdrop, returning `(rgba, interactive_button_hits)`.
 #[allow(clippy::too_many_arguments)]
@@ -1114,6 +1187,8 @@ pub fn render_switcher_rgba(
     selected_idx: usize,
     fullscreen: bool,
     input_grabbed: bool,
+    clipboard_direction: ClipboardDirection,
+    clipboard_can_send: bool,
     hovered: Option<usize>,
     pressed: Option<usize>,
     dpi_scale: f32,
@@ -1145,9 +1220,16 @@ pub fn render_switcher_rgba(
     } else {
         0
     };
+    let show_clipboard = ch >= px(220.0);
+    let clipboard_section_h = if show_clipboard {
+        8 * text_scale + px(8.0) + btn_h + px(12.0)
+    } else {
+        0
+    };
 
     let panel_w = (cw - px(40.0)).clamp(220.min(cw - 8), px(760.0));
-    let map_h = px(180.0).min((ch - px(190.0) - apps_section_h).max(px(72.0)));
+    let map_h = px(170.0)
+        .min((ch - px(190.0) - apps_section_h - clipboard_section_h).max(px(68.0)));
     let panel_h = (px(20.0)
         + 8 * title_scale
         + px(8.0)
@@ -1155,6 +1237,7 @@ pub fn render_switcher_rgba(
         + px(18.0)
         + map_h
         + apps_section_h
+        + clipboard_section_h
         + px(20.0)
         + btn_h
         + px(18.0))
@@ -1209,7 +1292,8 @@ pub fn render_switcher_rgba(
     // Spatial mini-map container
     let map_x = panel_x + pad_x;
     let map_w = panel_w - pad_x * 2;
-    let actual_map_h = (panel_y + panel_h - btn_h - apps_section_h - px(32.0) - y).max(px(64.0));
+    let actual_map_h = (panel_y + panel_h - btn_h - apps_section_h - clipboard_section_h - px(32.0) - y)
+        .max(px(64.0));
     canvas.fill_rect(map_x, y, map_w, actual_map_h, [0x14, 0x16, 0x1d, 0xff]);
     canvas.stroke_rect(map_x, y, map_w, actual_map_h, px(1.0), CARD_BORDER);
 
@@ -1453,6 +1537,65 @@ pub fn render_switcher_rgba(
             });
             cx += cw_chip + chip_gap;
         }
+    }
+
+    // Dedicated clipboard direction status & opt-in local->remote controls.
+    if show_clipboard {
+        let clip_y = y + actual_map_h + apps_section_h + px(10.0);
+        let status_color = match clipboard_direction {
+            ClipboardDirection::TwoWay => Accent::Amber.rgba(),
+            ClipboardDirection::RemoteToLocalOnly => TEXT_SECONDARY,
+            ClipboardDirection::Disabled => TEXT_MUTED,
+        };
+        draw_text(
+            &mut canvas,
+            map_x,
+            clip_y,
+            clipboard_direction.status_label(),
+            text_scale,
+            status_color,
+        );
+        let clip_btn_y = clip_y + 8 * text_scale + px(6.0);
+        let clip_accent = if clipboard_direction == ClipboardDirection::TwoWay {
+            Accent::Amber.rgba()
+        } else {
+            accent
+        };
+        let clip_buttons = [
+            CardButton {
+                label: match clipboard_direction {
+                    ClipboardDirection::TwoWay => "[C] LOCAL->REMOTE: ON!".into(),
+                    ClipboardDirection::RemoteToLocalOnly if clipboard_can_send => {
+                        "[C] LOCAL->REMOTE: OFF".into()
+                    }
+                    ClipboardDirection::RemoteToLocalOnly => "[C] LOCAL->REMOTE: READ-ONLY".into(),
+                    ClipboardDirection::Disabled => "[C] CLIPBOARD: OFF".into(),
+                },
+                action: CardAction::ToggleClipboardSend,
+                primary: clipboard_direction == ClipboardDirection::TwoWay,
+            },
+            CardButton {
+                label: "[V] SEND CLIPBOARD ONCE".into(),
+                action: CardAction::SendClipboardOnce,
+                primary: false,
+            },
+        ];
+        draw_button_row(
+            &mut canvas,
+            &clip_buttons,
+            panel_x,
+            panel_w,
+            clip_btn_y,
+            btn_h,
+            text_scale,
+            px(12.0),
+            px(10.0),
+            px(1.5),
+            clip_accent,
+            hovered,
+            pressed,
+            &mut hits,
+        );
     }
     (canvas.data, hits)
 }
@@ -2079,12 +2222,14 @@ mod tests {
             0,
             false,
             true,
+            ClipboardDirection::RemoteToLocalOnly,
+            true,
             None,
             None,
             2.0,
         );
-        // 2 monitor tiles + 4 footer buttons + 2 app chips = 8 interactive hit targets
-        assert_eq!(sw_hits.len(), 8);
+        // 2 monitor tiles + 4 footer buttons + 2 app chips + 2 clipboard controls = 10 targets
+        assert_eq!(sw_hits.len(), 10);
         assert_eq!(
             sw_hits[0].action,
             CardAction::SwitchSelection(Selection::Screen("DP-0".into()))
@@ -2102,8 +2247,25 @@ mod tests {
             sw_hits[7].action,
             CardAction::SwitchSelection(Selection::App("konsole".into()))
         );
+        assert_eq!(sw_hits[8].action, CardAction::ToggleClipboardSend);
+        assert_eq!(sw_hits[9].action, CardAction::SendClipboardOnce);
         assert!(sw_hits[0].x + sw_hits[0].width <= sw_hits[1].x);
         assert!(sw_rgba.chunks_exact(4).any(|p| p == TEXT_PRIMARY));
+
+        let (badge_rgba, badge_hits) = render_corner_badge_rgba(
+            1920,
+            1080,
+            "CLIP: TWO-WAY  [CLICK TO STOP]",
+            Accent::Amber,
+            CardAction::ToggleClipboardSend,
+            None,
+            None,
+            2.0,
+        );
+        assert_eq!(badge_hits.len(), 1);
+        assert_eq!(badge_hits[0].action, CardAction::ToggleClipboardSend);
+        assert_eq!(&badge_rgba[0..4], &[0, 0, 0, 0]);
+        assert!(badge_rgba.chunks_exact(4).any(|p| p == TEXT_PRIMARY));
 
         // WaitingForApp card exposes Switch Source button that opens the shared switcher.
         let waiting = StatusCard::from_status(&StreamStatus::WaitingForApp {

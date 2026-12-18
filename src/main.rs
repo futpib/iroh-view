@@ -2,6 +2,7 @@ mod audio;
 #[cfg(test)]
 mod bench_gpu;
 mod capture_gpu;
+mod clipboard;
 mod codec;
 mod config;
 mod connection;
@@ -197,6 +198,12 @@ struct ViewArgs {
     /// Disable keyboard and pointer input forwarding (read-only view).
     #[arg(long, conflicts_with = "input")]
     no_input: bool,
+    /// Enable clipboard text sync (default: remote -> local only for remote targets; local -> remote is always opt-in per session).
+    #[arg(long, conflicts_with = "no_clipboard")]
+    clipboard: bool,
+    /// Disable clipboard text sync for this session.
+    #[arg(long, conflicts_with = "clipboard")]
+    no_clipboard: bool,
     /// Enable the hall-of-mirrors guard (overrides mirror_guard = false in config.toml).
     #[arg(long, conflicts_with = "no_mirror_guard")]
     mirror_guard: bool,
@@ -440,6 +447,8 @@ fn resolve_view_plan(
         no_audio,
         input,
         no_input,
+        clipboard,
+        no_clipboard,
         mirror_guard,
         no_mirror_guard,
         fullscreen,
@@ -531,6 +540,10 @@ fn resolve_view_plan(
         local_host.as_deref(),
         cli_tri_state(audio, no_audio).or(view_cfg.audio),
     );
+    let effective_clipboard = resolve_clipboard_mode(
+        &resolved_target.destination,
+        cli_tri_state(clipboard, no_clipboard).or(view_cfg.clipboard),
+    );
 
     let request = StreamRequest {
         profile: true,
@@ -562,6 +575,7 @@ fn resolve_view_plan(
             .or(view_cfg.quality)
             .unwrap_or_else(|| "auto".into()),
         mirror_guard: bool_override(mirror_guard, no_mirror_guard, view_cfg.mirror_guard, true),
+        clipboard: effective_clipboard,
     };
     request.validate()?;
 
@@ -736,6 +750,10 @@ fn resolve_audio_mode(
     explicit: Option<bool>,
 ) -> bool {
     explicit.unwrap_or_else(|| !is_same_machine_destination(destination, local_hostname))
+}
+
+fn resolve_clipboard_mode(destination: &str, explicit: Option<bool>) -> bool {
+    explicit.unwrap_or(destination != "local")
 }
 
 #[cfg(test)]
@@ -1126,6 +1144,35 @@ audio = false
         assert!(!resolve(
             &["iroh-view", "view", "ssh:alice@host"],
             &cfg_with_layout
+        ));
+    }
+
+    #[test]
+    fn clipboard_defaults_remote_only_and_honors_cli_and_config_flags() {
+        let cfg = config::Config::default();
+        let resolve_clip = |args: &[&str], cfg: &config::Config| {
+            let parsed = Cli::try_parse_default(args).unwrap().command;
+            let Command::View(view_args) = parsed else {
+                panic!("expected View");
+            };
+            resolve_view_plan(cfg, view_args).unwrap().2.clipboard
+        };
+        assert!(resolve_clip(&["iroh-view", "view", "ssh:alice@vm"], &cfg));
+        assert!(resolve_clip(&["iroh-view", "alice@vm"], &cfg));
+        assert!(!resolve_clip(&["iroh-view", "view", "local"], &cfg));
+        assert!(resolve_clip(
+            &["iroh-view", "view", "local", "--clipboard"],
+            &cfg
+        ));
+        assert!(!resolve_clip(
+            &["iroh-view", "view", "ssh:alice@vm", "--no-clipboard"],
+            &cfg
+        ));
+        let cfg_off: config::Config = toml::from_str("[view]\nclipboard = false\n").unwrap();
+        assert!(!resolve_clip(&["iroh-view", "ssh:alice@vm"], &cfg_off));
+        assert!(resolve_clip(
+            &["iroh-view", "ssh:alice@vm", "--clipboard"],
+            &cfg_off
         ));
     }
 }

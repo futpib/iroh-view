@@ -111,6 +111,7 @@ pub struct ViewConfig {
     pub quality: Option<String>,
     pub audio: Option<bool>,
     pub input: Option<bool>,
+    pub clipboard: Option<bool>,
     pub mirror_guard: Option<bool>,
     /// UI/overlay DPI scale override (1.0..=4.0). Overridden by `IROH_VIEW_SCALE`.
     pub scale: Option<f32>,
@@ -149,6 +150,7 @@ pub struct TargetConfig {
     pub quality: Option<String>,
     pub audio: Option<bool>,
     pub input: Option<bool>,
+    pub clipboard: Option<bool>,
     pub mirror_guard: Option<bool>,
     pub scale: Option<f32>,
 
@@ -381,6 +383,7 @@ impl TargetConfig {
             quality: self.quality.clone().or_else(|| base.quality.clone()),
             audio: self.audio.or(base.audio),
             input: self.input.or(base.input),
+            clipboard: self.clipboard.or(base.clipboard),
             mirror_guard: self.mirror_guard.or(base.mirror_guard),
             scale: self.scale.or(base.scale),
         }
@@ -646,6 +649,7 @@ pub fn starter_template() -> &'static str {
 # quality = "auto"        # auto, fast, balanced, high
 # audio = true            # omit to auto-enable for remote hosts and auto-disable for local/loopback
 # input = true            # omit to auto-enable for remote hosts and local window/app
+# clipboard = true        # remote -> local only by default; local -> remote is always opt-in per session
 # mirror_guard = true
 # scale = 2.0             # UI/overlay DPI scale override (1.0..4.0; overridden by IROH_VIEW_SCALE)
 
@@ -840,5 +844,20 @@ hdr = true
         assert_eq!(loaded.as_deref(), Some(path.as_path()));
         assert!(init(&path, false).is_err());
         init(&path, true).unwrap();
+    }
+
+    #[test]
+    fn config_rejects_persisting_local_to_remote_clipboard_on() {
+        for forbidden in [
+            "[view]\nlocal_to_remote = true\n",
+            "[view]\nclipboard_send = true\n",
+            "[view]\nclipboard_direction = \"two-way\"\n",
+            "[targets.vm]\ndestination = \"ssh:u@vm\"\nlocal_to_remote = true\n",
+        ] {
+            assert!(
+                Config::parse_toml(forbidden).is_err(),
+                "config must reject persisting host->guest clipboard opt-in: {forbidden}"
+            );
+        }
     }
 }

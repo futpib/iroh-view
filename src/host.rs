@@ -1687,6 +1687,8 @@ async fn serve(
     let requested_bitrate = request.bitrate;
     let request_fps = request.fps;
     let audio_requested = request.audio;
+    let clipboard_requested = request.clipboard && caps.has(cap::CLIPBOARD);
+    let clipboard_input_allowed = clipboard_requested && request.input;
     let min_fec = request.fec;
     let explicit_intra_refresh = request.intra_refresh;
     let mut fec = request.fec;
@@ -1742,6 +1744,35 @@ async fn serve(
                 }
             })?;
     }
+    let host_clipboard_filter =
+        Arc::new(Mutex::new(crate::clipboard::HostClipboardFilter::default()));
+    let clipboard_worker = if clipboard_requested {
+        let filter = host_clipboard_filter.clone();
+        let clip_tx = tx.clone();
+        let prefer_wayland = crate::desktop::is_wayland_host();
+        match crate::clipboard::ClipboardWorker::spawn(prefer_wayland, true, move |text| {
+            let filtered = filter.lock().unwrap().accept_local_change(text);
+            if let Some(clip) = filtered {
+                let _ = clip_tx.try_send(Output::Control(ServerMessage::Clipboard { text: clip }));
+            }
+        }) {
+            Ok(worker) => {
+                eprintln!(
+                    "Viewer {client}: clipboard sync active ({})",
+                    worker.backend_name()
+                );
+                Some(worker)
+            }
+            Err(e) => {
+                eprintln!(
+                    "Viewer {client}: clipboard sync unavailable ({e:#}); continuing without clipboard"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let worker_stop = stop.clone();
     let capture_input = input_tx.clone();
     let capture_load = host_load.clone();
@@ -1896,6 +1927,18 @@ async fn serve(
                         eprintln!("Viewer {client}: switching selection live to {selection:?}");
                         commands.try_send(CaptureCommand::Select(selection)).context("capture command queue unavailable")?;
                     }
+                    ClientMessage::Clipboard { text } => {
+                        if clipboard_input_allowed
+                            && text.len() <= MAX_CLIPBOARD_BYTES
+                            && let Some(worker) = &clipboard_worker
+                        {
+                            host_clipboard_filter
+                                .lock()
+                                .unwrap()
+                                .record_remote_write(&text);
+                            worker.set_text(text.into_inner());
+                        }
+                    }
                     _ => (),
                 }
             }
@@ -1956,6 +1999,7 @@ async fn serve(
                             ServerMessage::CursorShape { .. } | ServerMessage::CursorPos { .. } => {
                                 caps.has(cap::CURSOR)
                             }
+                            ServerMessage::Clipboard { .. } => clipboard_requested,
                         };
                         if send_allowed {
                             write_message(&mut send, &message).await?;

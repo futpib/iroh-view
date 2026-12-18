@@ -598,3 +598,298 @@ fn local_reuses_live_same_display_host_and_isolates_other_displays() {
         "expected same-session rejection, got: {cross_stderr}"
     );
 }
+
+fn xclip_available() -> bool {
+    Command::new("xclip")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
+fn xclip_set(display: &str, text: &str) {
+    use std::io::Write;
+    // `-selection clipboard -i` daemonizes to own the selection; keep stdout/stderr null so
+    // waiting on the parent does not hang on inherited pipe FDs.
+    let mut child = Command::new("xclip")
+        .args(["-selection", "clipboard", "-i"])
+        .env("DISPLAY", display)
+        .env_remove("XAUTHORITY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn xclip -i");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "xclip -i failed with {status}");
+}
+
+fn xclip_get(display: &str) -> String {
+    let out = Command::new("xclip")
+        .args(["-selection", "clipboard", "-o"])
+        .env("DISPLAY", display)
+        .env_remove("XAUTHORITY")
+        .output()
+        .expect("run xclip -o");
+    assert!(
+        out.status.success(),
+        "xclip -o failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn clipboard_sync_guest_to_host_opt_in_host_to_guest_readonly_block_and_no_secret_logging() {
+    let Some(xvfb) = spawn_xvfb() else {
+        eprintln!("Xvfb not available; skipping end-to-end clipboard test");
+        return;
+    };
+    if !xclip_available() {
+        eprintln!("xclip not available; skipping end-to-end clipboard test");
+        return;
+    }
+
+    let runtime = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let guest_secret = "guest-vm-clipboard-payload-🚀-42";
+    let host_opt_in = "explicit-host-to-guest-paste-99";
+    let readonly_attempt = "must-be-blocked-in-readonly-mode-77";
+
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        // ---- Part 1: interactive session (clipboard=true, input=true) ----
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(["bootstrap", "--session", "auto", "--no-relay"])
+            .env("DISPLAY", &xvfb.display)
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("XDG_SESSION_TYPE", "x11")
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let boot_req = serde_json::to_vec(&serde_json::json!({
+            "client": client.id(),
+            "app_version": "test-viewer",
+            "capabilities": ["monitors", "apps", "status", "clipboard"]
+        }))
+        .unwrap();
+        write_frame(child.stdin.as_mut().unwrap(), &boot_req).await;
+        let reply_bytes = tokio::time::timeout(
+            Duration::from_secs(15),
+            read_frame(child.stdout.as_mut().unwrap()),
+        )
+        .await
+        .expect("oneshot bootstrap timed out");
+        let reply: Value = serde_json::from_slice(&reply_bytes).unwrap();
+        assert!(
+            reply["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "clipboard"),
+            "host must advertise clipboard capability: {reply}"
+        );
+        let addr: iroh::EndpointAddr = serde_json::from_value(reply["addr"].clone()).unwrap();
+
+        let conn = client.connect(addr, b"iroh-view/1").await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let sub = serde_json::to_vec(&serde_json::json!({
+            "Subscribe": {
+                "profile": false,
+                "selection": "Layout",
+                "fps": 10,
+                "bitrate": 2000,
+                "encoder": "libx264",
+                "audio": false,
+                "input": true,
+                "clipboard": true,
+                "mirror_guard": false
+            }
+        }))
+        .unwrap();
+        write_frame(&mut send, &sub).await;
+
+        // Wait for initial Sources so the host's clipboard worker is running.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let bytes = tokio::time::timeout_at(deadline, read_frame(&mut recv))
+                .await
+                .expect("timed out waiting for Sources");
+            let msg: Value = serde_json::from_slice(&bytes).unwrap();
+            if msg.get("Sources").is_some() {
+                break;
+            }
+        }
+
+        // A. Guest -> Host (remote -> local): copy inside Xvfb guest and verify viewer receives it.
+        xclip_set(&xvfb.display, guest_secret);
+        let clip_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut received_clip = None;
+        while tokio::time::Instant::now() < clip_deadline {
+            let bytes = tokio::time::timeout_at(clip_deadline, read_frame(&mut recv))
+                .await
+                .expect("timed out waiting for ServerMessage::Clipboard");
+            let msg: Value = serde_json::from_slice(&bytes).unwrap();
+            if let Some(text) = msg.get("Clipboard").and_then(|c| c.get("text")).and_then(Value::as_str) {
+                received_clip = Some(text.to_owned());
+                break;
+            }
+        }
+        assert_eq!(received_clip.as_deref(), Some(guest_secret));
+
+        // B. Host -> Guest (explicit opt-in send): write to guest clipboard and verify no echo back.
+        let send_clip = serde_json::to_vec(&serde_json::json!({
+            "Clipboard": { "text": host_opt_in }
+        }))
+        .unwrap();
+        write_frame(&mut send, &send_clip).await;
+
+        let poll_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut applied = String::new();
+        while std::time::Instant::now() < poll_deadline {
+            applied = xclip_get(&xvfb.display);
+            if applied == host_opt_in {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(applied, host_opt_in, "guest clipboard should reflect opt-in host paste");
+
+        // Ensure the host does NOT echo `host_opt_in` back to the viewer.
+        let echo_deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+        while let Ok(bytes) = tokio::time::timeout_at(echo_deadline, read_frame(&mut recv)).await {
+            let msg: Value = serde_json::from_slice(&bytes).unwrap();
+            if let Some(text) = msg.get("Clipboard").and_then(|c| c.get("text")).and_then(Value::as_str) {
+                panic!("host unexpectedly echoed viewer clipboard write back: len={}", text.len());
+            }
+        }
+
+        write_frame(&mut send, &serde_json::to_vec("Stop").unwrap()).await;
+        conn.close(0u32.into(), b"done");
+        client.close().await;
+        drop(child.stdin.take());
+        let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .expect("oneshot host did not exit")
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "oneshot host failed: {stderr}");
+        assert!(
+            !stderr.contains(guest_secret) && !stderr.contains(host_opt_in),
+            "host logs must NEVER contain clipboard contents! stderr:\n{stderr}"
+        );
+
+        // ---- Part 2: read-only session (clipboard=true, input=false) ----
+        let ro_client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let mut ro_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(["bootstrap", "--session", "auto", "--no-relay"])
+            .env("DISPLAY", &xvfb.display)
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("XDG_SESSION_TYPE", "x11")
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let ro_boot = serde_json::to_vec(&serde_json::json!({
+            "client": ro_client.id(),
+            "app_version": "test-viewer",
+            "capabilities": ["monitors", "apps", "status", "clipboard"]
+        }))
+        .unwrap();
+        write_frame(ro_child.stdin.as_mut().unwrap(), &ro_boot).await;
+        let ro_reply_bytes = tokio::time::timeout(
+            Duration::from_secs(15),
+            read_frame(ro_child.stdout.as_mut().unwrap()),
+        )
+        .await
+        .expect("readonly oneshot bootstrap timed out");
+        let ro_reply: Value = serde_json::from_slice(&ro_reply_bytes).unwrap();
+        let ro_addr: iroh::EndpointAddr =
+            serde_json::from_value(ro_reply["addr"].clone()).unwrap();
+
+        let ro_conn = ro_client.connect(ro_addr, b"iroh-view/1").await.unwrap();
+        let (mut ro_send, mut ro_recv) = ro_conn.open_bi().await.unwrap();
+        let ro_sub = serde_json::to_vec(&serde_json::json!({
+            "Subscribe": {
+                "profile": false,
+                "selection": "Layout",
+                "fps": 10,
+                "bitrate": 2000,
+                "encoder": "libx264",
+                "audio": false,
+                "input": false,
+                "clipboard": true,
+                "mirror_guard": false
+            }
+        }))
+        .unwrap();
+        write_frame(&mut ro_send, &ro_sub).await;
+
+        let ro_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let bytes = tokio::time::timeout_at(ro_deadline, read_frame(&mut ro_recv))
+                .await
+                .expect("timed out waiting for readonly Sources");
+            let msg: Value = serde_json::from_slice(&bytes).unwrap();
+            if msg.get("Sources").is_some() {
+                break;
+            }
+        }
+
+        // Seed guest clipboard and attempt an unauthorized write from the read-only viewer.
+        xclip_set(&xvfb.display, "readonly-guest-original");
+        let bad_write = serde_json::to_vec(&serde_json::json!({
+            "Clipboard": { "text": readonly_attempt }
+        }))
+        .unwrap();
+        write_frame(&mut ro_send, &bad_write).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            xclip_get(&xvfb.display),
+            "readonly-guest-original",
+            "read-only (--no-input) session must block viewer -> guest clipboard writes"
+        );
+
+        write_frame(&mut ro_send, &serde_json::to_vec("Stop").unwrap()).await;
+        ro_conn.close(0u32.into(), b"done");
+        ro_client.close().await;
+        drop(ro_child.stdin.take());
+        let ro_output = tokio::time::timeout(Duration::from_secs(5), ro_child.wait_with_output())
+            .await
+            .expect("readonly oneshot host did not exit")
+            .unwrap();
+        let ro_stderr = String::from_utf8_lossy(&ro_output.stderr);
+        assert!(ro_output.status.success(), "readonly host failed: {ro_stderr}");
+        assert!(
+            !ro_stderr.contains(readonly_attempt),
+            "readonly host logs must never contain clipboard contents! stderr:\n{ro_stderr}"
+        );
+    });
+}

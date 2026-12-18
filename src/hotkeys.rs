@@ -367,6 +367,8 @@ impl HotkeyConfig {
         };
         rows.push(("Grab Input (Sys Keys)".into(), grab_bind));
         rows.push(("Pause/Resume Input".into(), fmt("I", "I")));
+        rows.push(("Send Clipboard Once".into(), fmt("V", "V")));
+        rows.push(("Toggle Local->Remote Clip".into(), fmt("C", "C")));
         let help_bind = match (self.chord, self.escape_key) {
             (Some(c), Some(e)) => format!("{}+H  |  Hold {}", c.display(), e.label),
             (Some(c), None) => format!("{}+H", c.display()),
@@ -392,8 +394,8 @@ impl HotkeyConfig {
                         e.label
                     ),
                     format!(
-                        "[X] Fullscreen   [Z / Tap {}] Grab Input   [H / Hold {}] Hotkeys   [Q] Quit",
-                        e.label, e.label
+                        "[X] Fullscreen   [Z / Tap {}] Grab   [V] Send Clip   [C] 2-Way Clip   [H] Help",
+                        e.label
                     ),
                 ]
             }
@@ -401,7 +403,7 @@ impl HotkeyConfig {
                 let p = c.display();
                 vec![
                     format!("{p}:  [F1-F12 / 1-9] Screen   [0] Layout   [M] Switcher"),
-                    "[X] Fullscreen   [Z] Grab Input   [H] Hotkeys   [Q] Quit".into(),
+                    "[X] Fullscreen   [Z] Grab   [V] Send Clip   [C] 2-Way Clip   [H] Help".into(),
                 ]
             }
             (None, Some(e)) => {
@@ -409,7 +411,7 @@ impl HotkeyConfig {
                 vec![
                     format!("{k}:  [1-9 / F1-F12] Screen   [0] Layout   [M] Switcher"),
                     format!(
-                        "[F] Fullscreen   [Tap {k}] Grab Input   [Hold {k}] Hotkeys   [Q] Quit"
+                        "[F] Fullscreen   [Tap {k}] Grab   [V] Send Clip   [C] 2-Way Clip   [Hold {k}] Help"
                     ),
                 ]
             }
@@ -428,6 +430,8 @@ pub enum HotkeyAction {
     ToggleFullscreen,
     ToggleGrab,
     ToggleInput,
+    ToggleClipboardSend,
+    SendClipboardOnce,
     Quit,
 }
 
@@ -567,6 +571,10 @@ pub fn map_action_keysym(keysym: u64, reverse_tab: bool) -> Option<HotkeyAction>
         0x5a | 0x7a | 0x47 | 0x67 => Some(HotkeyAction::ToggleGrab),
         // I/i -> Pause/resume remote input forwarding
         0x49 | 0x69 => Some(HotkeyAction::ToggleInput),
+        // C/c -> Toggle local->remote clipboard sync (opt-in per session)
+        0x43 | 0x63 => Some(HotkeyAction::ToggleClipboardSend),
+        // V/v -> One-shot send local clipboard text to remote
+        0x56 | 0x76 => Some(HotkeyAction::SendClipboardOnce),
         // Q/q -> Quit viewer
         0x51 | 0x71 => Some(HotkeyAction::Quit),
         _ => None,
@@ -647,6 +655,18 @@ mod tests {
         assert_eq!(
             state.handle_key(0x69, 31, mods, true),
             (true, Some(HotkeyAction::ToggleInput))
+        );
+
+        // Ctrl+Alt+Shift+C -> toggle local->remote clipboard sync (opt-in per session)
+        assert_eq!(
+            state.handle_key(0x63, 54, mods, true),
+            (true, Some(HotkeyAction::ToggleClipboardSend))
+        );
+
+        // Ctrl+Alt+Shift+V -> one-shot send local clipboard to remote
+        assert_eq!(
+            state.handle_key(0x76, 55, mods, true),
+            (true, Some(HotkeyAction::SendClipboardOnce))
         );
 
         // Plain X without chord passes through to remote host.

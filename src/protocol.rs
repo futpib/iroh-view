@@ -10,6 +10,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const ALPN: &[u8] = b"iroh-view/1";
 pub const APP_VERSION: &str = env!("IROH_VIEW_VERSION");
 pub const MAX_MESSAGE: usize = 1024 * 1024;
+/// Maximum plain UTF-8 clipboard payload synced in either direction (256 KiB).
+/// Chosen well below `MAX_MESSAGE` so JSON escaping never overflows control framing.
+pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 pub const MAX_SOURCES: usize = 16;
 pub const HEADER: usize = 32;
@@ -34,6 +37,7 @@ pub mod cap {
     pub const INTRA_REFRESH: &str = "intra_refresh";
     pub const MIRROR_GUARD: &str = "mirror_guard";
     pub const TOUCH: &str = "touch";
+    pub const CLIPBOARD: &str = "clipboard";
 }
 
 /// Capabilities advertised by this build of `iroh-view`.
@@ -56,6 +60,7 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     cap::INTRA_REFRESH,
     cap::MIRROR_GUARD,
     cap::TOUCH,
+    cap::CLIPBOARD,
 ];
 
 pub fn local_capabilities() -> Vec<String> {
@@ -159,6 +164,9 @@ impl NegotiatedCapabilities {
         if req.mirror_guard && !self.has(cap::MIRROR_GUARD) {
             req.mirror_guard = false;
         }
+        if req.clipboard && !self.has(cap::CLIPBOARD) {
+            req.clipboard = false;
+        }
         let is_hevc = req.encoder == "hevc" || req.encoder.starts_with("hevc_");
         let is_av1 = req.encoder == "av1" || req.encoder.starts_with("av1_");
         if is_hevc && !self.has(cap::HEVC) {
@@ -240,6 +248,48 @@ fn default_mirror_guard() -> bool {
     true
 }
 
+fn default_clipboard() -> bool {
+    true
+}
+
+/// Plain UTF-8 clipboard text with redacted `Debug` output so clipboard contents can never be
+/// leaked into logs via `{:?}` formatting.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ClipboardText(String);
+
+impl ClipboardText {
+    pub fn new(text: String) -> Result<Self> {
+        ensure!(
+            text.len() <= MAX_CLIPBOARD_BYTES,
+            "clipboard text exceeds {MAX_CLIPBOARD_BYTES} byte limit"
+        );
+        Ok(Self(text))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for ClipboardText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ClipboardText(<{} bytes>)", self.0.len())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamRequest {
     #[serde(default)]
@@ -272,6 +322,8 @@ pub struct StreamRequest {
     pub quality: String,
     #[serde(default = "default_mirror_guard")]
     pub mirror_guard: bool,
+    #[serde(default = "default_clipboard")]
+    pub clipboard: bool,
 }
 
 impl StreamRequest {
@@ -436,6 +488,7 @@ pub enum ClientMessage {
     Keyframe(u64),
     Input(Input),
     Action(HostAction),
+    Clipboard { text: ClipboardText },
     Stop,
 }
 
@@ -536,6 +589,9 @@ pub enum ServerMessage {
         x: i32,
         y: i32,
         visible: bool,
+    },
+    Clipboard {
+        text: ClipboardText,
     },
     Error(String),
 }
@@ -1196,6 +1252,7 @@ mod tests {
                 capture: String::new(),
                 quality: String::new(),
                 mirror_guard: true,
+                clipboard: true,
             };
             req.validate().unwrap();
         }
@@ -1334,6 +1391,7 @@ mod tests {
             fec: 0,
             profile: false,
             mirror_guard: false,
+            clipboard: false,
         };
         for q in ["", "auto", "fast", "balanced", "high"] {
             let mut req = base.clone();
@@ -1430,6 +1488,7 @@ mod tests {
             fec: 20,
             profile: false,
             mirror_guard: true,
+            clipboard: true,
         };
         let warnings = req.sanitize_for_host(&caps).unwrap();
         assert!(!warnings.is_empty());

@@ -39,7 +39,131 @@ const TOAST_DURATION: Duration = Duration::from_millis(1500);
 /// Short debounce before pausing host video capture when all viewer windows become hidden/minimized
 /// so brief WM reparenting or Alt+Tab flickers never cause unnecessary pause/resume keyframe bursts.
 const VIDEO_PAUSE_DEBOUNCE: Duration = Duration::from_millis(200);
+const VIDEO_STALL_THRESHOLD: Duration = Duration::from_secs(2);
+const VIDEO_TIMEOUT_THRESHOLD: Duration = Duration::from_secs(30);
 const MAX_CHEATSHEET_QUERY_LEN: usize = 48;
+
+/// Pure, monotonic state machine coordinating viewer visibility pause/resume, host-status/source
+/// inactivity, stall overlay timing, and the 30-second video timeout watchdog.
+///
+/// Centralizing all timestamp transitions here prevents stale decoder timestamps (such as a
+/// pre-pause `DecodeShared::last_frame`) from rolling the watchdog clock backward when resuming
+/// after a long hidden, locked, or empty-source interval.
+#[derive(Debug, Clone)]
+struct VideoStreamGuard {
+    last_activity: Instant,
+    invisible_since: Option<Instant>,
+    paused: bool,
+}
+
+impl VideoStreamGuard {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_activity: now,
+            invisible_since: None,
+            paused: false,
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    fn touch(&mut self, at: Instant) {
+        if at > self.last_activity {
+            self.last_activity = at;
+        }
+    }
+
+    fn update_visibility(&mut self, any_visible: bool, now: Instant) -> Option<bool> {
+        if !any_visible {
+            let since = *self.invisible_since.get_or_insert(now);
+            if !self.paused && now.saturating_duration_since(since) >= VIDEO_PAUSE_DEBOUNCE {
+                self.paused = true;
+                self.touch(now);
+                return Some(true);
+            }
+            None
+        } else {
+            self.invisible_since = None;
+            if self.paused {
+                self.paused = false;
+                self.touch(now);
+                return Some(false);
+            }
+            None
+        }
+    }
+
+    fn on_decoded_frame(&mut self, decoded_at: Instant) {
+        self.touch(decoded_at);
+    }
+
+    fn is_suppressed(&self, sources_empty: bool, host_status: &StreamStatus) -> bool {
+        self.paused || sources_empty || !matches!(host_status, StreamStatus::Active)
+    }
+
+    fn refresh_if_suppressed(
+        &mut self,
+        sources_empty: bool,
+        host_status: &StreamStatus,
+        now: Instant,
+    ) {
+        if self.is_suppressed(sources_empty, host_status) {
+            self.touch(now);
+        }
+    }
+
+    fn stalled_secs(
+        &self,
+        sources_empty: bool,
+        host_status: &StreamStatus,
+        now: Instant,
+    ) -> Option<u64> {
+        if self.is_suppressed(sources_empty, host_status) {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.last_activity);
+        (elapsed >= VIDEO_STALL_THRESHOLD).then_some(elapsed.as_secs())
+    }
+
+    fn check_timeout(
+        &self,
+        sources_empty: bool,
+        host_status: &StreamStatus,
+        now: Instant,
+    ) -> Result<()> {
+        ensure!(
+            self.is_suppressed(sources_empty, host_status)
+                || now.saturating_duration_since(self.last_activity) < VIDEO_TIMEOUT_THRESHOLD,
+            "no video received for 30 seconds"
+        );
+        Ok(())
+    }
+
+    fn next_deadline(
+        &self,
+        sources_empty: bool,
+        host_status: &StreamStatus,
+        now: Instant,
+    ) -> Option<Duration> {
+        let mut best: Option<Duration> = None;
+        if !self.paused
+            && let Some(since) = self.invisible_since
+        {
+            let rem = VIDEO_PAUSE_DEBOUNCE.saturating_sub(now.saturating_duration_since(since));
+            best = Some(best.map_or(rem, |b| b.min(rem)));
+        }
+        if !self.is_suppressed(sources_empty, host_status) {
+            let since_frame = now.saturating_duration_since(self.last_activity);
+            if since_frame < VIDEO_STALL_THRESHOLD {
+                let rem = VIDEO_STALL_THRESHOLD - since_frame;
+                best = Some(best.map_or(rem, |b| b.min(rem)));
+            }
+        }
+        best
+    }
+}
 
 pub struct ViewerOptions {
     pub separate: bool,
@@ -2641,8 +2765,6 @@ fn ui(
     let mut host_status = StreamStatus::Active;
     let mut last_auto_wake: Option<Instant> = None;
     let mut last_stalled_secs: Option<u64> = None;
-    let mut invisible_since: Option<Instant> = None;
-    let mut video_paused = false;
     let mut upload_time = crate::metrics::Samples::default();
     let mut present_time = crate::metrics::Samples::default();
     let mut focused = None;
@@ -2650,7 +2772,7 @@ fn ui(
     let mut touch_frame_dirty = false;
     let mut legacy_touch_id: Option<i32> = None;
     let start = Instant::now();
-    let mut last_frame = Instant::now();
+    let mut stream_guard = VideoStreamGuard::new(start);
     let mut pollfds: Vec<libc::pollfd> = Vec::new();
 
     'ui: loop {
@@ -2692,7 +2814,7 @@ fn ui(
                     if host_status != status {
                         host_status = status;
                         if !matches!(host_status, StreamStatus::Active) {
-                            last_frame = Instant::now();
+                            stream_guard.touch(Instant::now());
                             if drm_presenter.is_none() && canvases.is_empty() {
                                 let mut canvas = Canvas::new("IrohView", clipboard.direction(), mic_capture.is_some(), 1280, 720, scale_override)?;
                                 canvas.set_cursor_mode(input_active, request.local_isolated_input);
@@ -2826,7 +2948,7 @@ fn ui(
                         }
                     }
                     if selected.is_empty() {
-                        last_frame = Instant::now();
+                        stream_guard.touch(Instant::now());
                         if drm_presenter.is_none()
                             && let std::collections::hash_map::Entry::Vacant(entry) =
                                 canvases.entry(0)
@@ -3535,7 +3657,7 @@ fn ui(
                 }
                 CardAction::Host(host_action) => {
                     let _ = commands.try_send(ClientMessage::Action(host_action));
-                    last_frame = Instant::now();
+                    stream_guard.touch(Instant::now());
                 }
                 CardAction::SwitchSelection(selection) => {
                     if input_active {
@@ -3545,7 +3667,7 @@ fn ui(
                     active_selection = selection.clone();
                     auto_pick_pending = false;
                     modal = ModalOverlay::None;
-                    last_frame = Instant::now();
+                    stream_guard.touch(Instant::now());
                     toast = Some(selection_toast(&selection, &monitors));
                 }
                 CardAction::ToggleMic => {
@@ -3965,21 +4087,15 @@ fn ui(
         let any_visible = drm_presenter.is_some()
             || canvases.is_empty()
             || canvases.values().any(|c| c.visible);
-        if !any_visible {
-            let since = *invisible_since.get_or_insert_with(Instant::now);
-            if !video_paused && since.elapsed() >= VIDEO_PAUSE_DEBOUNCE {
-                video_paused = true;
+        match stream_guard.update_visibility(any_visible, Instant::now()) {
+            Some(true) => {
                 decode_paused.store(true, Ordering::Release);
                 if pause_video_supported {
                     let _ = commands.try_send(ClientMessage::SetVideoPaused { paused: true });
                 }
             }
-        } else {
-            invisible_since = None;
-            if video_paused {
-                video_paused = false;
+            Some(false) => {
                 decode_paused.store(false, Ordering::Release);
-                last_frame = Instant::now();
                 last_stalled_secs = None;
                 if pause_video_supported {
                     let _ = commands.try_send(ClientMessage::SetVideoPaused { paused: false });
@@ -3994,6 +4110,7 @@ fn ui(
                     }
                 }
             }
+            None => (),
         }
 
         // 3. Pull the latest decoded frame(s) from the decoder mailbox and bind into the 3-slot ring.
@@ -4002,8 +4119,8 @@ fn ui(
             if let Some(err) = s.error.take() {
                 bail!(err);
             }
-            if let Some(t) = s.last_frame {
-                last_frame = t;
+            if let Some(t) = s.last_frame.take() {
+                stream_guard.on_decoded_frame(t);
             }
             s.latest.drain().collect()
         };
@@ -4039,7 +4156,7 @@ fn ui(
             }
             let canvas_id = if separate { source_id } else { 0 };
             if let Some(canvas) = canvases.get_mut(&canvas_id) {
-                if !canvas.visible || video_paused {
+                if !canvas.visible || stream_guard.is_paused() {
                     continue;
                 }
                 let upload_start = Instant::now();
@@ -4068,9 +4185,8 @@ fn ui(
         }
 
         // 4. Refresh timed overlays (hold-cheatsheet, post-first-frame banner, toasts, stall) and present.
-        if video_paused || sources.is_empty() || !matches!(host_status, StreamStatus::Active) {
-            last_frame = Instant::now();
-        }
+        let now = Instant::now();
+        stream_guard.refresh_if_suppressed(sources.is_empty(), &host_status, now);
         let hold_cheatsheet_active = hotkey_state.hold_cheatsheet_active();
         if hold_cheatsheet_active != hold_cheatsheet_was_active {
             hold_cheatsheet_was_active = hold_cheatsheet_active;
@@ -4096,15 +4212,7 @@ fn ui(
                 canvas.dirty = true;
             }
         }
-        let stalled_secs = if !video_paused
-            && !sources.is_empty()
-            && matches!(host_status, StreamStatus::Active)
-            && last_frame.elapsed() >= Duration::from_secs(2)
-        {
-            Some(last_frame.elapsed().as_secs())
-        } else {
-            None
-        };
+        let stalled_secs = stream_guard.stalled_secs(sources.is_empty(), &host_status, now);
         if stalled_secs != last_stalled_secs {
             last_stalled_secs = stalled_secs;
             for canvas in canvases.values_mut() {
@@ -4183,7 +4291,7 @@ fn ui(
             None
         };
         for (&cid, canvas) in canvases.iter_mut() {
-            if !canvas.visible || video_paused {
+            if !canvas.visible || stream_guard.is_paused() {
                 continue;
             }
             canvas.set_cursor_mode(input_active, request.local_isolated_input);
@@ -4204,13 +4312,8 @@ fn ui(
             }
         }
 
-        ensure!(
-            video_paused
-                || last_frame.elapsed() < Duration::from_secs(30)
-                || sources.is_empty()
-                || !matches!(host_status, StreamStatus::Active),
-            "no video received for 30 seconds"
-        );
+        let now = Instant::now();
+        stream_guard.check_timeout(sources.is_empty(), &host_status, now)?;
 
         // 5. Block cleanly on X11 FDs + wakeup eventfd until the next real timer deadline
         // (1 Hz idle watchdog; decoded frames and X11 input wake poll() immediately).
@@ -4237,16 +4340,8 @@ fn ui(
         {
             timeout = timeout.min(POST_CONNECT_CHEATSHEET_DURATION.saturating_sub(first.elapsed()));
         }
-        if !video_paused
-            && let Some(since) = invisible_since
-        {
-            timeout = timeout.min(VIDEO_PAUSE_DEBOUNCE.saturating_sub(since.elapsed()));
-        }
-        if !video_paused && !sources.is_empty() && matches!(host_status, StreamStatus::Active) {
-            let since_frame = last_frame.elapsed();
-            if since_frame < Duration::from_secs(2) {
-                timeout = timeout.min(Duration::from_secs(2) - since_frame);
-            }
+        if let Some(guard_rem) = stream_guard.next_deadline(sources.is_empty(), &host_status, now) {
+            timeout = timeout.min(guard_rem);
         }
         let timeout_ms = timeout.as_millis().clamp(1, 1000) as i32;
         pollfds.clear();
@@ -4879,5 +4974,235 @@ mod tests {
             cmd_rx.try_recv().is_err(),
             "paused decoder must not send keyframe recovery requests"
         );
+    }
+
+    #[test]
+    fn video_stream_guard_survives_long_pause_resume_with_stale_decoder_timestamp() {
+        let t0 = Instant::now();
+        let mut guard = VideoStreamGuard::new(t0);
+        let mut shared = DecodeShared::default();
+
+        // Active frame decoded at t0 + 1s.
+        let frame_t = t0 + Duration::from_secs(1);
+        shared.last_frame = Some(frame_t);
+        if let Some(t) = shared.last_frame.take() {
+            guard.on_decoded_frame(t);
+        }
+
+        // Viewer hidden at t0 + 2s; debounce completes at t0 + 2.25s.
+        assert_eq!(guard.update_visibility(false, t0 + Duration::from_secs(2)), None);
+        assert_eq!(
+            guard.update_visibility(false, t0 + Duration::from_millis(2250)),
+            Some(true)
+        );
+        assert!(guard.is_paused());
+
+        // Hidden for 5 minutes with no frames arriving (and simulate a stale pre-pause timestamp
+        // still sitting in `DecodeShared` right as the viewer wakes up).
+        let t_hidden = t0 + Duration::from_secs(120);
+        guard.refresh_if_suppressed(false, &StreamStatus::Active, t_hidden);
+        assert_eq!(guard.stalled_secs(false, &StreamStatus::Active, t_hidden), None);
+        assert!(guard.check_timeout(false, &StreamStatus::Active, t_hidden).is_ok());
+
+        let t_resume = t0 + Duration::from_secs(302);
+        shared.last_frame = Some(frame_t); // stale pre-pause timestamp
+        assert_eq!(guard.update_visibility(true, t_resume), Some(false));
+        assert!(!guard.is_paused());
+        if let Some(t) = shared.last_frame.take() {
+            guard.on_decoded_frame(t);
+        }
+        guard.refresh_if_suppressed(false, &StreamStatus::Active, t_resume);
+        // Must NOT immediately trip the 30s timeout or 2s stall banner on resume.
+        assert_eq!(guard.stalled_secs(false, &StreamStatus::Active, t_resume), None);
+        assert!(
+            guard.check_timeout(false, &StreamStatus::Active, t_resume).is_ok(),
+            "resuming after >30s hidden must not trigger false 30s timeout"
+        );
+
+        // If a genuine stall happens AFTER resume, stall appears at +2s and timeout at +30s.
+        assert_eq!(
+            guard.stalled_secs(false, &StreamStatus::Active, t_resume + Duration::from_secs(2)),
+            Some(2)
+        );
+        assert!(
+            guard
+                .check_timeout(false, &StreamStatus::Active, t_resume + Duration::from_secs(29))
+                .is_ok()
+        );
+        assert!(
+            guard
+                .check_timeout(false, &StreamStatus::Active, t_resume + Duration::from_secs(30))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn video_stream_guard_survives_long_lock_empty_sources_and_selection_switch() {
+        let t0 = Instant::now();
+        let mut guard = VideoStreamGuard::new(t0);
+        let stale_frame_t = t0 + Duration::from_secs(1);
+        guard.on_decoded_frame(stale_frame_t);
+
+        // 1. Host screen locked for 2 minutes, then unlocked while stale timestamp arrives.
+        let locked = StreamStatus::ScreenLocked {
+            locker: "i3lock".into(),
+        };
+        let t_lock = t0 + Duration::from_secs(121);
+        guard.refresh_if_suppressed(false, &locked, t_lock);
+        assert!(guard.check_timeout(false, &locked, t_lock).is_ok());
+        guard.on_decoded_frame(stale_frame_t);
+        assert_eq!(guard.stalled_secs(false, &StreamStatus::Active, t_lock), None);
+        assert!(guard.check_timeout(false, &StreamStatus::Active, t_lock).is_ok());
+
+        // 2. Sources become empty for 2 minutes (e.g. closed window), then a new source appears.
+        let t_empty = t_lock + Duration::from_secs(120);
+        guard.refresh_if_suppressed(true, &StreamStatus::Active, t_empty);
+        guard.on_decoded_frame(stale_frame_t);
+        assert_eq!(guard.stalled_secs(false, &StreamStatus::Active, t_empty), None);
+        assert!(guard.check_timeout(false, &StreamStatus::Active, t_empty).is_ok());
+
+        // 3. Selection switch after 25s without frames resets watchdog cleanly despite stale frame.
+        let t_switch = t_empty + Duration::from_secs(25);
+        guard.touch(t_switch);
+        guard.on_decoded_frame(stale_frame_t);
+        assert_eq!(guard.stalled_secs(false, &StreamStatus::Active, t_switch), None);
+        assert!(
+            guard
+                .check_timeout(false, &StreamStatus::Active, t_switch + Duration::from_secs(10))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn video_stream_guard_debounce_ignores_brief_visibility_flicker() {
+        let t0 = Instant::now();
+        let mut guard = VideoStreamGuard::new(t0);
+
+        // Hide for 100 ms (< 200 ms debounce), then show again -> never pauses.
+        assert_eq!(guard.update_visibility(false, t0 + Duration::from_millis(10)), None);
+        let rem = guard
+            .next_deadline(false, &StreamStatus::Active, t0 + Duration::from_millis(60))
+            .unwrap();
+        assert_eq!(rem, Duration::from_millis(150));
+        assert_eq!(guard.update_visibility(true, t0 + Duration::from_millis(110)), None);
+        assert!(!guard.is_paused());
+    }
+
+    #[test]
+    fn video_stream_guard_randomized_multi_feature_invariants() {
+        // Deterministic PRNG exercising 2,000 interleaved visibility, host-status, source-empty,
+        // stale-frame, fresh-frame, selection-switch, and multi-minute time-jump events.
+        let mut seed: u64 = 0x51a7_cafe_d00d_beef;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut now = Instant::now();
+        let mut guard = VideoStreamGuard::new(now);
+        let mut any_visible = true;
+        let mut sources_empty = false;
+        let mut host_status = StreamStatus::Active;
+        let mut last_oracle_reset = now;
+        let mut last_decoded_frame: Option<Instant> = None;
+
+        for step in 0..2000 {
+            let dt_ms = match next_u64() % 6 {
+                0 => 50,
+                1 => 250,
+                2 => 1_000,
+                3 => 5_000,
+                4 => 35_000,
+                _ => 180_000,
+            };
+            now += Duration::from_millis(dt_ms);
+
+            // While suppressed before this tick's state changes, oracle stays refreshed up to `now`.
+            let was_suppressed = guard.is_suppressed(sources_empty, &host_status);
+            if was_suppressed {
+                guard.refresh_if_suppressed(sources_empty, &host_status, now);
+                last_oracle_reset = now;
+            }
+
+            // Apply random feature event(s).
+            match next_u64() % 7 {
+                0 => {
+                    any_visible = !any_visible;
+                }
+                1 => {
+                    sources_empty = !sources_empty;
+                    if sources_empty {
+                        guard.touch(now);
+                        last_oracle_reset = now;
+                    }
+                }
+                2 => {
+                    host_status = match next_u64() % 4 {
+                        0 => StreamStatus::Active,
+                        1 => StreamStatus::ScreenLocked {
+                            locker: "locker".into(),
+                        },
+                        2 => StreamStatus::DisplayAsleep,
+                        _ => StreamStatus::MirrorGuardPaused,
+                    };
+                    if !matches!(host_status, StreamStatus::Active) {
+                        guard.touch(now);
+                        last_oracle_reset = now;
+                    }
+                }
+                3 => {
+                    // Fresh decoded frame at `now`.
+                    last_decoded_frame = Some(now);
+                    guard.on_decoded_frame(now);
+                    last_oracle_reset = now;
+                }
+                4 => {
+                    // Out-of-order / stale pre-pause decoded frame timestamp (must NEVER regress).
+                    if let Some(stale) = last_decoded_frame {
+                        guard.on_decoded_frame(stale);
+                    }
+                }
+                5 => {
+                    // Explicit user action / selection switch.
+                    guard.touch(now);
+                    last_oracle_reset = now;
+                }
+                _ => (),
+            }
+
+            if let Some(_transition) = guard.update_visibility(any_visible, now) {
+                last_oracle_reset = now;
+            }
+            guard.refresh_if_suppressed(sources_empty, &host_status, now);
+            if guard.is_suppressed(sources_empty, &host_status) {
+                last_oracle_reset = now;
+            }
+
+            let suppressed = guard.is_suppressed(sources_empty, &host_status);
+            let active_idle = now.saturating_duration_since(last_oracle_reset);
+            let stall = guard.stalled_secs(sources_empty, &host_status, now);
+            let timeout_res = guard.check_timeout(sources_empty, &host_status, now);
+
+            if suppressed {
+                assert_eq!(stall, None, "step {step}: suppressed stream must never show stall");
+                assert!(
+                    timeout_res.is_ok(),
+                    "step {step}: suppressed stream must never time out"
+                );
+            } else {
+                assert_eq!(
+                    stall.is_some(),
+                    active_idle >= VIDEO_STALL_THRESHOLD,
+                    "step {step}: stall mismatch for active_idle={active_idle:?}"
+                );
+                assert_eq!(
+                    timeout_res.is_err(),
+                    active_idle >= VIDEO_TIMEOUT_THRESHOLD,
+                    "step {step}: timeout mismatch for active_idle={active_idle:?}"
+                );
+            }
+        }
     }
 }

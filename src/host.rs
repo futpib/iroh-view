@@ -1380,7 +1380,10 @@ fn capture(
                             for t in tracks.values() {
                                 t.key.store(true, Ordering::Release);
                             }
-                            next_frame = Instant::now();
+                            let now = Instant::now();
+                            next_frame = now;
+                            measured = now;
+                            load_measured = now;
                         }
                     }
                 }

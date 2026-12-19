@@ -14,7 +14,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -702,6 +702,8 @@ struct Track {
     qp: Option<u8>,
     low_power: bool,
     bitrate: u32,
+    supports_live_bitrate: bool,
+    target_bitrate: Arc<AtomicU32>,
     key: Arc<AtomicBool>,
     encode_tx: Option<std::sync::mpsc::SyncSender<EncodeJob>>,
     encode_thread: Option<std::thread::JoinHandle<()>>,
@@ -713,6 +715,11 @@ struct Track {
 }
 
 impl Track {
+    fn set_bitrate(&mut self, bitrate: u32) {
+        self.bitrate = bitrate;
+        self.target_bitrate.store(bitrate, Ordering::Release);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn spawn(
         mut source: Source,
@@ -790,18 +797,25 @@ impl Track {
         let low_power = encoder.low_power;
         let actual_qp = encoder.qp;
         let actual_bitrate = encoder.bitrate;
+        let supports_live_bitrate = encoder.supports_live_bitrate();
+        let target_bitrate = Arc::new(AtomicU32::new(actual_bitrate));
         let key = Arc::new(AtomicBool::new(true));
         let metrics = Arc::new(Mutex::new(TrackMetrics::default()));
         // Capacity 1 lets capture+GPU-convert of frame N+1 overlap with hardware encode of frame N
         // without ever running ahead or wasting conversions.
         let (encode_tx, encode_rx) = std::sync::mpsc::sync_channel::<EncodeJob>(1);
         let source_id = source.id;
+        let target_bitrate_w = target_bitrate.clone();
         let key_w = key.clone();
         let metrics_w = metrics.clone();
         let encode_thread = std::thread::Builder::new()
             .name(format!("video-encode-{source_id}"))
             .spawn(move || {
                 while let Ok(job) = encode_rx.recv() {
+                    let desired_bitrate = target_bitrate_w.load(Ordering::Acquire);
+                    if desired_bitrate != encoder.bitrate {
+                        encoder.set_bitrate(desired_bitrate);
+                    }
                     let force_key = key_w.swap(false, Ordering::AcqRel);
                     let enc_start = Instant::now();
                     let packets = match encoder.encode_prepared(job.prepared, force_key) {
@@ -850,6 +864,8 @@ impl Track {
             qp: actual_qp,
             low_power,
             bitrate: actual_bitrate,
+            supports_live_bitrate,
+            target_bitrate,
             key,
             encode_tx: Some(encode_tx),
             encode_thread: Some(encode_thread),
@@ -1289,15 +1305,27 @@ fn capture(
                     } else {
                         current_intra_refresh
                     };
-                    if effective_bitrate == bitrate
-                        && effective_quality == current_quality
-                        && effective_intra_refresh == current_intra_refresh
-                    {
+                    let bitrate_changed = effective_bitrate != bitrate;
+                    let quality_changed = effective_quality != current_quality;
+                    let intra_refresh_changed = effective_intra_refresh != current_intra_refresh;
+                    if !bitrate_changed && !quality_changed && !intra_refresh_changed {
                         continue;
                     }
                     bitrate = effective_bitrate;
                     current_quality = effective_quality;
                     current_intra_refresh = effective_intra_refresh;
+                    // Fast path: when only bitrate changed and every active track supports live
+                    // in-place bitrate updates (NVENC, libx264), update the target atomically
+                    // without tearing down capture/GPU contexts or forcing a fresh IDR keyframe.
+                    if !quality_changed
+                        && !intra_refresh_changed
+                        && tracks.values().all(|t| t.supports_live_bitrate)
+                    {
+                        for track in tracks.values_mut() {
+                            track.set_bitrate(bitrate);
+                        }
+                        continue;
+                    }
                     for t in tracks.values() {
                         cumulative_producer_drops = cumulative_producer_drops
                             .saturating_add(t.metrics.lock().unwrap().producer_drops);

@@ -620,6 +620,8 @@ pub struct Encoder {
     pub qp: Option<u8>,
     pub low_power: bool,
     pub bitrate: u32,
+    fps: u32,
+    quality: EncodeQuality,
     encoder: encoder::Video,
     preparer: Option<Preparer>,
     capture_leases: VecDeque<(i64, SlotLease)>,
@@ -629,6 +631,23 @@ pub struct Encoder {
     pub hw_import: crate::metrics::Samples,
     pub submit: crate::metrics::Samples,
     pub receive: crate::metrics::Samples,
+}
+
+fn nvenc_vbv_ms(quality: EncodeQuality) -> i64 {
+    match quality {
+        EncodeQuality::Fast => 17,
+        EncodeQuality::Balanced | EncodeQuality::High => 100,
+    }
+}
+
+fn nvenc_vbv_bytes(bps: i64, fps: u32, quality: EncodeQuality) -> i32 {
+    (bps * nvenc_vbv_ms(quality) / 1000)
+        .max(bps / i64::from(fps.max(1)))
+        .clamp(16_384, i32::MAX as i64) as i32
+}
+
+fn x264_vbv_bytes(bps: i64, fps: u32) -> i32 {
+    (bps / i64::from(fps.max(1)) * 2).clamp(16_384, i32::MAX as i64) as i32
 }
 
 fn auto_candidates(
@@ -1045,17 +1064,16 @@ impl Encoder {
                     vaapi_upload_pool = Some(FramePool(upload_ref));
                 }
             } else if is_nvenc_encoder(name) {
-                let (nv_preset, nv_multipass, nv_aq, vbv_ms) = match opts.quality {
-                    EncodeQuality::Fast => ("p1", "disabled", "0", 17i64),
+                let (nv_preset, nv_multipass, nv_aq) = match opts.quality {
+                    EncodeQuality::Fast => ("p1", "disabled", "0"),
                     // Match Sunshine's default: quarter-res two-pass for full bitrate accuracy &
                     // motion vectors without extra CUDA-core AQ contention (opt-in via --quality high).
                     EncodeQuality::Balanced => (
                         if vcodec == VideoCodec::H264 { "p2" } else { "p1" },
                         "qres",
                         "0",
-                        100i64,
                     ),
-                    EncodeQuality::High => ("p4", "qres", "1", 100i64),
+                    EncodeQuality::High => ("p4", "qres", "1"),
                 };
                 options.set("preset", nv_preset);
                 options.set("tune", "ull");
@@ -1091,9 +1109,7 @@ impl Encoder {
                     (*ctx).rc_max_rate = bps;
                     // 100 ms VBV window (6 frames at 60 fps, zero frame buffering) prevents NVENC
                     // ULL CBR from starving 4K IDR keyframes and undershooting target bitrate.
-                    let vbv = (bps * vbv_ms / 1000)
-                        .max(bps / i64::from(fps.max(1)))
-                        .clamp(16_384, i32::MAX as i64) as i32;
+                    let vbv = nvenc_vbv_bytes(bps, fps, opts.quality);
                     (*ctx).rc_buffer_size = vbv;
                     (*ctx).rc_initial_buffer_occupancy = vbv;
                 }
@@ -1161,8 +1177,7 @@ impl Encoder {
                 if qp.is_none() {
                     let bps = i64::from(bitrate) * 1000;
                     (*ctx).rc_max_rate = bps;
-                    (*ctx).rc_buffer_size =
-                        (bps / i64::from(fps.max(1)) * 2).clamp(16_384, i32::MAX as i64) as i32;
+                    (*ctx).rc_buffer_size = x264_vbv_bytes(bps, fps);
                 }
             }
         }
@@ -1216,6 +1231,8 @@ impl Encoder {
             qp,
             low_power,
             bitrate,
+            fps,
+            quality: opts.quality,
             encoder,
             preparer: Some(preparer),
             capture_leases: VecDeque::new(),
@@ -1226,6 +1243,39 @@ impl Encoder {
             submit: Default::default(),
             receive: Default::default(),
         })
+    }
+
+    /// Returns true when the active FFmpeg encoder supports live in-place bitrate updates via
+    /// `AVCodecContext` (`bit_rate` / `rc_max_rate` / `rc_buffer_size`) without closing and
+    /// reopening the encoder or forcing a fresh IDR keyframe.
+    pub fn supports_live_bitrate(&self) -> bool {
+        self.qp.is_none() && (is_nvenc_encoder(&self.name) || self.name == "libx264")
+    }
+
+    /// Update the encoder's target bitrate (in kbit/s) in-place when supported. Returns `true`
+    /// if the bitrate was applied live without recreating the encoder.
+    pub fn set_bitrate(&mut self, bitrate: u32) -> bool {
+        if !self.supports_live_bitrate() {
+            return false;
+        }
+        if bitrate == self.bitrate {
+            return true;
+        }
+        let bps = i64::from(bitrate) * 1000;
+        unsafe {
+            let ctx = self.encoder.as_mut_ptr();
+            (*ctx).bit_rate = bps;
+            (*ctx).rc_max_rate = bps;
+            if is_nvenc_encoder(&self.name) {
+                let vbv = nvenc_vbv_bytes(bps, self.fps, self.quality);
+                (*ctx).rc_buffer_size = vbv;
+                (*ctx).rc_initial_buffer_occupancy = vbv;
+            } else {
+                (*ctx).rc_buffer_size = x264_vbv_bytes(bps, self.fps);
+            }
+        }
+        self.bitrate = bitrate;
+        true
     }
 
     #[cfg(test)]
@@ -1910,10 +1960,20 @@ mod tests {
         codec_modes_reconfigure_and_force_keyframes("libx264", DecodePreference::Auto);
     }
     #[test]
+    fn software_live_bitrate_updates_without_recreating_encoder() {
+        live_bitrate_updates_without_recreating_encoder("libx264", DecodePreference::Auto);
+    }
+    #[test]
     #[ignore = "requires an NVIDIA GPU with NVENC"]
     fn nvenc_emits_each_frame_without_delay() {
         codec_modes_reconfigure_and_force_keyframes("h264_nvenc", DecodePreference::Cuda);
         codec_modes_reconfigure_and_force_keyframes("hevc_nvenc", DecodePreference::Cuda);
+    }
+    #[test]
+    #[ignore = "requires an NVIDIA GPU with NVENC"]
+    fn nvenc_live_bitrate_updates_without_recreating_encoder() {
+        live_bitrate_updates_without_recreating_encoder("h264_nvenc", DecodePreference::Cuda);
+        live_bitrate_updates_without_recreating_encoder("hevc_nvenc", DecodePreference::Cuda);
     }
     #[test]
     #[ignore = "requires an Intel or AMD GPU with VAAPI"]
@@ -2040,5 +2100,93 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn live_bitrate_updates_without_recreating_encoder(choice: &str, decode_pref: DecodePreference) {
+        ff::init().unwrap();
+        let video_codec = VideoCodec::from_encoder_name(choice);
+        let (w, h) = (640u32, 360u32);
+        let mut encoder = Encoder::new(w, h, 60, 6000, choice, None).unwrap();
+        assert!(encoder.supports_live_bitrate(), "{choice} should support live bitrate");
+        let mut decoder = Decoder::new_with(video_codec, decode_pref).unwrap();
+
+        let make_frame = |tick: u32| -> frame::Video {
+            let mut frame = frame::Video::new(Pixel::BGRA, w, h);
+            let stride = frame.stride(0);
+            // Scrolling high-detail pattern (compressible like real desktop text/UI, unlike white
+            // noise which hits QP 51 floor before 500 kbit/s).
+            let shift = (tick * 7) as usize;
+            for row in 0..h as usize {
+                let row_slice =
+                    &mut frame.data_mut(0)[row * stride..row * stride + w as usize * 4];
+                let y = row + shift;
+                for (col, p) in row_slice.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let x = col + shift * 2;
+                    let fg = (y % 12 < 5) && ((x / 3 + y / 5) % 7 < 4);
+                    let color = if fg {
+                        [
+                            ((x * 5) & 0xff) as u8,
+                            ((y * 7) & 0xff) as u8,
+                            (((x ^ y) * 3) & 0xff) as u8,
+                            255,
+                        ]
+                    } else {
+                        [32, 40, 56, 255]
+                    };
+                    p.copy_from_slice(&color);
+                }
+            }
+            frame
+        };
+
+        let mut high_bytes = 0usize;
+        let mut low_bytes = 0usize;
+        let mut recovered_bytes = 0usize;
+
+        for i in 0..90u32 {
+            if i == 30 {
+                assert!(encoder.set_bitrate(500));
+                assert_eq!(encoder.bitrate, 500);
+            } else if i == 60 {
+                assert!(encoder.set_bitrate(5000));
+                assert_eq!(encoder.bitrate, 5000);
+            }
+            let packets = encoder.encode(make_frame(i), false).unwrap();
+            assert_eq!(packets.len(), 1, "{choice} frame={i}");
+            let (is_key, ref data) = packets[0];
+            if i == 0 {
+                assert!(is_key, "{choice} first frame must be a keyframe");
+            } else if choice == "libx264" {
+                assert!(
+                    !is_key,
+                    "{choice} live bitrate change must not force an IDR keyframe (frame={i})"
+                );
+            } else if i != 30 && i != 60 {
+                // FFmpeg's nvenc `reconfig_encoder()` sets `forceIDR = 1` on the reconfigure frame
+                // itself (30, 60) while keeping the NVENC session and CUDA pipeline alive in-place.
+                assert!(
+                    !is_key,
+                    "{choice} unexpected keyframe outside bitrate reconfig (frame={i})"
+                );
+            }
+            let decoded = decoder.decode(data).unwrap().unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (w, h));
+            if (10..30).contains(&i) {
+                high_bytes += data.len();
+            } else if (40..60).contains(&i) {
+                low_bytes += data.len();
+            } else if (70..90).contains(&i) {
+                recovered_bytes += data.len();
+            }
+        }
+
+        assert!(
+            low_bytes * 2 < high_bytes,
+            "{choice} live bitrate cut did not reduce output size: high={high_bytes}B low={low_bytes}B"
+        );
+        assert!(
+            recovered_bytes > low_bytes * 2,
+            "{choice} live bitrate recovery did not increase output size: low={low_bytes}B recovered={recovered_bytes}B"
+        );
     }
 }

@@ -817,11 +817,7 @@ fn run_4k_benchmark_with_opts(
             (*drm_frame.as_mut_ptr()).buf[0] = buf;
             (*drm_frame.as_mut_ptr()).data[0] = data;
         }
-        let prepared = preparer.prepare_gpu(GpuFrame {
-            frame: drm_frame,
-            slot_id: slot.slot_id,
-            lease: None,
-        })?;
+        let prepared = preparer.prepare_gpu(GpuFrame::dmabuf(drm_frame, slot.slot_id, None))?;
         let prep_dur = cap_start.elapsed();
         prep_tx.send((prepared, cap_start, prep_dur, frame_idx == 0))?;
         frame_idx += 1;
@@ -1356,11 +1352,7 @@ fn bench_4k60_wan_loss_recovery_and_fec() {
             (*drm_frame.as_mut_ptr()).data[0] = data;
         }
         let prepared = preparer
-            .prepare_gpu(GpuFrame {
-                frame: drm_frame,
-                slot_id: 9000,
-                lease: None,
-            })
+            .prepare_gpu(GpuFrame::dmabuf(drm_frame, 9000, None))
             .unwrap();
         let pkts = encoder.encode_prepared(prepared, i == 0 || force_key).unwrap();
         force_key = false;

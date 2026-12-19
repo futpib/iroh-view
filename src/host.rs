@@ -583,7 +583,7 @@ impl CaptureBackend {
     fn open(
         source: &Source,
         fps: u32,
-        gpu: bool,
+        gpu_mode: Option<crate::capture_gpu::CaptureMode>,
         requested: &str,
         mirror_guard: bool,
         cursor_metadata: bool,
@@ -597,7 +597,7 @@ impl CaptureBackend {
                     &wl,
                     source,
                     fps,
-                    gpu,
+                    gpu_mode.is_some(),
                     force_pipewire,
                     cursor_metadata,
                 )?
@@ -637,7 +637,7 @@ impl CaptureBackend {
                 });
             }
         }
-        Ok(Self::X11(x11::Capture::new(source, gpu, mirror_guard)?))
+        Ok(Self::X11(x11::Capture::new(source, gpu_mode, mirror_guard)?))
     }
 
     fn frame(&mut self) -> Result<(x11::CapturedFrame, Option<bool>)> {
@@ -755,8 +755,9 @@ impl CaptureBackend {
 
 struct Track {
     source: Source,
-    capture: CaptureBackend,
+    // Keep `preparer` before `capture` so GL/GLX resources release before X11 capture teardown.
     preparer: Preparer,
+    capture: CaptureBackend,
     encoder_name: String,
     qp: Option<u8>,
     low_power: bool,
@@ -794,7 +795,11 @@ impl Track {
         tx: mpsc::Sender<Output>,
     ) -> Result<Self> {
         let (mut encoder, preparer, capture) = if CaptureBackend::wants_pipewire(capture_choice) {
-            let allow_dmabuf = encoder_choice != "libx264";
+            let allow_dmabuf = if encoder_choice != "libx264" {
+                Some(crate::capture_gpu::CaptureMode::Dri3)
+            } else {
+                None
+            };
             let mut capture = CaptureBackend::open(
                 &source,
                 fps,
@@ -830,7 +835,16 @@ impl Track {
             }
             (encoder, preparer, capture)
         } else {
-            let mut encoder = Encoder::new_with_options(
+            let env_cap = std::env::var("IROH_VIEW_CAPTURE").unwrap_or_default();
+            let effective_capture_mode = CaptureBackend::resolve_mode(capture_choice, &env_cap);
+            let env_gpu_capture = std::env::var("IROH_VIEW_GPU_CAPTURE").ok();
+            let prefer_x11_glx = crate::capture_gpu::x11_glx_tfp_policy(
+                env_gpu_capture.as_deref(),
+                effective_capture_mode,
+                crate::desktop::is_wayland_host(),
+                crate::capture_gpu::x11_drm_vendor(),
+            );
+            let mut encoder = Encoder::new_with_options_and_glx(
                 source.width,
                 source.height,
                 fps,
@@ -838,14 +852,22 @@ impl Track {
                 encoder_choice,
                 qp,
                 options,
+                prefer_x11_glx,
             )?;
             let preparer = encoder
                 .take_preparer()
                 .context("encoder missing frame preparer")?;
+            let gpu_mode = if preparer.prefers_x11_glx_pixmap() {
+                Some(crate::capture_gpu::CaptureMode::X11Pixmap)
+            } else if preparer.gpu_conversion() {
+                Some(crate::capture_gpu::CaptureMode::Dri3)
+            } else {
+                None
+            };
             let capture = CaptureBackend::open(
                 &source,
                 fps,
-                preparer.gpu_conversion(),
+                gpu_mode,
                 capture_choice,
                 mirror_guard,
                 cursor_metadata,

@@ -1,5 +1,5 @@
 use crate::{
-    capture_gpu::{GpuFrame, SlotLease},
+    capture_gpu::{GpuFrame, GpuFrameData, SlotLease},
     cuda::{self, CudaGlConverter, SurfaceFormat},
     vaapi::{self, Vendor as VaapiVendor},
 };
@@ -427,6 +427,13 @@ impl Preparer {
         self.converter.is_some()
     }
 
+    pub fn prefers_x11_glx_pixmap(&self) -> bool {
+        matches!(
+            self.converter,
+            Some(GpuConverter::Cuda { ref converter, .. }) if converter.supports_x11_pixmap()
+        )
+    }
+
     fn map_vaapi_to_qsv(&self, input: &frame::Video) -> Result<frame::Video> {
         let qsv_pool = self
             .qsv_frames_pool
@@ -457,7 +464,7 @@ impl Preparer {
 
     pub fn prepare_gpu(&mut self, input: GpuFrame) -> Result<PreparedFrame> {
         let GpuFrame {
-            frame,
+            data,
             slot_id,
             lease,
         } = input;
@@ -465,6 +472,9 @@ impl Preparer {
         self.sequence += 1;
         match self.converter.as_mut() {
             Some(GpuConverter::Vaapi(vpp)) => {
+                let GpuFrameData::DrmPrime(frame) = data else {
+                    bail!("VAAPI converter requires DRM PRIME DMA-BUF frames");
+                };
                 let (mut converted, mut import_dur, convert_dur) =
                     vpp.convert_dmabuf(slot_id, &frame, pts)?;
                 if is_qsv_encoder(&self.name) && converted.format() != Pixel::QSV {
@@ -486,7 +496,24 @@ impl Preparer {
             }) => {
                 let start = std::time::Instant::now();
                 let mut cuda_frame = nv12_pool.alloc_frame()?;
-                converter.convert_dmabuf(slot_id, &frame, &mut cuda_frame)?;
+                match data {
+                    GpuFrameData::DrmPrime(frame) => {
+                        converter.convert_dmabuf(slot_id, &frame, &mut cuda_frame)?;
+                    }
+                    GpuFrameData::X11Pixmap {
+                        pixmap,
+                        depth,
+                        keep_alive,
+                    } => {
+                        converter.convert_x11_pixmap(
+                            slot_id,
+                            pixmap,
+                            depth,
+                            keep_alive,
+                            &mut cuda_frame,
+                        )?;
+                    }
+                }
                 let import_dur = start.elapsed();
                 cuda_frame.set_color_space(if self.hdr {
                     ff::color::Space::BT2020NCL
@@ -709,6 +736,20 @@ impl Encoder {
         qp: Option<u8>,
         opts: EncodeOptions,
     ) -> Result<Self> {
+        Self::new_with_options_and_glx(width, height, fps, bitrate, choice, qp, opts, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options_and_glx(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        choice: &str,
+        qp: Option<u8>,
+        opts: EncodeOptions,
+        prefer_x11_glx: bool,
+    ) -> Result<Self> {
         let prefer_nvenc = std::env::var("IROH_VIEW_PREFER_NVENC").as_deref() == Ok("1")
             || crate::capture_gpu::x11_drm_vendor() == Some(0x10de);
         let candidates: Vec<&str> = match choice {
@@ -751,7 +792,16 @@ impl Encoder {
          -> Option<Self> {
             eprintln!("Encoder probe: {candidate}");
             match Self::open(
-                width, height, fps, bitrate, name, qp, opts, low_power, vaapi_cfg,
+                width,
+                height,
+                fps,
+                bitrate,
+                name,
+                qp,
+                opts,
+                low_power,
+                vaapi_cfg,
+                prefer_x11_glx,
             ) {
                 Ok(encoder) => {
                     eprintln!("Encoder ready: {candidate}; {rate_desc}");
@@ -862,6 +912,7 @@ impl Encoder {
         opts: EncodeOptions,
         low_power: bool,
         vaapi_cfg: Option<(Option<&str>, VaapiVendor, &str, u32)>,
+        prefer_x11_glx: bool,
     ) -> Result<Self> {
         let width = width & !1;
         let height = height & !1;
@@ -1135,8 +1186,14 @@ impl Encoder {
                     (*ctx).hw_frames_ctx = ff::ffi::av_buffer_ref(pool.0);
                     ensure!(!(*ctx).hw_frames_ctx.is_null(), "cannot ref CUDA frame pool");
                     if std::env::var("IROH_VIEW_GPU_CONVERT").as_deref() != Ok("0") {
-                        match CudaGlConverter::new(device, width, height, surface_format, opts.hdr)
-                        {
+                        match CudaGlConverter::new(
+                            device,
+                            width,
+                            height,
+                            surface_format,
+                            opts.hdr,
+                            prefer_x11_glx,
+                        ) {
                             Ok(gl_conv) => {
                                 converter = Some(GpuConverter::Cuda {
                                     converter: gl_conv,

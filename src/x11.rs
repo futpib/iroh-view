@@ -1267,7 +1267,11 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn new(source: &Source, gpu: bool, mirror_guard: bool) -> Result<Self> {
+    pub fn new(
+        source: &Source,
+        gpu_mode: Option<crate::capture_gpu::CaptureMode>,
+        mirror_guard: bool,
+    ) -> Result<Self> {
         ensure!(
             source.width >= 2
                 && source.height >= 2
@@ -1340,24 +1344,44 @@ impl Capture {
                 .min(source.height as f32 / 1080.0)
                 .clamp(1.0, 2.0);
             let ui_scale = crate::overlay::quantize_scale(dpi_scale.max(res_floor));
-            let gpu = if gpu && std::env::var("IROH_VIEW_GPU_CAPTURE").as_deref() != Ok("0") {
+            let gpu = if let Some(gpu_mode) = gpu_mode
+                && std::env::var("IROH_VIEW_GPU_CAPTURE").as_deref() != Ok("0")
+            {
                 let (drawable, x, y) = if composite {
                     (pixmap, 0, 0)
                 } else {
                     (display.root(), source.x, source.y)
                 };
-                match crate::capture_gpu::Capture::new(
-                    drawable,
-                    x,
-                    y,
-                    source.width,
-                    source.height,
-                    attr.depth,
-                    ui_scale,
-                ) {
+                let res = match gpu_mode {
+                    crate::capture_gpu::CaptureMode::Dri3 => crate::capture_gpu::Capture::new(
+                        drawable,
+                        x,
+                        y,
+                        source.width,
+                        source.height,
+                        attr.depth,
+                        ui_scale,
+                    ),
+                    crate::capture_gpu::CaptureMode::X11Pixmap => {
+                        crate::capture_gpu::Capture::new_x11_pixmap(
+                            drawable,
+                            x,
+                            y,
+                            source.width,
+                            source.height,
+                            attr.depth,
+                            ui_scale,
+                        )
+                    }
+                };
+                match res {
                     Ok(capture) => Some(capture),
                     Err(e) => {
-                        eprintln!("DRI3 capture unavailable; using MIT-SHM: {e:#}");
+                        let label = match gpu_mode {
+                            crate::capture_gpu::CaptureMode::X11Pixmap => "GLX-TFP",
+                            crate::capture_gpu::CaptureMode::Dri3 => "DRI3",
+                        };
+                        eprintln!("{label} capture unavailable; using MIT-SHM: {e:#}");
                         None
                     }
                 }
@@ -1433,7 +1457,11 @@ impl Capture {
             match gpu.frame(masks) {
                 Ok(frame) => return Ok(CapturedFrame::Gpu(frame)),
                 Err(e) => {
-                    eprintln!("DRI3 capture failed; using MIT-SHM: {e:#}");
+                    let label = match gpu.mode() {
+                        crate::capture_gpu::CaptureMode::X11Pixmap => "GLX-TFP",
+                        crate::capture_gpu::CaptureMode::Dri3 => "DRI3",
+                    };
+                    eprintln!("{label} capture failed; using MIT-SHM: {e:#}");
                     self.gpu = None;
                 }
             }
@@ -1493,14 +1521,20 @@ impl Capture {
         }
     }
     pub fn disable_gpu(&mut self, error: &anyhow::Error) {
-        eprintln!("DRI3 capture failed; using MIT-SHM: {error:#}");
+        let label = match self.gpu.as_ref().map(crate::capture_gpu::Capture::mode) {
+            Some(crate::capture_gpu::CaptureMode::X11Pixmap) => "GLX-TFP",
+            _ => "DRI3",
+        };
+        eprintln!("{label} capture failed; using MIT-SHM: {error:#}");
         self.gpu = None;
     }
     pub fn name(&self) -> &'static str {
-        if self.gpu.is_some() {
-            "XComposite/DRI3 (GPU snapshot)"
-        } else {
-            "XComposite/MIT-SHM (CPU copy)"
+        match self.gpu.as_ref().map(crate::capture_gpu::Capture::mode) {
+            Some(crate::capture_gpu::CaptureMode::X11Pixmap) => {
+                "XComposite/GLX-TFP (GPU snapshot)"
+            }
+            Some(crate::capture_gpu::CaptureMode::Dri3) => "XComposite/DRI3 (GPU snapshot)",
+            None => "XComposite/MIT-SHM (CPU copy)",
         }
     }
 }

@@ -29,11 +29,12 @@ pub const PCI_VENDOR_NVIDIA: u16 = 0x10de;
 ///
 /// NVIDIA's Xorg DDX driver leaks exported DMA-BUF VRAM inside the Xorg server permanently on
 /// every `dri3_buffers_from_pixmap` call (surviving FD close, `FreePixmap`, and client
-/// disconnect), so DRI3 GPU capture is disabled by default on NVIDIA Xorg (`0x10de`) in favor of
-/// leak-free MIT-SHM capture (which still uses CUDA-GL GPU color conversion and NVENC).
+/// disconnect), so DRI3 GPU capture is disabled by default on NVIDIA Xorg (`0x10de`). NVIDIA Xorg
+/// instead uses zero-copy `GLX_EXT_texture_from_pixmap` (`CaptureMode::X11Pixmap`), falling back
+/// to leak-free MIT-SHM + CUDA-GL + NVENC if GLX TFP is unavailable.
 ///
-/// Override with `IROH_VIEW_GPU_CAPTURE=0` (always disable) or `IROH_VIEW_GPU_CAPTURE=1` (force
-/// enable even on NVIDIA Xorg).
+/// Override with `IROH_VIEW_GPU_CAPTURE=0` (always disable GPU capture) or
+/// `IROH_VIEW_GPU_CAPTURE=1` (force DRI3 even on NVIDIA Xorg).
 pub fn dri3_capture_policy(env: Option<&str>, drm_vendor: Option<u16>) -> Result<(), &'static str> {
     match env.map(str::trim) {
         Some("0") => Err("disabled via IROH_VIEW_GPU_CAPTURE=0"),
@@ -43,6 +44,36 @@ pub fn dri3_capture_policy(env: Option<&str>, drm_vendor: Option<u16>) -> Result
         ),
         _ => Ok(()),
     }
+}
+
+/// Decide whether an NVIDIA NVENC host should open a GLX (`GLX_EXT_texture_from_pixmap`) context
+/// for zero-copy X11 pixmap capture instead of headless EGL DMA-BUF import.
+///
+/// Enabled by default on NVIDIA Xorg (`drm_vendor == Some(0x10de)` when not on Wayland and not
+/// using KMS/PipeWire capture). Disabled when `IROH_VIEW_GPU_CAPTURE=0` (CPU MIT-SHM requested)
+/// or `IROH_VIEW_GPU_CAPTURE=1` (explicit DRI3 override).
+pub fn x11_glx_tfp_policy(
+    env_gpu_capture: Option<&str>,
+    capture_mode: &str,
+    is_wayland: bool,
+    drm_vendor: Option<u16>,
+) -> bool {
+    if is_wayland || matches!(capture_mode, "kms" | "pipewire") {
+        return false;
+    }
+    match env_gpu_capture.map(str::trim) {
+        Some("0") | Some("1") => false,
+        Some("glx") | Some("tfp") => true,
+        _ => drm_vendor == Some(PCI_VENDOR_NVIDIA),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureMode {
+    /// X11 DRI3 (`dri3_buffers_from_pixmap`) DMA-BUF snapshot (Intel/AMD Xorg).
+    Dri3,
+    /// Pure X11 pixmap snapshot (no DRI3 export) for zero-copy `GLX_EXT_texture_from_pixmap`.
+    X11Pixmap,
 }
 
 struct Slot {
@@ -67,6 +98,7 @@ impl Slot {
         height: u16,
         depth: u8,
         hatch_tile: u32,
+        export_dri3: bool,
     ) -> Result<Self> {
         let mut slot = Self {
             id: NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed),
@@ -129,42 +161,45 @@ impl Slot {
         let fence = c.generate_id()?;
         c.sync_create_fence(pixmap, fence, true)?.check()?;
         slot.fence = fence;
-        let reply = c.dri3_buffers_from_pixmap(pixmap)?.reply()?;
-        ensure!(
-            reply.bpp == 32
-                && reply.depth == depth
-                && reply.width == width
-                && reply.height == height,
-            "unsupported DRI3 pixmap format"
-        );
-        ensure!(
-            reply.buffers.len() == 1 && reply.strides.len() == 1 && reply.offsets.len() == 1,
-            "DRI3 capture requires a single RGB plane"
-        );
-        let fd = reply.buffers[0].as_raw_fd();
-        let size = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
-        ensure!(size > 0, "cannot determine DMA-BUF size");
-        unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
-        ensure!(
-            reply.strides[0] >= u32::from(width) * 4 && u64::from(reply.offsets[0]) < size as u64,
-            "invalid DRI3 buffer layout"
-        );
-        slot.descriptor.nb_objects = 1;
-        slot.descriptor.objects[0] = ffi::AVDRMObjectDescriptor {
-            fd,
-            size: size as usize,
-            format_modifier: reply.modifier,
-        };
-        slot.descriptor.nb_layers = 1;
-        let layer = &mut slot.descriptor.layers[0];
-        layer.format = u32::from_le_bytes(if depth == 32 { *b"AR24" } else { *b"XR24" });
-        layer.nb_planes = 1;
-        layer.planes[0] = ffi::AVDRMPlaneDescriptor {
-            object_index: 0,
-            offset: reply.offsets[0] as isize,
-            pitch: reply.strides[0] as isize,
-        };
-        slot.fds = reply.buffers;
+        if export_dri3 {
+            let reply = c.dri3_buffers_from_pixmap(pixmap)?.reply()?;
+            ensure!(
+                reply.bpp == 32
+                    && reply.depth == depth
+                    && reply.width == width
+                    && reply.height == height,
+                "unsupported DRI3 pixmap format"
+            );
+            ensure!(
+                reply.buffers.len() == 1 && reply.strides.len() == 1 && reply.offsets.len() == 1,
+                "DRI3 capture requires a single RGB plane"
+            );
+            let fd = reply.buffers[0].as_raw_fd();
+            let size = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
+            ensure!(size > 0, "cannot determine DMA-BUF size");
+            unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
+            ensure!(
+                reply.strides[0] >= u32::from(width) * 4
+                    && u64::from(reply.offsets[0]) < size as u64,
+                "invalid DRI3 buffer layout"
+            );
+            slot.descriptor.nb_objects = 1;
+            slot.descriptor.objects[0] = ffi::AVDRMObjectDescriptor {
+                fd,
+                size: size as usize,
+                format_modifier: reply.modifier,
+            };
+            slot.descriptor.nb_layers = 1;
+            let layer = &mut slot.descriptor.layers[0];
+            layer.format = u32::from_le_bytes(if depth == 32 { *b"AR24" } else { *b"XR24" });
+            layer.nb_planes = 1;
+            layer.planes[0] = ffi::AVDRMPlaneDescriptor {
+                object_index: 0,
+                offset: reply.offsets[0] as isize,
+                pitch: reply.strides[0] as isize,
+            };
+            slot.fds = reply.buffers;
+        }
         Ok(slot)
     }
 }
@@ -203,6 +238,12 @@ unsafe extern "C" fn free_holder(opaque: *mut libc::c_void, _: *mut u8) {
     unsafe { drop(Box::from_raw(opaque.cast::<DescriptorHolder>())) };
 }
 
+/// Keeps an X11 capture pixmap alive until after any cached `GLXPixmap` bound to it is destroyed.
+#[derive(Clone)]
+pub struct X11PixmapKeepAlive {
+    _slot: Arc<Slot>,
+}
+
 /// Marks a capture slot busy until the encoder/converter finishes reading this snapshot.
 pub struct SlotLease {
     slot: Arc<Slot>,
@@ -214,13 +255,33 @@ impl Drop for SlotLease {
     }
 }
 
+pub enum GpuFrameData {
+    DrmPrime(Video),
+    X11Pixmap {
+        pixmap: u32,
+        depth: u8,
+        keep_alive: X11PixmapKeepAlive,
+    },
+}
+
 pub struct GpuFrame {
-    pub frame: Video,
+    pub data: GpuFrameData,
     pub slot_id: u64,
     pub lease: Option<SlotLease>,
 }
 
+impl GpuFrame {
+    pub fn dmabuf(frame: Video, slot_id: u64, lease: Option<SlotLease>) -> Self {
+        Self {
+            data: GpuFrameData::DrmPrime(frame),
+            slot_id,
+            lease,
+        }
+    }
+}
+
 pub struct Capture {
+    mode: CaptureMode,
     connection: Arc<RustConnection>,
     slots: Vec<Arc<Slot>>,
     hatch_tile: u32,
@@ -232,6 +293,7 @@ pub struct Capture {
     y: i16,
     width: u16,
     height: u16,
+    depth: u8,
 }
 
 fn upload_bgra_pixmap(
@@ -299,25 +361,73 @@ impl Capture {
         depth: i32,
         ui_scale: u32,
     ) -> Result<Self> {
+        Self::new_with_mode(None, drawable, x, y, width, height, depth, ui_scale, CaptureMode::Dri3)
+    }
+
+    pub fn new_x11_pixmap(
+        drawable: u64,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        depth: i32,
+        ui_scale: u32,
+    ) -> Result<Self> {
+        Self::new_with_mode(
+            None,
+            drawable,
+            x,
+            y,
+            width,
+            height,
+            depth,
+            ui_scale,
+            CaptureMode::X11Pixmap,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_mode(
+        display_name: Option<&str>,
+        drawable: u64,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        depth: i32,
+        ui_scale: u32,
+        mode: CaptureMode,
+    ) -> Result<Self> {
         ensure!(
             depth == 24 || depth == 32,
-            "DRI3 capture requires 24/32-bit depth"
+            "GPU capture requires 24/32-bit depth"
         );
-        let (connection, screen_num) = x11rb::connect(None)?;
+        let (connection, screen_num) = x11rb::connect(display_name)?;
         let env_gpu_capture = std::env::var("IROH_VIEW_GPU_CAPTURE").ok();
-        let drm_vendor = x11_drm_vendor_on(&connection, screen_num);
-        if let Err(reason) = dri3_capture_policy(env_gpu_capture.as_deref(), drm_vendor) {
-            anyhow::bail!("{reason}");
+        match mode {
+            CaptureMode::Dri3 => {
+                let drm_vendor = x11_drm_vendor_on(&connection, screen_num);
+                if let Err(reason) = dri3_capture_policy(env_gpu_capture.as_deref(), drm_vendor) {
+                    anyhow::bail!("{reason}");
+                }
+            }
+            CaptureMode::X11Pixmap => {
+                if env_gpu_capture.as_deref().map(str::trim) == Some("0") {
+                    anyhow::bail!("disabled via IROH_VIEW_GPU_CAPTURE=0");
+                }
+            }
         }
         ensure!(
             connection.setup().image_byte_order == ImageOrder::LSB_FIRST,
-            "DRI3 capture requires little-endian pixels"
+            "GPU capture requires little-endian pixels"
         );
-        let dri = connection.dri3_query_version(1, 2)?.reply()?;
-        ensure!(
-            (dri.major_version, dri.minor_version) >= (1, 2),
-            "DRI3 1.2 required"
-        );
+        if mode == CaptureMode::Dri3 {
+            let dri = connection.dri3_query_version(1, 2)?.reply()?;
+            ensure!(
+                (dri.major_version, dri.minor_version) >= (1, 2),
+                "DRI3 1.2 required"
+            );
+        }
         let sync = connection.sync_initialize(3, 1)?.reply()?;
         ensure!(
             (sync.major_version, sync.minor_version) >= (3, 1),
@@ -356,6 +466,7 @@ impl Capture {
             compact_h as u16,
             &crate::overlay::render_mirror_badge_compact_bgra(ui_scale),
         )?;
+        let export_dri3 = mode == CaptureMode::Dri3;
         let mut slots = Vec::new();
         for _ in 0..4 {
             slots.push(Arc::new(Slot::new(
@@ -365,9 +476,11 @@ impl Capture {
                 height,
                 depth_u8,
                 hatch_tile,
+                export_dri3,
             )?));
         }
         Ok(Self {
+            mode,
             connection,
             slots,
             hatch_tile,
@@ -379,7 +492,12 @@ impl Capture {
             y: y.try_into()?,
             width,
             height,
+            depth: depth_u8,
         })
+    }
+
+    pub fn mode(&self) -> CaptureMode {
+        self.mode
     }
 
     pub fn frame(&self, masks: &crate::mirror_guard::MaskRegions) -> Result<GpuFrame> {
@@ -465,36 +583,47 @@ impl Capture {
         reset.check()?;
         trigger.check()?;
         wait.check()?;
-        let mut holder = Box::new(DescriptorHolder {
-            descriptor: slot.descriptor,
-            _slot: slot.clone(),
-        });
-        let data = (&mut holder.descriptor as *mut ffi::AVDRMFrameDescriptor).cast();
-        let opaque = Box::into_raw(holder);
-        let mut frame = Video::empty();
-        frame.set_format(Pixel::DRM_PRIME);
-        frame.set_width(u32::from(self.width));
-        frame.set_height(u32::from(self.height));
-        unsafe {
-            let buffer = ffi::av_buffer_create(
-                data,
-                std::mem::size_of::<ffi::AVDRMFrameDescriptor>(),
-                Some(free_holder),
-                opaque.cast(),
-                ffi::AV_BUFFER_FLAG_READONLY,
-            );
-            if buffer.is_null() {
-                drop(Box::from_raw(opaque));
-                anyhow::bail!("cannot allocate capture frame reference");
+        match self.mode {
+            CaptureMode::Dri3 => {
+                let mut holder = Box::new(DescriptorHolder {
+                    descriptor: slot.descriptor,
+                    _slot: slot.clone(),
+                });
+                let data = (&mut holder.descriptor as *mut ffi::AVDRMFrameDescriptor).cast();
+                let opaque = Box::into_raw(holder);
+                let mut frame = Video::empty();
+                frame.set_format(Pixel::DRM_PRIME);
+                frame.set_width(u32::from(self.width));
+                frame.set_height(u32::from(self.height));
+                unsafe {
+                    let buffer = ffi::av_buffer_create(
+                        data,
+                        std::mem::size_of::<ffi::AVDRMFrameDescriptor>(),
+                        Some(free_holder),
+                        opaque.cast(),
+                        ffi::AV_BUFFER_FLAG_READONLY,
+                    );
+                    if buffer.is_null() {
+                        drop(Box::from_raw(opaque));
+                        anyhow::bail!("cannot allocate capture frame reference");
+                    }
+                    (*frame.as_mut_ptr()).buf[0] = buffer;
+                    (*frame.as_mut_ptr()).data[0] = data;
+                }
+                Ok(GpuFrame::dmabuf(frame, slot.id, Some(lease)))
             }
-            (*frame.as_mut_ptr()).buf[0] = buffer;
-            (*frame.as_mut_ptr()).data[0] = data;
+            CaptureMode::X11Pixmap => Ok(GpuFrame {
+                data: GpuFrameData::X11Pixmap {
+                    pixmap: slot.pixmap,
+                    depth: self.depth,
+                    keep_alive: X11PixmapKeepAlive {
+                        _slot: slot.clone(),
+                    },
+                },
+                slot_id: slot.id,
+                lease: Some(lease),
+            }),
         }
-        Ok(GpuFrame {
-            frame,
-            slot_id: slot.id,
-            lease: Some(lease),
-        })
     }
 }
 
@@ -536,5 +665,129 @@ mod tests {
         assert!(dri3_capture_policy(None, None).is_ok());
         assert!(dri3_capture_policy(Some("0"), Some(0x8086)).is_err());
         assert!(dri3_capture_policy(Some("0"), Some(0x1002)).is_err());
+    }
+
+    #[test]
+    fn x11_glx_tfp_policy_selects_nvidia_xorg_without_breaking_other_modes() {
+        // Default on NVIDIA Xorg uses GLX-TFP zero-copy.
+        assert!(x11_glx_tfp_policy(None, "auto", false, Some(PCI_VENDOR_NVIDIA)));
+        assert!(x11_glx_tfp_policy(Some("auto"), "x11", false, Some(PCI_VENDOR_NVIDIA)));
+        assert!(x11_glx_tfp_policy(Some("glx"), "auto", false, None));
+
+        // Explicit disable (MIT-SHM) or explicit DRI3 override disables GLX-TFP.
+        assert!(!x11_glx_tfp_policy(Some("0"), "auto", false, Some(PCI_VENDOR_NVIDIA)));
+        assert!(!x11_glx_tfp_policy(Some("1"), "auto", false, Some(PCI_VENDOR_NVIDIA)));
+
+        // Wayland, KMS, PipeWire, and Intel/AMD Xorg never enable GLX-TFP by default.
+        assert!(!x11_glx_tfp_policy(None, "auto", true, Some(PCI_VENDOR_NVIDIA)));
+        assert!(!x11_glx_tfp_policy(None, "kms", false, Some(PCI_VENDOR_NVIDIA)));
+        assert!(!x11_glx_tfp_policy(None, "pipewire", false, Some(PCI_VENDOR_NVIDIA)));
+        assert!(!x11_glx_tfp_policy(None, "auto", false, Some(0x8086)));
+        assert!(!x11_glx_tfp_policy(None, "auto", false, Some(0x1002)));
+        assert!(!x11_glx_tfp_policy(None, "auto", false, None));
+    }
+
+    #[test]
+    fn x11_pixmap_capture_works_on_xvfb_without_dri3() {
+        use std::process::{Child, Command, Stdio};
+        use std::time::Duration;
+
+        struct XvfbGuard {
+            child: Child,
+            display: String,
+        }
+        impl Drop for XvfbGuard {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let num = self.display.trim_start_matches(':');
+                let _ = fs::remove_file(format!("/tmp/.X{num}-lock"));
+                let _ = fs::remove_file(format!("/tmp/.X11-unix/X{num}"));
+            }
+        }
+
+        let mut xvfb = None;
+        for d in 220..240 {
+            let lock = format!("/tmp/.X{d}-lock");
+            if std::path::Path::new(&lock).exists() {
+                continue;
+            }
+            let display = format!(":{d}");
+            let Ok(child) = Command::new("Xvfb")
+                .args([&display, "-screen", "0", "320x240x24", "-nolisten", "tcp"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                // Xvfb not installed on this machine; skip gracefully.
+                return;
+            };
+            let guard = XvfbGuard {
+                child,
+                display: display.clone(),
+            };
+            let mut ready = false;
+            for _ in 0..40 {
+                if x11rb::connect(Some(&display)).is_ok() {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if ready {
+                xvfb = Some(guard);
+                break;
+            }
+        }
+        let Some(xvfb) = xvfb else {
+            return;
+        };
+
+        let (conn, screen_num) = x11rb::connect(Some(&xvfb.display)).unwrap();
+        let root = u64::from(conn.setup().roots[screen_num].root);
+        let depth = i32::from(conn.setup().roots[screen_num].root_depth);
+        let cap = Capture::new_with_mode(
+            Some(&xvfb.display),
+            root,
+            0,
+            0,
+            160,
+            120,
+            depth,
+            1,
+            CaptureMode::X11Pixmap,
+        )
+        .expect("X11Pixmap capture should succeed on Xvfb without DRI3");
+        assert_eq!(cap.mode(), CaptureMode::X11Pixmap);
+
+        let masks = crate::mirror_guard::MaskRegions::default();
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            let f = cap.frame(&masks).expect("capture X11Pixmap slot");
+            assert!(f.slot_id > 0);
+            assert!(f.lease.is_some());
+            match &f.data {
+                GpuFrameData::X11Pixmap {
+                    pixmap,
+                    depth: d,
+                    keep_alive: _,
+                } => {
+                    assert_ne!(*pixmap, 0);
+                    assert_eq!(*d, 24);
+                }
+                GpuFrameData::DrmPrime(_) => panic!("expected X11Pixmap frame"),
+            }
+            held.push(f);
+        }
+        // All 4 slots leased simultaneously -> 5th frame fails cleanly instead of overwriting.
+        assert!(cap.frame(&masks).is_err());
+        // Dropping one lease frees that slot for reuse.
+        held.pop();
+        let reused = cap.frame(&masks).expect("freed slot should be reusable");
+        assert!(matches!(reused.data, GpuFrameData::X11Pixmap { .. }));
+        drop(reused);
+        drop(held);
+        drop(cap);
     }
 }

@@ -504,11 +504,7 @@ impl KmsCapture {
                 (*video.as_mut_ptr()).buf[0] = buf;
                 (*video.as_mut_ptr()).data[0] = data;
 
-                Ok(GpuFrame {
-                    frame: video,
-                    slot_id,
-                    lease: None,
-                })
+                Ok(GpuFrame::dmabuf(video, slot_id, None))
             }
         })();
 

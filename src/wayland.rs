@@ -4109,11 +4109,7 @@ unsafe fn extract_pipewire_frame(
             (*video.as_mut_ptr()).buf[0] = av_buf;
             (*video.as_mut_ptr()).data[0] = data_ptr;
         }
-        return Ok(CapturedFrame::Gpu(GpuFrame {
-            frame: video,
-            slot_id,
-            lease: None,
-        }));
+        return Ok(CapturedFrame::Gpu(GpuFrame::dmabuf(video, slot_id, None)));
     }
 
     ensure!(
@@ -4596,11 +4592,7 @@ impl CachedFrame {
                         "ref cached PipeWire GPU frame failed"
                     );
                 }
-                Ok(CapturedFrame::Gpu(GpuFrame {
-                    frame: clone,
-                    slot_id: *slot_id,
-                    lease: None,
-                }))
+                Ok(CapturedFrame::Gpu(GpuFrame::dmabuf(clone, *slot_id, None)))
             }
         }
     }
@@ -5027,14 +5019,16 @@ impl PipeWireCapture {
         if let Some(frame) = guard.take() {
             match &frame {
                 CapturedFrame::Gpu(gpu) => {
-                    self.dma_active = true;
-                    let mut clone = Video::empty();
-                    unsafe {
-                        if ffi::av_frame_ref(clone.as_mut_ptr(), gpu.frame.as_ptr()) >= 0 {
-                            self.last_frame = Some(CachedFrame::Gpu {
-                                frame: clone,
-                                slot_id: gpu.slot_id,
-                            });
+                    if let crate::capture_gpu::GpuFrameData::DrmPrime(ref frame) = gpu.data {
+                        self.dma_active = true;
+                        let mut clone = Video::empty();
+                        unsafe {
+                            if ffi::av_frame_ref(clone.as_mut_ptr(), frame.as_ptr()) >= 0 {
+                                self.last_frame = Some(CachedFrame::Gpu {
+                                    frame: clone,
+                                    slot_id: gpu.slot_id,
+                                });
+                            }
                         }
                     }
                 }

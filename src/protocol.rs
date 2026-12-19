@@ -41,6 +41,7 @@ pub mod cap {
     pub const TOUCH: &str = "touch";
     pub const CLIPBOARD: &str = "clipboard";
     pub const MIC: &str = "mic";
+    pub const PAUSE_VIDEO: &str = "pause_video";
 }
 
 /// Capabilities advertised by this build of `iroh-view`.
@@ -65,6 +66,7 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     cap::TOUCH,
     cap::CLIPBOARD,
     cap::MIC,
+    cap::PAUSE_VIDEO,
 ];
 
 pub fn local_capabilities() -> Vec<String> {
@@ -495,6 +497,8 @@ pub enum ClientMessage {
     Clipboard { text: ClipboardText },
     /// Enable or disable opt-in viewer microphone -> host virtual microphone forwarding.
     SetMic { enabled: bool },
+    /// Pause or resume host video capture/encoding while all viewer windows are hidden/minimized.
+    SetVideoPaused { paused: bool },
     Stop,
 }
 

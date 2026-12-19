@@ -2608,6 +2608,12 @@ pub struct GlWindow {
     overlay_blocks_remote_cursor: bool,
     base_title: String,
     grabbed: bool,
+    mapped: bool,
+    obscured: bool,
+    wm_hidden: bool,
+    last_visible: bool,
+    atom_wm_state: u64,
+    atom_wm_hidden: u64,
     pub width: u32,
     pub height: u32,
 }
@@ -2643,6 +2649,8 @@ impl GlWindow {
             match egl.attach(window) {
                 Ok(gl) => {
                     let xi2_touch = Xi2TouchState::open(&display, window);
+                    let atom_wm_state = display.atom("_NET_WM_STATE");
+                    let atom_wm_hidden = display.atom("_NET_WM_STATE_HIDDEN");
                     (display.x.XMapWindow)(display.raw, window);
                     (display.x.XFlush)(display.raw);
                     Ok(Self {
@@ -2661,6 +2669,12 @@ impl GlWindow {
                         overlay_blocks_remote_cursor: false,
                         base_title: title.to_owned(),
                         grabbed: false,
+                        mapped: true,
+                        obscured: false,
+                        wm_hidden: false,
+                        last_visible: true,
+                        atom_wm_state,
+                        atom_wm_hidden,
                         width,
                         height,
                     })
@@ -2693,6 +2707,8 @@ impl GlWindow {
             attr.colormap = colormap;
             attr.event_mask = xlib::ExposureMask
                 | xlib::StructureNotifyMask
+                | xlib::VisibilityChangeMask
+                | xlib::PropertyChangeMask
                 | xlib::KeyPressMask
                 | xlib::KeyReleaseMask
                 | xlib::ButtonPressMask
@@ -2758,6 +2774,8 @@ impl GlWindow {
             attr.colormap = colormap;
             attr.event_mask = xlib::ExposureMask
                 | xlib::StructureNotifyMask
+                | xlib::VisibilityChangeMask
+                | xlib::PropertyChangeMask
                 | xlib::KeyPressMask
                 | xlib::KeyReleaseMask
                 | xlib::ButtonPressMask
@@ -2809,6 +2827,8 @@ impl GlWindow {
             let xi2_touch = Xi2TouchState::open(&display, window);
             (display.x.XMapWindow)(display.raw, window);
             (display.x.XFlush)(display.raw);
+            let atom_wm_state = display.atom("_NET_WM_STATE");
+            let atom_wm_hidden = display.atom("_NET_WM_STATE_HIDDEN");
             Ok(Self {
                 display,
                 gl,
@@ -2825,6 +2845,12 @@ impl GlWindow {
                 overlay_blocks_remote_cursor: false,
                 base_title: title.to_owned(),
                 grabbed: false,
+                mapped: true,
+                obscured: false,
+                wm_hidden: false,
+                last_visible: true,
+                atom_wm_state,
+                atom_wm_hidden,
                 width,
                 height,
             })
@@ -2984,6 +3010,16 @@ impl GlWindow {
     pub fn has_pending_events(&self) -> bool {
         unsafe { (self.display.x.XPending)(self.display.raw) > 0 }
     }
+    fn push_visibility_if_changed(
+        &mut self,
+        out: &mut Vec<crate::wayland_viewer::WindowEvent>,
+    ) {
+        let visible = self.mapped && !self.obscured && !self.wm_hidden;
+        if visible != self.last_visible {
+            self.last_visible = visible;
+            out.push(crate::wayland_viewer::WindowEvent::Visibility(visible));
+        }
+    }
     pub fn window_events(&mut self) -> Vec<crate::wayland_viewer::WindowEvent> {
         use crate::wayland_viewer::WindowEvent;
         let raw_events = self.events();
@@ -2993,9 +3029,42 @@ impl GlWindow {
             let ev = unsafe {
                 match kind {
                     xlib::ClientMessage => Some(WindowEvent::Close),
-                    xlib::Expose => Some(WindowEvent::Expose),
+                    xlib::Expose => {
+                        self.mapped = true;
+                        self.obscured = false;
+                        self.push_visibility_if_changed(&mut out);
+                        Some(WindowEvent::Expose)
+                    }
+                    xlib::MapNotify => {
+                        self.mapped = true;
+                        self.obscured = false;
+                        self.push_visibility_if_changed(&mut out);
+                        Some(WindowEvent::Expose)
+                    }
                     xlib::ConfigureNotify => Some(WindowEvent::Configure),
-                    xlib::UnmapNotify => Some(WindowEvent::Unmap),
+                    xlib::UnmapNotify => {
+                        self.mapped = false;
+                        self.push_visibility_if_changed(&mut out);
+                        Some(WindowEvent::Unmap)
+                    }
+                    xlib::VisibilityNotify => {
+                        self.obscured = e.visibility.state == xlib::VisibilityFullyObscured;
+                        self.push_visibility_if_changed(&mut out);
+                        None
+                    }
+                    xlib::PropertyNotify => {
+                        if self.atom_wm_state != 0
+                            && self.atom_wm_hidden != 0
+                            && e.property.atom == self.atom_wm_state
+                        {
+                            self.wm_hidden = self
+                                .display
+                                .longs(self.window, "_NET_WM_STATE")
+                                .contains(&self.atom_wm_hidden);
+                            self.push_visibility_if_changed(&mut out);
+                        }
+                        None
+                    }
                     xlib::FocusIn => Some(WindowEvent::FocusIn),
                     xlib::FocusOut => Some(WindowEvent::FocusOut {
                         synthetic_grab: e.focus_change.mode == xlib::NotifyUngrab

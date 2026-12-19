@@ -36,6 +36,10 @@ use x11_dl::xlib;
 const RING_SLOTS: usize = 3;
 const POST_CONNECT_CHEATSHEET_DURATION: Duration = Duration::from_millis(1200);
 const TOAST_DURATION: Duration = Duration::from_millis(1500);
+/// Short debounce before pausing host video capture when all viewer windows become hidden/minimized
+/// so brief WM reparenting or Alt+Tab flickers never cause unnecessary pause/resume keyframe bursts.
+const VIDEO_PAUSE_DEBOUNCE: Duration = Duration::from_millis(200);
+const MAX_CHEATSHEET_QUERY_LEN: usize = 48;
 
 pub struct ViewerOptions {
     pub separate: bool,
@@ -53,7 +57,7 @@ pub struct ViewerOptions {
 enum ModalOverlay {
     None,
     Switcher { selected: usize },
-    Cheatsheet,
+    Cheatsheet { query: String, selected: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +77,8 @@ enum OverlaySpec {
     Cheatsheet {
         config: HotkeyConfig,
         hold_mode: bool,
+        query: String,
+        selected: usize,
     },
     Card {
         card: crate::overlay::StatusCard,
@@ -611,6 +617,7 @@ struct Canvas {
     overlay_opaque: bool,
     scale_override: Option<f32>,
     dpi_scale: f32,
+    visible: bool,
     dirty: bool,
     sw_nv12: SwNv12Converter,
 }
@@ -783,6 +790,7 @@ void main() {
                 overlay_opaque: false,
                 scale_override,
                 dpi_scale,
+                visible: true,
                 dirty: true,
                 sw_nv12: SwNv12Converter::default(),
             })
@@ -1460,17 +1468,22 @@ void main() {
                             pressed,
                             self.dpi_scale,
                         ),
-                        OverlaySpec::Cheatsheet { config, hold_mode } => {
-                            crate::overlay::render_cheatsheet_rgba(
-                                ow,
-                                oh,
-                                config,
-                                *hold_mode,
-                                hovered,
-                                pressed,
-                                self.dpi_scale,
-                            )
-                        }
+                        OverlaySpec::Cheatsheet {
+                            config,
+                            hold_mode,
+                            query,
+                            selected,
+                        } => crate::overlay::render_cheatsheet_rgba(
+                            ow,
+                            oh,
+                            config,
+                            *hold_mode,
+                            query,
+                            *selected,
+                            hovered,
+                            pressed,
+                            self.dpi_scale,
+                        ),
                         OverlaySpec::Card { card, transparent } => {
                             crate::overlay::render_card_rgba_interactive(
                                 ow,
@@ -1928,6 +1941,7 @@ fn decode_worker(
     export_vaapi_flag: Arc<AtomicBool>,
     commands: mpsc::Sender<ClientMessage>,
     wake: Arc<WakeFd>,
+    paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
     let mut tracks: HashMap<u64, DecodeTrack> = HashMap::new();
@@ -1948,10 +1962,18 @@ fn decode_worker(
                 source_codecs.insert(source, codec);
                 if tracks.get(&source).is_some_and(|t| t.codec != codec) {
                     tracks.remove(&source);
-                    let _ = commands.try_send(ClientMessage::Keyframe(source));
+                    if !paused.load(Ordering::Acquire) {
+                        let _ = commands.try_send(ClientMessage::Keyframe(source));
+                    }
                 }
             }
             DecodeEvent::Loss(source) => {
+                if paused.load(Ordering::Acquire) {
+                    if let Some(track) = tracks.get_mut(&source) {
+                        track.waiting = true;
+                    }
+                    continue;
+                }
                 if let Some(track) = tracks.get_mut(&source) {
                     track.waiting = true;
                     if track.last_request.elapsed() >= idr_cooldown(track.consecutive_idr_requests)
@@ -1966,6 +1988,14 @@ fn decode_worker(
                 }
             }
             DecodeEvent::Frame(frame) => {
+                if paused.load(Ordering::Acquire) {
+                    if let Some(track) = tracks.get_mut(&frame.source) {
+                        track.waiting = true;
+                        track.sequence = frame.sequence;
+                    }
+                    let _ = recycle_tx.try_send(frame.data);
+                    continue;
+                }
                 if !active_sources.contains(&frame.source) {
                     let _ = recycle_tx.try_send(frame.data);
                     continue;
@@ -2104,8 +2134,10 @@ pub async fn run(
     let touch_supported = peer.capabilities.has(cap::TOUCH);
     let clipboard_supported = peer.capabilities.has(cap::CLIPBOARD);
     let mic_supported = peer.capabilities.has(cap::MIC);
+    let pause_video_supported = peer.capabilities.has(cap::PAUSE_VIDEO);
     let clipboard_gate = Arc::new(ClipboardSendGate::new());
     let mic_gate = Arc::new(audio::MicSendGate::new());
+    let decode_paused = Arc::new(AtomicBool::new(false));
     write_message(&mut peer.send, &ClientMessage::Subscribe(request.clone())).await?;
     let wake = Arc::new(WakeFd::new()?);
     let stop = Arc::new(AtomicBool::new(false));
@@ -2135,6 +2167,7 @@ pub async fn run(
         let export_flag = export_vaapi_flag.clone();
         let commands = command_tx.clone();
         let wake = wake.clone();
+        let paused = decode_paused.clone();
         let stop = stop.clone();
         let recycle = recycle_tx.clone();
         std::thread::Builder::new()
@@ -2148,6 +2181,7 @@ pub async fn run(
                     export_flag,
                     commands,
                     wake,
+                    paused,
                     stop,
                 )
             })?
@@ -2347,6 +2381,7 @@ pub async fn run(
             clipboard_gate,
             mic_tx,
             mic_gate,
+            decode_paused,
             wake,
             &request,
             separate,
@@ -2360,6 +2395,7 @@ pub async fn run(
             touch_supported,
             clipboard_supported,
             mic_supported,
+            pause_video_supported,
         )
     });
 
@@ -2484,6 +2520,7 @@ fn ui(
     clipboard_gate: Arc<ClipboardSendGate>,
     mic_tx: mpsc::Sender<MediaFrame>,
     mic_gate: Arc<audio::MicSendGate>,
+    decode_paused: Arc<AtomicBool>,
     wake: Arc<WakeFd>,
     request: &StreamRequest,
     separate: bool,
@@ -2497,6 +2534,7 @@ fn ui(
     touch_supported: bool,
     clipboard_supported: bool,
     mic_supported: bool,
+    pause_video_supported: bool,
 ) -> Result<Stats> {
     let mut stats = Stats {
         decoder: "FFmpeg H264 software; NV12 upload".into(),
@@ -2602,6 +2640,8 @@ fn ui(
     let mut host_status = StreamStatus::Active;
     let mut last_auto_wake: Option<Instant> = None;
     let mut last_stalled_secs: Option<u64> = None;
+    let mut invisible_since: Option<Instant> = None;
+    let mut video_paused = false;
     let mut upload_time = crate::metrics::Samples::default();
     let mut present_time = crate::metrics::Samples::default();
     let mut focused = None;
@@ -2905,10 +2945,11 @@ fn ui(
             }
         }
 
-        let mut pending_actions: Vec<CardAction> = Vec::new();
+        let mut pending_actions: std::collections::VecDeque<CardAction> =
+            std::collections::VecDeque::new();
         if pending_initial_mic {
             pending_initial_mic = false;
-            pending_actions.push(CardAction::ToggleMic);
+            pending_actions.push_back(CardAction::ToggleMic);
         }
         for (&canvas_id, canvas) in canvases.iter_mut() {
             let events = canvas.window.events();
@@ -2980,6 +3021,21 @@ fn ui(
                     }
                     canvas.dirty = true;
                 }
+                if let WindowEvent::Visibility(visible) = event {
+                    canvas.visible = visible;
+                    if visible {
+                        canvas.dirty = true;
+                    } else if grab_canvas == Some(canvas_id) {
+                        canvas.window.ungrab_input();
+                        grab_canvas = None;
+                        grab_desired = false;
+                        hotkey_state.reset();
+                        if input_active {
+                            let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
+                        }
+                    }
+                    continue;
+                }
                 if matches!(event, WindowEvent::Unmap) && grab_canvas == Some(canvas_id) {
                     canvas.window.ungrab_input();
                     grab_canvas = None;
@@ -2998,47 +3054,138 @@ fn ui(
                 // 2a. Interactive overlay pointer events (status buttons, switcher tiles, cheatsheet).
                 let (consumed, action) = canvas.handle_overlay_pointer(&event);
                 if let Some(action) = action {
-                    pending_actions.push(action);
+                    pending_actions.push_back(action);
                 }
                 if consumed {
                     continue;
                 }
 
-                // 2b. Modal overlay keyboard navigation (Esc, 1-9, 0, arrows, Enter, etc.).
+                // 2b. Modal overlay keyboard navigation (cheatsheet live filter, switcher arrows, Esc, Enter).
                 if !matches!(modal, ModalOverlay::None)
                     && let WindowEvent::Key {
                         keysym,
+                        keycode,
                         state,
                         down,
                         ..
                     } = event
                 {
+                    if let ModalOverlay::Cheatsheet { query, selected } = &mut modal {
+                        // Allow global chord hotkeys (e.g. Ctrl+Alt+Shift+H or Ctrl+Alt+Shift+/)
+                        // to toggle the cheatsheet closed cleanly.
+                        let (hk_consumed, hk_action) =
+                            hotkey_state.handle_key(keysym, keycode, state, down);
+                        if let Some(hk) = hk_action {
+                            pending_actions.push_back(CardAction::RunHotkey(hk));
+                            continue;
+                        }
+                        if hk_consumed {
+                            continue;
+                        }
+                        if down {
+                            let ctrl = (state & xlib::ControlMask) != 0;
+                            let alt = (state & xlib::Mod1Mask) != 0;
+                            let super_key = (state & xlib::Mod4Mask) != 0;
+                            let filtered = hotkey_state.config.filtered_cheatsheet_entries(query);
+                            match keysym {
+                                0xff1b => {
+                                    // Esc clears active filter first; second Esc closes cheatsheet.
+                                    if !query.is_empty() {
+                                        query.clear();
+                                        *selected = 0;
+                                        canvas.dirty = true;
+                                    } else {
+                                        pending_actions.push_back(CardAction::CloseOverlay);
+                                    }
+                                }
+                                0xff08 => {
+                                    // BackSpace
+                                    if query.pop().is_some() {
+                                        *selected = 0;
+                                        canvas.dirty = true;
+                                    }
+                                }
+                                0x75 | 0x55 | 0x77 | 0x57 if ctrl && !alt && !super_key => {
+                                    // Ctrl+U / Ctrl+W clears search filter.
+                                    if !query.is_empty() {
+                                        query.clear();
+                                        *selected = 0;
+                                        canvas.dirty = true;
+                                    }
+                                }
+                                0xff52 | 0xfe20 => {
+                                    // Up / Shift+Tab
+                                    if !filtered.is_empty() {
+                                        let len = filtered.len();
+                                        *selected = (*selected % len + len - 1) % len;
+                                        canvas.dirty = true;
+                                    }
+                                }
+                                0xff54 | 0xff09 => {
+                                    // Down / Tab (Shift+Tab moves up)
+                                    if !filtered.is_empty() {
+                                        let len = filtered.len();
+                                        let back =
+                                            keysym == 0xff09 && (state & xlib::ShiftMask) != 0;
+                                        *selected = if back {
+                                            (*selected % len + len - 1) % len
+                                        } else {
+                                            (*selected + 1) % len
+                                        };
+                                        canvas.dirty = true;
+                                    }
+                                }
+                                0xff0d | 0xff8d => {
+                                    // Enter runs the highlighted matching shortcut, or closes if none.
+                                    if let Some(entry) =
+                                        filtered.get((*selected).min(filtered.len().saturating_sub(1)))
+                                    {
+                                        if let Some(hk) = entry.action {
+                                            pending_actions.push_back(CardAction::RunHotkey(hk));
+                                        } else {
+                                            pending_actions.push_back(CardAction::CloseOverlay);
+                                        }
+                                    }
+                                }
+                                0x20..=0x7e if !ctrl && !alt && !super_key => {
+                                    if query.chars().count() < MAX_CHEATSHEET_QUERY_LEN {
+                                        let ch = (keysym as u8 as char).to_ascii_lowercase();
+                                        query.push(ch);
+                                        *selected = 0;
+                                        canvas.dirty = true;
+                                    }
+                                }
+                                _ => (),
+                            }
+                        }
+                        continue;
+                    }
                     if down {
                         let total_slots = monitors.len() + 1 + apps.len();
                         match keysym {
-                            0xff1b => pending_actions.push(CardAction::CloseOverlay), // Escape
+                            0xff1b => pending_actions.push_back(CardAction::CloseOverlay), // Escape
                             0xff0d | 0xff8d => {
                                 // Return / KP_Enter
                                 if let ModalOverlay::Switcher { selected } = modal {
                                     if let Some(m) = monitors.get(selected) {
-                                        pending_actions.push(CardAction::SwitchSelection(
+                                        pending_actions.push_back(CardAction::SwitchSelection(
                                             Selection::Screen(m.title.clone()),
                                         ));
                                     } else if selected == monitors.len() {
                                         pending_actions
-                                            .push(CardAction::SwitchSelection(Selection::Layout));
+                                            .push_back(CardAction::SwitchSelection(Selection::Layout));
                                     } else if let Some(app) =
                                         apps.get(selected.saturating_sub(monitors.len() + 1))
                                     {
-                                        pending_actions.push(CardAction::SwitchSelection(
+                                        pending_actions.push_back(CardAction::SwitchSelection(
                                             Selection::App(app.clone()),
                                         ));
                                     } else {
                                         pending_actions
-                                            .push(CardAction::SwitchSelection(Selection::Layout));
+                                            .push_back(CardAction::SwitchSelection(Selection::Layout));
                                     }
                                 } else {
-                                    pending_actions.push(CardAction::CloseOverlay);
+                                    pending_actions.push_back(CardAction::CloseOverlay);
                                 }
                             }
                             0xff51 | 0xff52 | 0xfe20 => {
@@ -3075,7 +3222,7 @@ fn ui(
                                         &active_selection,
                                         &mut toast,
                                     ) {
-                                        pending_actions.push(ca);
+                                        pending_actions.push_back(ca);
                                     }
                                 }
                             }
@@ -3099,7 +3246,7 @@ fn ui(
                         if let Some(ca) =
                             hotkey_to_card_action(hk, &monitors, &active_selection, &mut toast)
                         {
-                            pending_actions.push(ca);
+                            pending_actions.push_back(ca);
                         } else {
                             canvas.dirty = true;
                         }
@@ -3129,7 +3276,7 @@ fn ui(
                                 && ry < m.y + m.height as i32
                         })
                     {
-                        pending_actions.push(CardAction::SwitchSelection(Selection::Screen(
+                        pending_actions.push_back(CardAction::SwitchSelection(Selection::Screen(
                             m.title.clone(),
                         )));
                         continue;
@@ -3368,11 +3515,22 @@ fn ui(
         }
 
         // Apply any viewer/hotkey actions triggered in this event batch.
-        for action in pending_actions {
+        while let Some(action) = pending_actions.pop_front() {
             match action {
                 CardAction::CloseViewer => break 'ui,
                 CardAction::CloseOverlay => {
                     modal = ModalOverlay::None;
+                }
+                CardAction::RunHotkey(hk) => {
+                    modal = ModalOverlay::None;
+                    if let Some(ca) =
+                        hotkey_to_card_action(hk, &monitors, &active_selection, &mut toast)
+                    {
+                        // Running ToggleCheatsheet from inside the cheatsheet should just close it.
+                        if !matches!(ca, CardAction::ToggleCheatsheet) {
+                            pending_actions.push_back(ca);
+                        }
+                    }
                 }
                 CardAction::Host(host_action) => {
                     let _ = commands.try_send(ClientMessage::Action(host_action));
@@ -3478,13 +3636,16 @@ fn ui(
                     }
                 }
                 CardAction::ToggleCheatsheet => {
-                    if matches!(modal, ModalOverlay::Cheatsheet) {
+                    if matches!(modal, ModalOverlay::Cheatsheet { .. }) {
                         modal = ModalOverlay::None;
                     } else {
                         if input_active {
                             let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
                         }
-                        modal = ModalOverlay::Cheatsheet;
+                        modal = ModalOverlay::Cheatsheet {
+                            query: String::new(),
+                            selected: 0,
+                        };
                     }
                 }
                 CardAction::ToggleFullscreen => {
@@ -3798,6 +3959,42 @@ fn ui(
             }
         }
 
+        // 2e. Pause video decoding/rendering and host capture when all viewer windows are hidden,
+        // minimized, on another workspace, or fully obscured; resume immediately on visibility.
+        let any_visible = drm_presenter.is_some()
+            || canvases.is_empty()
+            || canvases.values().any(|c| c.visible);
+        if !any_visible {
+            let since = *invisible_since.get_or_insert_with(Instant::now);
+            if !video_paused && since.elapsed() >= VIDEO_PAUSE_DEBOUNCE {
+                video_paused = true;
+                decode_paused.store(true, Ordering::Release);
+                if pause_video_supported {
+                    let _ = commands.try_send(ClientMessage::SetVideoPaused { paused: true });
+                }
+            }
+        } else {
+            invisible_since = None;
+            if video_paused {
+                video_paused = false;
+                decode_paused.store(false, Ordering::Release);
+                last_frame = Instant::now();
+                last_stalled_secs = None;
+                if pause_video_supported {
+                    let _ = commands.try_send(ClientMessage::SetVideoPaused { paused: false });
+                } else {
+                    for s in &sources {
+                        let _ = commands.try_send(ClientMessage::Keyframe(s.id));
+                    }
+                }
+                for canvas in canvases.values_mut() {
+                    if canvas.visible {
+                        canvas.dirty = true;
+                    }
+                }
+            }
+        }
+
         // 3. Pull the latest decoded frame(s) from the decoder mailbox and bind into the 3-slot ring.
         let ready: Vec<(u64, DecodedEntry)> = {
             let mut s = decode_shared.lock().unwrap();
@@ -3841,6 +4038,9 @@ fn ui(
             }
             let canvas_id = if separate { source_id } else { 0 };
             if let Some(canvas) = canvases.get_mut(&canvas_id) {
+                if !canvas.visible || video_paused {
+                    continue;
+                }
                 let upload_start = Instant::now();
                 let need_current = current_gl_canvas != Some(canvas_id);
                 let uploaded = canvas.upload(
@@ -3867,7 +4067,7 @@ fn ui(
         }
 
         // 4. Refresh timed overlays (hold-cheatsheet, post-first-frame banner, toasts, stall) and present.
-        if sources.is_empty() || !matches!(host_status, StreamStatus::Active) {
+        if video_paused || sources.is_empty() || !matches!(host_status, StreamStatus::Active) {
             last_frame = Instant::now();
         }
         let hold_cheatsheet_active = hotkey_state.hold_cheatsheet_active();
@@ -3895,7 +4095,8 @@ fn ui(
                 canvas.dirty = true;
             }
         }
-        let stalled_secs = if !sources.is_empty()
+        let stalled_secs = if !video_paused
+            && !sources.is_empty()
             && matches!(host_status, StreamStatus::Active)
             && last_frame.elapsed() >= Duration::from_secs(2)
         {
@@ -3913,15 +4114,17 @@ fn ui(
             Some(OverlaySpec::Cheatsheet {
                 config: hotkey_state.config.clone(),
                 hold_mode: true,
+                query: String::new(),
+                selected: 0,
             })
         } else {
-            match modal {
+            match &modal {
                 ModalOverlay::None => None,
                 ModalOverlay::Switcher { selected } => Some(OverlaySpec::Switcher {
                     monitors: monitors.clone(),
                     apps: apps.clone(),
                     active_selection: active_selection.clone(),
-                    selected_idx: selected,
+                    selected_idx: *selected,
                     fullscreen,
                     input_grabbed: grab_canvas.is_some(),
                     clipboard_direction: clipboard.direction(),
@@ -3929,9 +4132,11 @@ fn ui(
                     mic_live: mic_capture.is_some(),
                     mic_can_send,
                 }),
-                ModalOverlay::Cheatsheet => Some(OverlaySpec::Cheatsheet {
+                ModalOverlay::Cheatsheet { query, selected } => Some(OverlaySpec::Cheatsheet {
                     config: hotkey_state.config.clone(),
                     hold_mode: false,
+                    query: query.clone(),
+                    selected: *selected,
                 }),
             }
         };
@@ -3977,6 +4182,9 @@ fn ui(
             None
         };
         for (&cid, canvas) in canvases.iter_mut() {
+            if !canvas.visible || video_paused {
+                continue;
+            }
             canvas.set_cursor_mode(input_active, request.local_isolated_input);
             if canvas.dirty {
                 let present_start = Instant::now();
@@ -3996,7 +4204,8 @@ fn ui(
         }
 
         ensure!(
-            last_frame.elapsed() < Duration::from_secs(30)
+            video_paused
+                || last_frame.elapsed() < Duration::from_secs(30)
                 || sources.is_empty()
                 || !matches!(host_status, StreamStatus::Active),
             "no video received for 30 seconds"
@@ -4027,7 +4236,12 @@ fn ui(
         {
             timeout = timeout.min(POST_CONNECT_CHEATSHEET_DURATION.saturating_sub(first.elapsed()));
         }
-        if !sources.is_empty() && matches!(host_status, StreamStatus::Active) {
+        if !video_paused
+            && let Some(since) = invisible_since
+        {
+            timeout = timeout.min(VIDEO_PAUSE_DEBOUNCE.saturating_sub(since.elapsed()));
+        }
+        if !video_paused && !sources.is_empty() && matches!(host_status, StreamStatus::Active) {
             let since_frame = last_frame.elapsed();
             if since_frame < Duration::from_secs(2) {
                 timeout = timeout.min(Duration::from_secs(2) - since_frame);
@@ -4614,5 +4828,55 @@ mod tests {
             drop(tx);
             writer_task.await.unwrap();
         });
+    }
+
+    #[test]
+    fn decode_worker_skips_decoding_and_recycles_buffers_while_paused() {
+        let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeEvent>(8);
+        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<ClientMessage>(8);
+        let shared = Arc::new(Mutex::new(DecodeShared::default()));
+        let pref = Arc::new(AtomicU8::new(encode_pref(DecodePreference::Software)));
+        let export_flag = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(WakeFd::new().unwrap());
+        let paused = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let shared_w = shared.clone();
+        let stop_w = stop.clone();
+        let handle = std::thread::spawn(move || {
+            decode_worker(
+                decode_rx,
+                recycle_tx,
+                shared_w,
+                pref,
+                export_flag,
+                cmd_tx,
+                wake,
+                paused,
+                stop_w,
+            );
+        });
+
+        decode_tx.send(DecodeEvent::Sources(vec![1])).unwrap();
+        decode_tx
+            .send(DecodeEvent::Frame(MediaFrame {
+                source: 1,
+                sequence: 1,
+                key: true,
+                data: vec![0xaa; 64],
+            }))
+            .unwrap();
+        decode_tx.send(DecodeEvent::Loss(1)).unwrap();
+        drop(decode_tx);
+        handle.join().unwrap();
+
+        let recycled = recycle_rx.try_recv().expect("frame buffer must be recycled while paused");
+        assert_eq!(recycled.len(), 64);
+        assert_eq!(shared.lock().unwrap().decoded_frames, 0);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "paused decoder must not send keyframe recovery requests"
+        );
     }
 }

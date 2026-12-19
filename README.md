@@ -82,8 +82,10 @@ Live display switching and viewer hotkeys work over the existing Iroh connection
 - `Ctrl+Alt+Shift+V` (`<Esc>+V`) — one-shot send of local clipboard text to the remote machine (continuous local → remote sync stays off)
 - `Ctrl+Alt+Shift+C` (`<Esc>+C`) — toggle per-session two-way (`local ↔ remote`) clipboard sync (always starts off on every new session and is never saved to config)
 - `Ctrl+Alt+Shift+U` (`<Esc>+U`) — toggle per-session viewer microphone → remote virtual microphone forwarding (always starts off by default and is never saved to config; pass `--mic` on the CLI to start live for a single session)
-- `Ctrl+Alt+Shift+H` (hold `<Esc>`) — toggle the hotkey cheatsheet overlay (also shown while connecting and for ~1 s after the first remote frame)
+- `Ctrl+Alt+Shift+H` / `/` (hold `<Esc>`) — toggle the searchable hotkey cheatsheet overlay (type to filter by action or key, `Up`/`Down` + `Enter` or click to run, `Esc` clears filter or closes; also shown briefly while connecting and for ~1 s after the first remote frame)
 - `Ctrl+Alt+Shift+Q` (`<Esc>+Q`) — quit viewer
+
+When all viewer windows are minimized, switched to another workspace, fully obscured (X11 `UnmapNotify`/`VisibilityFullyObscured`/`_NET_WM_STATE_HIDDEN`), or suspended by the Wayland compositor (`xdg_toplevel::suspended`), `iroh-view` automatically pauses video decoding/rendering and notifies the host (`SetVideoPaused`) after a 200 ms debounce so host capture, GPU/CPU encoding, and video network traffic drop to idle while audio continues unaffected; restoring visibility resumes immediately with a fresh keyframe.
 
 ## Clipboard sync
 

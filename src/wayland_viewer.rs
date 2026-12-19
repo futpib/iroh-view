@@ -15,6 +15,9 @@ pub enum WindowEvent {
     Expose,
     Configure,
     Unmap,
+    /// Emitted when window visibility changes (e.g. minimized, switched workspace, fully obscured,
+    /// or Wayland `xdg_toplevel::suspended`).
+    Visibility(bool),
     FocusIn,
     FocusOut { synthetic_grab: bool },
     Enter,
@@ -45,6 +48,15 @@ const MOD_SHIFT: u32 = 1 << 0;
 const MOD_CTRL: u32 = 1 << 2;
 const MOD_ALT: u32 = 1 << 3;
 const MOD_SUPER: u32 = 1 << 6;
+
+#[repr(C)]
+struct WlArray {
+    size: usize,
+    alloc: usize,
+    data: *mut c_void,
+}
+
+const XDG_TOPLEVEL_STATE_SUSPENDED: u32 = 9;
 
 #[repr(C)]
 struct WlMessage {
@@ -916,6 +928,7 @@ struct WlInner {
     egl_window: *mut c_void,
 
     configured: bool,
+    suspended: bool,
     logical_width: u32,
     logical_height: u32,
     saved_windowed_w: u32,
@@ -1138,7 +1151,7 @@ unsafe extern "C" fn on_registry_global(
             st.shm = bind(lib.shm_iface, version.min(1));
         }
         "xdg_wm_base" if st.wm_base.is_null() => {
-            let p = bind(&XDG_WM_BASE_INTERFACE, version.min(5));
+            let p = bind(&XDG_WM_BASE_INTERFACE, version.min(6));
             if !p.is_null() {
                 unsafe {
                     (lib.proxy_add_listener)(
@@ -1306,7 +1319,7 @@ unsafe extern "C" fn on_xdg_toplevel_configure(
     _: *mut c_void,
     width: i32,
     height: i32,
-    _states: *mut c_void,
+    states: *mut c_void,
 ) {
     let st = unsafe { &mut *(data as *mut WlInner) };
     if width > 0 && height > 0 {
@@ -1317,6 +1330,19 @@ unsafe extern "C" fn on_xdg_toplevel_configure(
         st.pending_logical_w = 0;
         st.pending_logical_h = 0;
         st.pending_size_zero = true;
+    }
+    let mut suspended = false;
+    if !states.is_null() {
+        let arr = unsafe { &*(states as *const WlArray) };
+        if !arr.data.is_null() && arr.size >= std::mem::size_of::<u32>() {
+            let count = arr.size / std::mem::size_of::<u32>();
+            let slice = unsafe { std::slice::from_raw_parts(arr.data as *const u32, count) };
+            suspended = slice.contains(&XDG_TOPLEVEL_STATE_SUSPENDED);
+        }
+    }
+    if st.suspended != suspended {
+        st.suspended = suspended;
+        st.events.push(WindowEvent::Visibility(!suspended));
     }
 }
 
@@ -1913,6 +1939,7 @@ impl WaylandWindow {
             shortcuts_inhibitor: ptr::null_mut(),
             egl_window: ptr::null_mut(),
             configured: false,
+            suspended: false,
             logical_width: width.max(64),
             logical_height: height.max(64),
             saved_windowed_w: width.max(64),

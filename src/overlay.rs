@@ -6,7 +6,7 @@
 
 use crate::{
     clipboard::ClipboardDirection,
-    hotkeys::HotkeyConfig,
+    hotkeys::{HotkeyAction, HotkeyConfig},
     protocol::{HostAction, Selection, Source, StreamStatus},
 };
 
@@ -51,6 +51,7 @@ pub enum CardAction {
     ToggleClipboardSend,
     SendClipboardOnce,
     ToggleMic,
+    RunHotkey(HotkeyAction),
     ToggleSwitcher,
     ToggleCheatsheet,
     CloseOverlay,
@@ -1011,13 +1012,16 @@ pub fn render_corner_badge_rgba(
 }
 
 /// Render the full interactive DPI-aware Hotkey Cheatsheet modal over a dimmed translucent
-/// backdrop, returning `(rgba, interactive_button_hits)`.
+/// backdrop, with live search/filtering when opened as a modal (`!hold_mode`), returning
+/// `(rgba, interactive_button_hits)`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_cheatsheet_rgba(
     width: u32,
     height: u32,
     config: &HotkeyConfig,
     hold_mode: bool,
+    query: &str,
+    selected: usize,
     hovered: Option<usize>,
     pressed: Option<usize>,
     dpi_scale: f32,
@@ -1031,37 +1035,52 @@ pub fn render_cheatsheet_rgba(
     }
 
     let scale = effective_card_scale(width, height, dpi_scale);
-    let fit_limit = ((cw as f32 / 660.0).min(ch as f32 / 440.0)).max(0.5);
+    let fit_limit = ((cw as f32 / 660.0).min(ch as f32 / 480.0)).max(0.5);
     let s = scale.min(fit_limit).clamp(1.0, 3.0);
     let px = |base: f32| -> i32 { (base * s).round().max(1.0) as i32 };
     let title_scale = (1.5 * s).round().clamp(1.0, 4.0) as i32;
     let text_scale = s.round().clamp(1.0, 3.0) as i32;
 
-    let rows = config.cheatsheet_rows();
+    let all_rows = config.cheatsheet_entries();
+    let filtered_rows = if hold_mode {
+        all_rows.clone()
+    } else {
+        config.filtered_cheatsheet_entries(query)
+    };
     let pad_x = px(26.0);
     let row_h = 8 * text_scale + px(10.0);
     let border_t = px(2.0);
     let accent_h = px(4.0);
     let accent = Accent::Blue.rgba();
 
-    let max_left = rows
+    let max_left = all_rows
         .iter()
-        .map(|(a, _)| text_width(a, text_scale))
+        .map(|e| text_width(&e.label, text_scale))
         .max()
         .unwrap_or(px(140.0));
-    let max_right = rows
+    let max_right = all_rows
         .iter()
-        .map(|(_, k)| text_width(k, text_scale))
+        .map(|e| text_width(&e.shortcut, text_scale))
         .max()
         .unwrap_or(px(180.0));
     let col_gap = px(28.0);
-    let max_panel_w = (cw - px(32.0)).clamp(200.min(cw - 8), px(740.0));
-    let panel_w = (max_left + col_gap + max_right + pad_x * 2).clamp(px(360.0).min(max_panel_w), max_panel_w);
+    let max_panel_w = (cw - px(32.0)).clamp(200.min(cw - 8), px(760.0));
+    let panel_w =
+        (max_left + col_gap + max_right + pad_x * 2).clamp(px(380.0).min(max_panel_w), max_panel_w);
 
+    let show_search = !hold_mode && ch >= px(200.0);
+    let search_h = if show_search {
+        8 * text_scale + px(14.0)
+    } else {
+        0
+    };
     let btn_h = 8 * text_scale + px(14.0);
-    let show_buttons = !hold_mode && ch >= px(220.0);
+    let show_buttons = !hold_mode && ch >= px(240.0);
     let mut panel_h = px(22.0) + 8 * title_scale + px(8.0) + 8 * text_scale + px(16.0);
-    panel_h += rows.len() as i32 * row_h + px(10.0);
+    if show_search {
+        panel_h += search_h + px(10.0);
+    }
+    panel_h += all_rows.len() as i32 * row_h + px(10.0);
     if show_buttons {
         panel_h += btn_h + px(18.0);
     } else {
@@ -1107,40 +1126,141 @@ pub fn render_cheatsheet_rgba(
     let sub = if hold_mode {
         "Release escape key to hide  |  Press key while held to trigger"
     } else {
-        "Press Esc to close  |  Configure with --hotkey-style / --escape-key"
+        "Type to filter  |  Up/Down + Enter to run  |  Esc clears or closes"
     };
     draw_text(&mut canvas, panel_x + pad_x, y, sub, text_scale, TEXT_MUTED);
     y += 8 * text_scale + px(10.0);
-    canvas.fill_rect(panel_x + pad_x, y, panel_w - pad_x * 2, px(1.0), CARD_BORDER);
-    y += px(10.0);
+
+    if show_search {
+        let box_x = panel_x + pad_x - px(4.0);
+        let box_w = panel_w - pad_x * 2 + px(8.0);
+        let box_border = if query.is_empty() {
+            CARD_BORDER
+        } else {
+            accent
+        };
+        canvas.fill_rect(box_x, y, box_w, search_h, [0x14, 0x16, 0x1f, 0xff]);
+        canvas.stroke_rect(box_x, y, box_w, search_h, px(1.5), box_border);
+        let sy = y + (search_h - 8 * text_scale) / 2;
+        let count_text = format!("{}/{}", filtered_rows.len(), all_rows.len());
+        let count_w = text_width(&count_text, text_scale);
+        let count_color = if filtered_rows.is_empty() {
+            Accent::Amber.rgba()
+        } else {
+            TEXT_MUTED
+        };
+        draw_text(
+            &mut canvas,
+            box_x + box_w - px(10.0) - count_w,
+            sy,
+            &count_text,
+            text_scale,
+            count_color,
+        );
+        let max_q_px = (box_w - px(24.0) - count_w).max(40);
+        let max_q_chars = (max_q_px / (8 * text_scale)).max(6) as usize;
+        if query.is_empty() {
+            let placeholder: String = "/ Type to filter shortcuts..."
+                .chars()
+                .take(max_q_chars)
+                .collect();
+            draw_text(&mut canvas, box_x + px(10.0), sy, &placeholder, text_scale, TEXT_MUTED);
+        } else {
+            let shown = format!("/ {query}_");
+            let clipped = if shown.chars().count() > max_q_chars {
+                let tail: String = shown
+                    .chars()
+                    .rev()
+                    .take(max_q_chars.saturating_sub(2))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!("..{tail}")
+            } else {
+                shown
+            };
+            draw_text(&mut canvas, box_x + px(10.0), sy, &clipped, text_scale, TEXT_PRIMARY);
+        }
+        y += search_h + px(10.0);
+    } else {
+        canvas.fill_rect(panel_x + pad_x, y, panel_w - pad_x * 2, px(1.0), CARD_BORDER);
+        y += px(10.0);
+    }
 
     let bottom_limit = if show_buttons {
         panel_y + panel_h - btn_h - px(18.0)
     } else {
         panel_y + panel_h - px(10.0)
     };
-    for (idx, (label, keys)) in rows.iter().enumerate() {
-        if y + row_h > bottom_limit {
-            break;
-        }
-        if idx % 2 == 0 {
-            canvas.fill_rect(
-                panel_x + pad_x - px(6.0),
-                y - px(2.0),
-                panel_w - pad_x * 2 + px(12.0),
-                row_h - px(2.0),
-                [0x26, 0x29, 0x36, 0xc8],
+    let mut hits = Vec::new();
+    let clamped_selected = if filtered_rows.is_empty() {
+        0
+    } else {
+        selected.min(filtered_rows.len() - 1)
+    };
+    if filtered_rows.is_empty() {
+        if y + row_h <= bottom_limit {
+            draw_text(
+                &mut canvas,
+                panel_x + pad_x,
+                y + px(6.0),
+                "No shortcuts match filter  (press Esc or Backspace to clear)",
+                text_scale,
+                TEXT_MUTED,
             );
         }
-        let ty = y + (row_h - 8 * text_scale) / 2 - px(1.0);
-        draw_text(&mut canvas, panel_x + pad_x, ty, label, text_scale, TEXT_SECONDARY);
-        let kw = text_width(keys, text_scale);
-        let kx = (panel_x + panel_w - pad_x - kw).max(panel_x + pad_x + max_left + px(12.0));
-        draw_text(&mut canvas, kx, ty, keys, text_scale, TEXT_PRIMARY);
-        y += row_h;
+    } else {
+        for (idx, entry) in filtered_rows.iter().enumerate() {
+            if y + row_h > bottom_limit {
+                break;
+            }
+            let row_x = panel_x + pad_x - px(6.0);
+            let row_w = panel_w - pad_x * 2 + px(12.0);
+            let hit_idx = entry.action.map(|_| hits.len());
+            let is_hovered = hit_idx.is_some() && hovered == hit_idx;
+            let is_pressed = hit_idx.is_some() && pressed == hit_idx;
+            let is_selected = !hold_mode && idx == clamped_selected;
+            let bg = if is_pressed {
+                blend_rgb(CARD_BG, accent, 42, 100)
+            } else if is_hovered {
+                blend_rgb(CARD_BG, accent, 34, 100)
+            } else if is_selected {
+                blend_rgb(CARD_BG, accent, 24, 100)
+            } else if idx % 2 == 0 {
+                [0x26, 0x29, 0x36, 0xc8]
+            } else {
+                [0, 0, 0, 0]
+            };
+            if bg[3] != 0 {
+                canvas.fill_rect(row_x, y - px(2.0), row_w, row_h - px(2.0), bg);
+            }
+            if is_selected {
+                canvas.fill_rect(row_x, y - px(2.0), px(3.0), row_h - px(2.0), accent);
+            }
+            let ty = y + (row_h - 8 * text_scale) / 2 - px(1.0);
+            let label_fg = if is_selected || is_hovered {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            };
+            draw_text(&mut canvas, panel_x + pad_x, ty, &entry.label, text_scale, label_fg);
+            let kw = text_width(&entry.shortcut, text_scale);
+            let kx = (panel_x + panel_w - pad_x - kw).max(panel_x + pad_x + max_left + px(12.0));
+            draw_text(&mut canvas, kx, ty, &entry.shortcut, text_scale, TEXT_PRIMARY);
+            if let Some(action) = entry.action {
+                hits.push(ButtonHit {
+                    x: row_x,
+                    y: y - px(2.0),
+                    width: row_w,
+                    height: row_h - px(2.0),
+                    action: CardAction::RunHotkey(action),
+                });
+            }
+            y += row_h;
+        }
     }
 
-    let mut hits = Vec::new();
     if show_buttons {
         let buttons = [
             CardButton {
@@ -2308,9 +2428,23 @@ mod tests {
         assert_eq!(wait_hits[0].action, CardAction::ToggleSwitcher);
 
         let cfg = HotkeyConfig::default();
-        let (cs_rgba, cs_hits) = render_cheatsheet_rgba(1920, 1080, &cfg, false, None, None, 2.0);
-        assert_eq!(cs_hits.len(), 2);
+        let (cs_rgba, cs_hits) =
+            render_cheatsheet_rgba(1920, 1080, &cfg, false, "", 0, None, None, 2.0);
         assert!(cs_rgba.chunks_exact(4).any(|p| p == TEXT_PRIMARY));
+        assert!(
+            cs_hits.iter().any(|h| h.action == CardAction::ToggleSwitcher)
+                && cs_hits.iter().any(|h| h.action == CardAction::CloseOverlay)
+        );
+        let (_, filtered_hits) =
+            render_cheatsheet_rgba(1920, 1080, &cfg, false, "mic", 0, None, None, 2.0);
+        assert!(filtered_hits.iter().any(|h| h.action == CardAction::RunHotkey(HotkeyAction::ToggleMic)));
+        assert_eq!(
+            filtered_hits
+                .iter()
+                .filter(|h| matches!(h.action, CardAction::RunHotkey(_)))
+                .count(),
+            1
+        );
 
         let banner = render_top_banner_rgba(
             1920,

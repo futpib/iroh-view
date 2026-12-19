@@ -209,6 +209,13 @@ impl Default for HotkeyConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheatsheetEntry {
+    pub label: String,
+    pub shortcut: String,
+    pub action: Option<HotkeyAction>,
+}
+
 impl HotkeyConfig {
     /// Resolve CLI arguments + environment variables (`IROH_VIEW_HOTKEY_STYLE`,
     /// `IROH_VIEW_HOTKEY_CHORD`, `IROH_VIEW_ESCAPE_KEY`). Defaults to Moonlight (`Ctrl+Alt+Shift`).
@@ -341,8 +348,9 @@ impl HotkeyConfig {
         }
     }
 
-    /// Return `(action_label, shortcut_text)` rows for the full hotkey cheatsheet modal.
-    pub fn cheatsheet_rows(&self) -> Vec<(String, String)> {
+    /// Return structured `(label, shortcut, optional direct action)` entries for the searchable
+    /// hotkey cheatsheet modal.
+    pub fn cheatsheet_entries(&self) -> Vec<CheatsheetEntry> {
         let mut rows = Vec::new();
         let fmt = |chord_key: &str, lg_key: &str| -> String {
             match (self.chord, self.escape_key) {
@@ -354,34 +362,107 @@ impl HotkeyConfig {
                 (None, None) => "Disabled".into(),
             }
         };
-        rows.push(("Switch Monitor 1..N".into(), fmt("F1-F12 / 1-9", "1-9 / F1-F12")));
-        rows.push(("Full Layout (All)".into(), fmt("0 / A", "0 / A")));
-        rows.push(("Cycle Monitor".into(), fmt("Tab / [ / ]", "Tab / [ / ]")));
-        rows.push(("Display Switcher".into(), fmt("M", "M")));
-        rows.push(("Fullscreen Toggle".into(), fmt("X / F", "F / X")));
+        let mut push = |label: &str, shortcut: String, action: Option<HotkeyAction>| {
+            rows.push(CheatsheetEntry {
+                label: label.into(),
+                shortcut,
+                action,
+            });
+        };
+        push("Switch Monitor 1..N", fmt("F1-F12 / 1-9", "1-9 / F1-F12"), None);
+        push(
+            "Full Layout (All)",
+            fmt("0 / A", "0 / A"),
+            Some(HotkeyAction::SwitchLayout),
+        );
+        push(
+            "Cycle Monitor",
+            fmt("Tab / [ / ]", "Tab / [ / ]"),
+            Some(HotkeyAction::CycleMonitor(1)),
+        );
+        push(
+            "Display Switcher",
+            fmt("M", "M"),
+            Some(HotkeyAction::ToggleSwitcher),
+        );
+        push(
+            "Fullscreen Toggle",
+            fmt("X / F", "F / X"),
+            Some(HotkeyAction::ToggleFullscreen),
+        );
         let grab_bind = match (self.chord, self.escape_key) {
             (Some(c), Some(e)) => format!("{}+Z  |  Tap {} / {}+Z", c.display(), e.label, e.label),
             (Some(c), None) => format!("{}+Z", c.display()),
             (None, Some(e)) => format!("Tap {} / {}+Z", e.label, e.label),
             (None, None) => "Disabled".into(),
         };
-        rows.push(("Grab Input (Sys Keys)".into(), grab_bind));
-        rows.push(("Pause/Resume Input".into(), fmt("I", "I")));
-        rows.push(("Send Clipboard Once".into(), fmt("V", "V")));
-        rows.push(("Toggle Local->Remote Clip".into(), fmt("C", "C")));
-        rows.push(("Toggle Mic -> Remote".into(), fmt("U", "U")));
+        push("Grab Input (Sys Keys)", grab_bind, Some(HotkeyAction::ToggleGrab));
+        push(
+            "Pause/Resume Input",
+            fmt("I", "I"),
+            Some(HotkeyAction::ToggleInput),
+        );
+        push(
+            "Send Clipboard Once",
+            fmt("V", "V"),
+            Some(HotkeyAction::SendClipboardOnce),
+        );
+        push(
+            "Toggle Local->Remote Clip",
+            fmt("C", "C"),
+            Some(HotkeyAction::ToggleClipboardSend),
+        );
+        push(
+            "Toggle Mic -> Remote",
+            fmt("U", "U"),
+            Some(HotkeyAction::ToggleMic),
+        );
         let help_bind = match (self.chord, self.escape_key) {
-            (Some(c), Some(e)) => format!("{}+H  |  Hold {}", c.display(), e.label),
-            (Some(c), None) => format!("{}+H", c.display()),
+            (Some(c), Some(e)) => {
+                format!("{}+H / /  |  Hold {}", c.display(), e.label)
+            }
+            (Some(c), None) => format!("{}+H / /", c.display()),
             (None, Some(e)) => format!("Hold {} / {}+H", e.label, e.label),
             (None, None) => "Disabled".into(),
         };
-        rows.push(("Hotkey Cheatsheet".into(), help_bind));
+        push(
+            "Hotkey Cheatsheet",
+            help_bind,
+            Some(HotkeyAction::ToggleCheatsheet),
+        );
         if let Some(c) = self.chord {
-            rows.push(("Zoom Screen (Layout)".into(), format!("{}+Click", c.display())));
+            push(
+                "Zoom Screen (Layout)",
+                format!("{}+Click", c.display()),
+                None,
+            );
         }
-        rows.push(("Quit Viewer".into(), fmt("Q", "Q")));
+        push("Quit Viewer", fmt("Q", "Q"), Some(HotkeyAction::Quit));
         rows
+    }
+
+    /// Filter cheatsheet entries by case-insensitive whitespace-separated tokens matching either
+    /// the action label or the shortcut text.
+    pub fn filtered_cheatsheet_entries(&self, query: &str) -> Vec<CheatsheetEntry> {
+        let entries = self.cheatsheet_entries();
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return entries;
+        }
+        entries
+            .into_iter()
+            .filter(|entry| {
+                let label = entry.label.to_ascii_lowercase();
+                let shortcut = entry.shortcut.to_ascii_lowercase();
+                tokens
+                    .iter()
+                    .all(|tok| label.contains(tok) || shortcut.contains(tok))
+            })
+            .collect()
     }
 
     /// Compact 2-line summary shown while connecting and briefly after the first remote frame.
@@ -775,5 +856,29 @@ mod tests {
         assert_eq!(lg_cli.style, HotkeyStyle::LookingGlass);
         assert_eq!(lg_cli.chord, None);
         assert_eq!(lg_cli.escape_key, Some(EscapeKey::SCROLL_LOCK));
+    }
+
+    #[test]
+    fn cheatsheet_filter_matches_labels_and_shortcuts_case_insensitively() {
+        let cfg = HotkeyConfig::default();
+        let all = cfg.cheatsheet_entries();
+        assert_eq!(cfg.filtered_cheatsheet_entries("").len(), all.len());
+        assert_eq!(cfg.filtered_cheatsheet_entries("   ").len(), all.len());
+
+        let mic = cfg.filtered_cheatsheet_entries("MIC");
+        assert_eq!(mic.len(), 1);
+        assert_eq!(mic[0].action, Some(HotkeyAction::ToggleMic));
+
+        // Multi-token filter across label + shortcut.
+        let clip_once = cfg.filtered_cheatsheet_entries("clip v");
+        assert_eq!(clip_once.len(), 1);
+        assert_eq!(clip_once[0].action, Some(HotkeyAction::SendClipboardOnce));
+
+        // Shortcut-only match.
+        let by_key = cfg.filtered_cheatsheet_entries("f1-f12");
+        assert_eq!(by_key.len(), 1);
+        assert!(by_key[0].label.contains("Switch Monitor"));
+
+        assert!(cfg.filtered_cheatsheet_entries("nonexistent-xyz").is_empty());
     }
 }

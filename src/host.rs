@@ -958,6 +958,7 @@ enum CaptureCommand {
     Keyframe(u64),
     Action(HostAction),
     Select(Selection),
+    SetPaused(bool),
     Reconfigure {
         bitrate: u32,
         quality: EncodeQuality,
@@ -1206,6 +1207,8 @@ fn capture(
     let mut pending_cursor_shape: Option<ServerMessage> = None;
     let period = Duration::from_secs_f64(1.0 / request.fps as f64);
     let mut next_frame = Instant::now();
+    let mut video_paused = false;
+    let mut pending_command: Option<CaptureCommand> = None;
 
     while !stop.load(Ordering::Relaxed) {
         while let Ok(update) = source_rx.try_recv() {
@@ -1327,7 +1330,7 @@ fn capture(
                 )))?;
             }
         }
-        for command in commands.try_iter() {
+        while let Some(command) = pending_command.take().or_else(|| commands.try_recv().ok()) {
             match command {
                 CaptureCommand::Keyframe(id) => {
                     if let Some(t) = tracks.get(&id) {
@@ -1347,6 +1350,17 @@ fn capture(
                         let _ = input.try_send(InputCommand::Event(Input::ReleaseAll));
                     }
                     let _ = refresh_tx.try_send(WatchCommand::Select(selection));
+                }
+                CaptureCommand::SetPaused(paused) => {
+                    if video_paused != paused {
+                        video_paused = paused;
+                        if !paused {
+                            for t in tracks.values() {
+                                t.key.store(true, Ordering::Release);
+                            }
+                            next_frame = Instant::now();
+                        }
+                    }
                 }
                 CaptureCommand::Reconfigure {
                     bitrate: next_bitrate,
@@ -1426,6 +1440,14 @@ fn capture(
                     }
                 }
             }
+        }
+        if video_paused {
+            match commands.recv_timeout(Duration::from_millis(200)) {
+                Ok(cmd) => pending_command = Some(cmd),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            continue;
         }
         for (id, track) in &mut tracks {
             if let Some(err) = track.metrics.lock().unwrap().error.take() {
@@ -1908,6 +1930,7 @@ async fn serve(
     }));
     let mut delivery: HashMap<u64, Delivery> = HashMap::new();
     let mut active_tracks = 0;
+    let mut video_paused = false;
     let mut path_id = None;
     let mut controller: Option<crate::rate::AutoQuality> = None;
     let mut sampled = Instant::now();
@@ -1924,7 +1947,7 @@ async fn serve(
     rate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            _ = rate_tick.tick(), if control_active => {
+            _ = rate_tick.tick(), if control_active && !video_paused => {
                 let now = Instant::now();
                 let bytes = conn.stats().udp_tx.bytes;
                 let transmitted = ((bytes.saturating_sub(sent_bytes) as f64 * 8.0 / sampled.elapsed().as_secs_f64() / 1000.0) as u64).min(u32::MAX as u64) as u32;
@@ -2018,6 +2041,25 @@ async fn serve(
                     ClientMessage::SetSelection(selection) => {
                         eprintln!("Viewer {client}: switching selection live to {selection:?}");
                         commands.try_send(CaptureCommand::Select(selection)).context("capture command queue unavailable")?;
+                    }
+                    ClientMessage::SetVideoPaused { paused } => {
+                        if video_paused != paused {
+                            video_paused = paused;
+                            if !paused {
+                                sampled = Instant::now();
+                                sent_bytes = conn.stats().udp_tx.bytes;
+                                previous_timeouts = timeout_count;
+                            }
+                            eprintln!(
+                                "Viewer {client}: video {}",
+                                if paused {
+                                    "paused (viewer hidden)"
+                                } else {
+                                    "resumed (viewer visible)"
+                                }
+                            );
+                            let _ = commands.try_send(CaptureCommand::SetPaused(paused));
+                        }
                     }
                     ClientMessage::Clipboard { text } => {
                         if clipboard_input_allowed

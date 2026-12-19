@@ -23,6 +23,28 @@ use x11rb::{
 
 static NEXT_SLOT_ID: AtomicU64 = AtomicU64::new(1);
 
+pub const PCI_VENDOR_NVIDIA: u16 = 0x10de;
+
+/// Decide whether X11 DRI3 (`dri3_buffers_from_pixmap`) GPU capture may be used.
+///
+/// NVIDIA's Xorg DDX driver leaks exported DMA-BUF VRAM inside the Xorg server permanently on
+/// every `dri3_buffers_from_pixmap` call (surviving FD close, `FreePixmap`, and client
+/// disconnect), so DRI3 GPU capture is disabled by default on NVIDIA Xorg (`0x10de`) in favor of
+/// leak-free MIT-SHM capture (which still uses CUDA-GL GPU color conversion and NVENC).
+///
+/// Override with `IROH_VIEW_GPU_CAPTURE=0` (always disable) or `IROH_VIEW_GPU_CAPTURE=1` (force
+/// enable even on NVIDIA Xorg).
+pub fn dri3_capture_policy(env: Option<&str>, drm_vendor: Option<u16>) -> Result<(), &'static str> {
+    match env.map(str::trim) {
+        Some("0") => Err("disabled via IROH_VIEW_GPU_CAPTURE=0"),
+        Some("1") => Ok(()),
+        _ if drm_vendor == Some(PCI_VENDOR_NVIDIA) => Err(
+            "disabled by default on NVIDIA Xorg to avoid NVIDIA Xorg DRI3 VRAM leak (set IROH_VIEW_GPU_CAPTURE=1 to override)",
+        ),
+        _ => Ok(()),
+    }
+}
+
 struct Slot {
     id: u64,
     in_use: AtomicBool,
@@ -281,7 +303,12 @@ impl Capture {
             depth == 24 || depth == 32,
             "DRI3 capture requires 24/32-bit depth"
         );
-        let (connection, _) = x11rb::connect(None)?;
+        let (connection, screen_num) = x11rb::connect(None)?;
+        let env_gpu_capture = std::env::var("IROH_VIEW_GPU_CAPTURE").ok();
+        let drm_vendor = x11_drm_vendor_on(&connection, screen_num);
+        if let Err(reason) = dri3_capture_policy(env_gpu_capture.as_deref(), drm_vendor) {
+            anyhow::bail!("{reason}");
+        }
         ensure!(
             connection.setup().image_byte_order == ImageOrder::LSB_FIRST,
             "DRI3 capture requires little-endian pixels"
@@ -471,10 +498,7 @@ impl Capture {
     }
 }
 
-/// Inspect the PCI vendor ID of the GPU backing the active X11 display via DRI3 (if available).
-/// Returns e.g. `Some(0x10de)` for NVIDIA, `Some(0x8086)` for Intel, `Some(0x1002)` for AMD.
-pub fn x11_drm_vendor() -> Option<u16> {
-    let (connection, screen_num) = x11rb::connect(None).ok()?;
+fn x11_drm_vendor_on(connection: &RustConnection, screen_num: usize) -> Option<u16> {
     let root = connection.setup().roots.get(screen_num)?.root;
     let reply = connection.dri3_open(root, 0).ok()?.reply().ok()?;
     let fd = reply.device_fd.as_raw_fd();
@@ -486,4 +510,31 @@ pub fn x11_drm_vendor() -> Option<u16> {
     let minor = libc::minor(stat.st_rdev);
     let vendor = fs::read_to_string(format!("/sys/dev/char/{major}:{minor}/device/vendor")).ok()?;
     u16::from_str_radix(vendor.trim().trim_start_matches("0x"), 16).ok()
+}
+
+/// Inspect the PCI vendor ID of the GPU backing the active X11 display via DRI3 (if available).
+/// Returns e.g. `Some(0x10de)` for NVIDIA, `Some(0x8086)` for Intel, `Some(0x1002)` for AMD.
+pub fn x11_drm_vendor() -> Option<u16> {
+    let (connection, screen_num) = x11rb::connect(None).ok()?;
+    x11_drm_vendor_on(&connection, screen_num)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dri3_capture_policy_disables_nvidia_xorg_by_default_and_honors_overrides() {
+        assert!(dri3_capture_policy(None, Some(PCI_VENDOR_NVIDIA)).is_err());
+        assert!(dri3_capture_policy(Some("auto"), Some(PCI_VENDOR_NVIDIA)).is_err());
+        assert!(dri3_capture_policy(Some("1"), Some(PCI_VENDOR_NVIDIA)).is_ok());
+        assert!(dri3_capture_policy(Some("0"), Some(PCI_VENDOR_NVIDIA)).is_err());
+
+        // Intel and AMD Xorg keep DRI3 GPU capture enabled by default.
+        assert!(dri3_capture_policy(None, Some(0x8086)).is_ok());
+        assert!(dri3_capture_policy(None, Some(0x1002)).is_ok());
+        assert!(dri3_capture_policy(None, None).is_ok());
+        assert!(dri3_capture_policy(Some("0"), Some(0x8086)).is_err());
+        assert!(dri3_capture_policy(Some("0"), Some(0x1002)).is_err());
+    }
 }

@@ -2130,22 +2130,46 @@ pub async fn run(
             std::thread::Builder::new()
                 .name("audio-playback".into())
                 .spawn(move || -> Result<()> {
-                    let mut playback = match audio::Playback::new() {
-                        Ok(p) => p,
-                        Err(e) => {
-                            eprintln!(
-                                "Audio playback unavailable ({e:#}); continuing with video only"
-                            );
-                            return Ok(());
+                    let mut playback: Option<audio::Playback> = None;
+                    let mut active = false;
+                    loop {
+                        let frame = if active {
+                            match audio_rx.recv_timeout(audio::PLAYBACK_IDLE_TIMEOUT) {
+                                Ok(frame) => frame,
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    if let Some(p) = playback.as_mut() {
+                                        p.on_idle();
+                                    }
+                                    active = false;
+                                    continue;
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        } else {
+                            match audio_rx.recv() {
+                                Ok(frame) => frame,
+                                Err(_) => break,
+                            }
+                        };
+                        if playback.is_none() {
+                            match audio::Playback::new() {
+                                Ok(p) => playback = Some(p),
+                                Err(e) => {
+                                    let _ = audio_recycle.try_send(frame.data);
+                                    eprintln!(
+                                        "Audio playback unavailable ({e:#}); continuing with video only"
+                                    );
+                                    break;
+                                }
+                            }
                         }
-                    };
-                    while let Ok(frame) = audio_rx.recv() {
-                        let res = playback.play(&frame);
+                        let res = playback.as_mut().unwrap().play(&frame);
                         let _ = audio_recycle.try_send(frame.data);
                         if let Err(e) = res {
                             eprintln!("Audio playback stopped ({e:#}); continuing with video only");
                             break;
                         }
+                        active = true;
                     }
                     Ok(())
                 })?,

@@ -1732,8 +1732,9 @@ async fn serve(
                     let mut audio = audio::Capture::new()?;
                     while !stop.load(Ordering::Relaxed) {
                         let captured = Instant::now();
-                        let frame = audio.frame()?;
-                        let _ = tx.try_send(Output::Frame(frame, captured, Instant::now()));
+                        if let Some(frame) = audio.frame()? {
+                            let _ = tx.try_send(Output::Frame(frame, captured, Instant::now()));
+                        }
                     }
                     Ok(())
                 })();

@@ -1850,6 +1850,7 @@ impl Drop for Canvas {
                     slot.hw_hold = None;
                     gl.delete_texture(slot.id);
                     gl.delete_texture(slot.chroma);
+                    gl.delete_texture(slot.chroma_v);
                     if let Some(fence) = slot.fence.take() {
                         gl.delete_sync(fence);
                     }

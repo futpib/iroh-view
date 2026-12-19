@@ -4,7 +4,7 @@ use ffmpeg_next::{ffi, format::Pixel, frame::Video};
 use std::{
     ffi::{CStr, c_char, c_int, c_ulong, c_void},
     fs::{File, OpenOptions},
-    os::fd::{AsRawFd, RawFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::PathBuf,
     ptr,
     sync::OnceLock,
@@ -335,16 +335,15 @@ pub fn probe_cards() -> Result<Vec<DrmCardInfo>> {
 
 struct KmsFrameLease {
     descriptor: ffi::AVDRMFrameDescriptor,
-    fds: Vec<RawFd>,
+    _fds: Vec<OwnedFd>,
 }
 
-impl Drop for KmsFrameLease {
-    fn drop(&mut self) {
-        for fd in self.fds.drain(..) {
-            unsafe {
-                libc::close(fd);
-            }
-        }
+fn dmabuf_inode_slot(fd: RawFd) -> u64 {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } == 0 && st.st_ino != 0 {
+        st.st_ino
+    } else {
+        0
     }
 }
 
@@ -427,7 +426,7 @@ impl KmsCapture {
                 let fb_ref = &*fb;
                 ensure!(fb_ref.handles[0] != 0, "KMS FB2 returned null GEM handle");
                 let mut desc: ffi::AVDRMFrameDescriptor = std::mem::zeroed();
-                let mut fds = Vec::new();
+                let mut fds: Vec<OwnedFd> = Vec::new();
                 let mut unique_handles: Vec<(u32, c_int)> = Vec::new();
                 let mut nb_planes = 0usize;
 
@@ -444,13 +443,15 @@ impl KmsCapture {
                         let mut prime_fd = -1;
                         let rc = (lib.prime_handle_to_fd)(fd, handle, DRM_CLOEXEC, &mut prime_fd);
                         ensure!(rc == 0 && prime_fd >= 0, "drmPrimeHandleToFD failed: {rc}");
-                        let size = libc::lseek(prime_fd, 0, libc::SEEK_END);
-                        libc::lseek(prime_fd, 0, libc::SEEK_SET);
+                        let owned = OwnedFd::from_raw_fd(prime_fd);
+                        let raw_fd = owned.as_raw_fd();
+                        let size = libc::lseek(raw_fd, 0, libc::SEEK_END);
+                        libc::lseek(raw_fd, 0, libc::SEEK_SET);
                         let idx = unique_handles.len();
-                        unique_handles.push((handle, prime_fd));
-                        fds.push(prime_fd);
+                        unique_handles.push((handle, raw_fd));
+                        fds.push(owned);
                         desc.objects[idx] = ffi::AVDRMObjectDescriptor {
-                            fd: prime_fd,
+                            fd: raw_fd,
                             size: size.max(i64::from(fb_ref.pitches[plane]) * i64::from(fb_ref.height))
                                 as usize,
                             format_modifier: if (fb_ref.flags & DRM_MODE_FB_MODIFIERS) != 0 {
@@ -473,9 +474,15 @@ impl KmsCapture {
                 desc.layers[0].format = fb_ref.pixel_format;
                 desc.layers[0].nb_planes = nb_planes as c_int;
 
+                // Key surface caches by kernel dma_buf inode rather than reusable DRM FB IDs so
+                // recreated framebuffers never hit stale cached VAAPI/EGL surfaces.
+                let slot_id = fds
+                    .first()
+                    .map(|f| dmabuf_inode_slot(f.as_raw_fd()))
+                    .unwrap_or(0);
                 let mut lease = Box::new(KmsFrameLease {
                     descriptor: desc,
-                    fds,
+                    _fds: fds,
                 });
                 let data = (&mut lease.descriptor as *mut ffi::AVDRMFrameDescriptor).cast();
                 let opaque = Box::into_raw(lease);
@@ -499,7 +506,7 @@ impl KmsCapture {
 
                 Ok(GpuFrame {
                     frame: video,
-                    slot_id: u64::from(fb_id),
+                    slot_id,
                     lease: None,
                 })
             }
@@ -649,7 +656,12 @@ impl DrmPresenter {
                     let obj = &desc.objects[p.object_index as usize];
                     let mut hnd = 0u32;
                     let rc = (lib.prime_fd_to_handle)(fd, obj.fd, &mut hnd);
-                    ensure!(rc == 0 && hnd != 0, "drmPrimeFDToHandle failed: {rc}");
+                    if rc != 0 || hnd == 0 {
+                        for prev_hnd in imported_handles {
+                            close_gem_handle(fd, prev_hnd);
+                        }
+                        bail!("drmPrimeFDToHandle failed: {rc}");
+                    }
                     if !imported_handles.contains(&hnd) {
                         imported_handles.push(hnd);
                     }
@@ -691,7 +703,13 @@ impl DrmPresenter {
             }
 
             let req = (lib.atomic_alloc)();
-            ensure!(!req.is_null(), "drmModeAtomicAlloc failed");
+            if req.is_null() {
+                (lib.rm_fb)(fd, fb_id);
+                for hnd in imported_handles {
+                    close_gem_handle(fd, hnd);
+                }
+                bail!("drmModeAtomicAlloc failed");
+            }
             (lib.atomic_add_property)(req, self.plane_id, self.prop_fb_id, u64::from(fb_id));
             (lib.atomic_add_property)(req, self.plane_id, self.prop_crtc_id, u64::from(self.crtc_id));
             (lib.atomic_add_property)(req, self.plane_id, self.prop_src_x, 0);

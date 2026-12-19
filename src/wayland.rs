@@ -3702,17 +3702,7 @@ unsafe fn parse_format_pod(pod: *const c_void) -> Option<NegotiatedFormat> {
 
 struct PwDmaLease {
     descriptor: ffi::AVDRMFrameDescriptor,
-    fds: Vec<RawFd>,
-}
-
-impl Drop for PwDmaLease {
-    fn drop(&mut self) {
-        for fd in self.fds.drain(..) {
-            unsafe {
-                libc::close(fd);
-            }
-        }
-    }
+    _fds: Vec<OwnedFd>,
 }
 
 unsafe extern "C" fn free_pw_dma_lease(opaque: *mut libc::c_void, _: *mut u8) {
@@ -4066,15 +4056,17 @@ unsafe fn extract_pipewire_frame(
     let out_h = (fmt.height & !1).max(2);
     if allow_dmabuf && first.data_type == SPA_DATA_DMABUF && first.fd >= 0 {
         let mut desc: ffi::AVDRMFrameDescriptor = unsafe { std::mem::zeroed() };
-        let mut dup_fds = Vec::new();
+        let mut dup_fds: Vec<OwnedFd> = Vec::new();
         let nb_planes = datas.len().min(4);
         for (i, d) in datas.iter().take(nb_planes).enumerate() {
             let dup = unsafe { libc::fcntl(d.fd as c_int, libc::F_DUPFD_CLOEXEC, 0) };
             ensure!(dup >= 0, "dup PipeWire DMA-BUF fd failed");
-            dup_fds.push(dup);
+            let owned = unsafe { OwnedFd::from_raw_fd(dup) };
+            let raw_fd = owned.as_raw_fd();
+            dup_fds.push(owned);
             let chunk = unsafe { &*d.chunk };
             desc.objects[i] = ffi::AVDRMObjectDescriptor {
-                fd: dup,
+                fd: raw_fd,
                 size: d.maxsize.max(chunk.size) as usize,
                 format_modifier: fmt.modifier,
             };
@@ -4092,7 +4084,7 @@ unsafe fn extract_pipewire_frame(
         let slot_id = dmabuf_inode_slot(first.fd as c_int);
         let mut lease = Box::new(PwDmaLease {
             descriptor: desc,
-            fds: dup_fds,
+            _fds: dup_fds,
         });
         let data_ptr = (&mut lease.descriptor as *mut ffi::AVDRMFrameDescriptor).cast();
         let opaque = Box::into_raw(lease);

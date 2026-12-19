@@ -23,6 +23,25 @@ use tokio::{
     sync::{Semaphore, mpsc},
 };
 
+const IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(900);
+
+/// Pure host capture decision combining XDamage idle skipping, warmup frames, explicit keyframe
+/// requests (including resume from viewer-hidden pause), and the ~1 Hz keepalive heartbeat
+/// (well under the viewer's 2 s stall detector).
+fn should_capture_frame(
+    idle_skip_enabled: bool,
+    warmup_frames: u8,
+    key_requested: bool,
+    damaged: bool,
+    since_last_capture: Duration,
+) -> bool {
+    !idle_skip_enabled
+        || warmup_frames > 0
+        || key_requested
+        || damaged
+        || since_last_capture >= IDLE_KEEPALIVE_INTERVAL
+}
+
 struct PeerGrant {
     issued: Instant,
     app_version: Option<String>,
@@ -1483,11 +1502,13 @@ fn capture(
             // warmup, requested keyframes, and ~1 Hz keepalive heartbeats (well under the
             // viewer's 2 s stall detector).
             let damaged = track.capture.take_damage().unwrap_or(true);
-            let force_capture = !idle_skip_enabled
-                || track.warmup_frames > 0
-                || track.key.load(Ordering::Acquire)
-                || track.last_captured_at.elapsed() >= Duration::from_millis(900);
-            if !force_capture && !damaged {
+            if !should_capture_frame(
+                idle_skip_enabled,
+                track.warmup_frames,
+                track.key.load(Ordering::Acquire),
+                damaged,
+                track.last_captured_at.elapsed(),
+            ) {
                 continue;
             }
             let previous_capture = track.capture.name();
@@ -2481,5 +2502,65 @@ mod tests {
             total_spread <= Duration::from_millis(6),
             "spread too wide: {total_spread:?}"
         );
+    }
+
+    #[test]
+    fn host_capture_decision_combines_idle_skip_resume_keyframe_and_keepalive() {
+        // Static frame with idle skip on and recent capture: skip to save CPU/GPU/bandwidth.
+        assert!(!should_capture_frame(
+            true,
+            0,
+            false,
+            false,
+            Duration::from_millis(100),
+        ));
+        // Resume from viewer pause sets key_requested=true -> must capture immediately even on a
+        // 100% static desktop with zero damage.
+        assert!(should_capture_frame(
+            true,
+            0,
+            true,
+            false,
+            Duration::from_millis(16),
+        ));
+        // Any damage immediately wakes capture.
+        assert!(should_capture_frame(
+            true,
+            0,
+            false,
+            true,
+            Duration::from_millis(16),
+        ));
+        // Warmup frames always capture so initial decode pipeline fills.
+        assert!(should_capture_frame(
+            true,
+            1,
+            false,
+            false,
+            Duration::from_millis(16),
+        ));
+        // Idle keepalive fires at 900 ms (< viewer's 2 s stall threshold and 30 s watchdog).
+        assert!(!should_capture_frame(
+            true,
+            0,
+            false,
+            false,
+            IDLE_KEEPALIVE_INTERVAL - Duration::from_millis(1),
+        ));
+        assert!(should_capture_frame(
+            true,
+            0,
+            false,
+            false,
+            IDLE_KEEPALIVE_INTERVAL,
+        ));
+        // Disabling idle skip (IROH_VIEW_IDLE_SKIP=0) always captures.
+        assert!(should_capture_frame(
+            false,
+            0,
+            false,
+            false,
+            Duration::from_millis(1),
+        ));
     }
 }

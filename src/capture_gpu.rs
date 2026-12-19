@@ -714,7 +714,15 @@ mod tests {
             }
             let display = format!(":{d}");
             let Ok(child) = Command::new("Xvfb")
-                .args([&display, "-screen", "0", "320x240x24", "-nolisten", "tcp"])
+                .args([
+                    &display,
+                    "-screen",
+                    "0",
+                    "320x240x24",
+                    "-nolisten",
+                    "tcp",
+                    "-noreset",
+                ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

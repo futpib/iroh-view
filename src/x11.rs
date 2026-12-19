@@ -101,6 +101,7 @@ impl Display {
         Self::open_named(None)
     }
     pub(crate) fn open_named(name: Option<&str>) -> Result<Self> {
+        init()?;
         let x = xlib::Xlib::open()?;
         let cname = name.map(CString::new).transpose()?;
         let raw = unsafe {

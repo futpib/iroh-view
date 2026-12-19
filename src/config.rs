@@ -852,7 +852,9 @@ hdr = true
             "[view]\nlocal_to_remote = true\n",
             "[view]\nclipboard_send = true\n",
             "[view]\nclipboard_direction = \"two-way\"\n",
+            "[view]\nmic = true\n",
             "[targets.vm]\ndestination = \"ssh:u@vm\"\nlocal_to_remote = true\n",
+            "[targets.vm]\ndestination = \"ssh:u@vm\"\nmic = true\n",
         ] {
             assert!(
                 Config::parse_toml(forbidden).is_err(),

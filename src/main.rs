@@ -192,6 +192,9 @@ struct ViewArgs {
     /// Disable host desktop audio streaming.
     #[arg(long, conflicts_with = "audio")]
     no_audio: bool,
+    /// Opt-in: stream the viewer's microphone to a virtual microphone on the remote host (always off by default and never saved in config.toml; toggle live with Ctrl+Alt+Shift+U).
+    #[arg(long)]
+    mic: bool,
     /// Forward keyboard and pointer input (enabled by default for remote connections and local --window/--app/--pick; opt-in for local --screen/--layout).
     #[arg(long, conflicts_with = "no_input")]
     input: bool,
@@ -445,6 +448,7 @@ fn resolve_view_plan(
         quality,
         audio,
         no_audio,
+        mic,
         input,
         no_input,
         clipboard,
@@ -592,6 +596,7 @@ fn resolve_view_plan(
         separate: bool_override(separate, no_separate, view_cfg.separate, false),
         fullscreen: bool_override(fullscreen, no_fullscreen, view_cfg.fullscreen, false),
         grab: bool_override(grab, no_grab, view_cfg.grab, false),
+        mic,
         auto_pick_display,
         hotkeys,
         scale_override: view_cfg.scale,

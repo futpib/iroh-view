@@ -50,6 +50,7 @@ pub enum CardAction {
     ToggleInput,
     ToggleClipboardSend,
     SendClipboardOnce,
+    ToggleMic,
     ToggleSwitcher,
     ToggleCheatsheet,
     CloseOverlay,
@@ -1189,6 +1190,8 @@ pub fn render_switcher_rgba(
     input_grabbed: bool,
     clipboard_direction: ClipboardDirection,
     clipboard_can_send: bool,
+    mic_live: bool,
+    mic_can_send: bool,
     hovered: Option<usize>,
     pressed: Option<usize>,
     dpi_scale: f32,
@@ -1539,24 +1542,38 @@ pub fn render_switcher_rgba(
         }
     }
 
-    // Dedicated clipboard direction status & opt-in local->remote controls.
+    // Dedicated clipboard & opt-in outbound (local->remote) privacy controls.
     if show_clipboard {
         let clip_y = y + actual_map_h + apps_section_h + px(10.0);
-        let status_color = match clipboard_direction {
-            ClipboardDirection::TwoWay => Accent::Amber.rgba(),
-            ClipboardDirection::RemoteToLocalOnly => TEXT_SECONDARY,
-            ClipboardDirection::Disabled => TEXT_MUTED,
+        let status_color = if mic_live {
+            Accent::Coral.rgba()
+        } else {
+            match clipboard_direction {
+                ClipboardDirection::TwoWay => Accent::Amber.rgba(),
+                ClipboardDirection::RemoteToLocalOnly => TEXT_SECONDARY,
+                ClipboardDirection::Disabled => TEXT_MUTED,
+            }
         };
+        let mic_status = if mic_live {
+            "MIC: LIVE!"
+        } else if mic_can_send {
+            "MIC: OFF"
+        } else {
+            "MIC: UNAVAILABLE"
+        };
+        let status_line = format!("{}  |  {mic_status}", clipboard_direction.status_label());
         draw_text(
             &mut canvas,
             map_x,
             clip_y,
-            clipboard_direction.status_label(),
+            &status_line,
             text_scale,
             status_color,
         );
         let clip_btn_y = clip_y + 8 * text_scale + px(6.0);
-        let clip_accent = if clipboard_direction == ClipboardDirection::TwoWay {
+        let clip_accent = if mic_live {
+            Accent::Coral.rgba()
+        } else if clipboard_direction == ClipboardDirection::TwoWay {
             Accent::Amber.rgba()
         } else {
             accent
@@ -1564,20 +1581,31 @@ pub fn render_switcher_rgba(
         let clip_buttons = [
             CardButton {
                 label: match clipboard_direction {
-                    ClipboardDirection::TwoWay => "[C] LOCAL->REMOTE: ON!".into(),
+                    ClipboardDirection::TwoWay => "[C] CLIP->REMOTE: ON!".into(),
                     ClipboardDirection::RemoteToLocalOnly if clipboard_can_send => {
-                        "[C] LOCAL->REMOTE: OFF".into()
+                        "[C] CLIP->REMOTE: OFF".into()
                     }
-                    ClipboardDirection::RemoteToLocalOnly => "[C] LOCAL->REMOTE: READ-ONLY".into(),
-                    ClipboardDirection::Disabled => "[C] CLIPBOARD: OFF".into(),
+                    ClipboardDirection::RemoteToLocalOnly => "[C] CLIP: READ-ONLY".into(),
+                    ClipboardDirection::Disabled => "[C] CLIP: OFF".into(),
                 },
                 action: CardAction::ToggleClipboardSend,
                 primary: clipboard_direction == ClipboardDirection::TwoWay,
             },
             CardButton {
-                label: "[V] SEND CLIPBOARD ONCE".into(),
+                label: "[V] SEND CLIP ONCE".into(),
                 action: CardAction::SendClipboardOnce,
                 primary: false,
+            },
+            CardButton {
+                label: if mic_live {
+                    "[U] MIC->REMOTE: LIVE!".into()
+                } else if mic_can_send {
+                    "[U] MIC->REMOTE: OFF".into()
+                } else {
+                    "[U] MIC: OFF".into()
+                },
+                action: CardAction::ToggleMic,
+                primary: mic_live,
             },
         ];
         draw_button_row(
@@ -2224,12 +2252,14 @@ mod tests {
             true,
             ClipboardDirection::RemoteToLocalOnly,
             true,
+            false,
+            true,
             None,
             None,
             2.0,
         );
-        // 2 monitor tiles + 4 footer buttons + 2 app chips + 2 clipboard controls = 10 targets
-        assert_eq!(sw_hits.len(), 10);
+        // 2 monitor tiles + 4 footer buttons + 2 app chips + 3 outbound controls (2 clip + 1 mic) = 11 targets
+        assert_eq!(sw_hits.len(), 11);
         assert_eq!(
             sw_hits[0].action,
             CardAction::SwitchSelection(Selection::Screen("DP-0".into()))
@@ -2249,6 +2279,7 @@ mod tests {
         );
         assert_eq!(sw_hits[8].action, CardAction::ToggleClipboardSend);
         assert_eq!(sw_hits[9].action, CardAction::SendClipboardOnce);
+        assert_eq!(sw_hits[10].action, CardAction::ToggleMic);
         assert!(sw_hits[0].x + sw_hits[0].width <= sw_hits[1].x);
         assert!(sw_rgba.chunks_exact(4).any(|p| p == TEXT_PRIMARY));
 

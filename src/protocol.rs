@@ -16,6 +16,8 @@ pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 pub const MAX_SOURCES: usize = 16;
 pub const HEADER: usize = 32;
+/// Reserved media source ID for viewer-to-host microphone audio datagrams.
+pub const MIC_AUDIO_SOURCE: u64 = 0;
 
 /// Open-set capability names negotiated between host and viewer on a rolling protocol.
 pub mod cap {
@@ -38,6 +40,7 @@ pub mod cap {
     pub const MIRROR_GUARD: &str = "mirror_guard";
     pub const TOUCH: &str = "touch";
     pub const CLIPBOARD: &str = "clipboard";
+    pub const MIC: &str = "mic";
 }
 
 /// Capabilities advertised by this build of `iroh-view`.
@@ -61,6 +64,7 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     cap::MIRROR_GUARD,
     cap::TOUCH,
     cap::CLIPBOARD,
+    cap::MIC,
 ];
 
 pub fn local_capabilities() -> Vec<String> {
@@ -489,6 +493,8 @@ pub enum ClientMessage {
     Input(Input),
     Action(HostAction),
     Clipboard { text: ClipboardText },
+    /// Enable or disable opt-in viewer microphone -> host virtual microphone forwarding.
+    SetMic { enabled: bool },
     Stop,
 }
 
@@ -592,6 +598,11 @@ pub enum ServerMessage {
     },
     Clipboard {
         text: ClipboardText,
+    },
+    /// Host acknowledgement/status for opt-in viewer microphone -> host virtual microphone.
+    MicStatus {
+        active: bool,
+        detail: String,
     },
     Error(String),
 }

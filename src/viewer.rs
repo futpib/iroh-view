@@ -41,6 +41,7 @@ pub struct ViewerOptions {
     pub separate: bool,
     pub fullscreen: bool,
     pub grab: bool,
+    pub mic: bool,
     pub auto_pick_display: bool,
     pub hotkeys: HotkeyConfig,
     pub scale_override: Option<f32>,
@@ -66,6 +67,8 @@ enum OverlaySpec {
         input_grabbed: bool,
         clipboard_direction: ClipboardDirection,
         clipboard_can_send: bool,
+        mic_live: bool,
+        mic_can_send: bool,
     },
     Cheatsheet {
         config: HotkeyConfig,
@@ -183,6 +186,7 @@ struct Stats {
     frames: u64,
     rendered: u64,
     audio_packets: u64,
+    mic_packets_sent: u64,
     recovery_requests: u64,
     decode_ms_total: f64,
     sources_seen: Vec<u64>,
@@ -612,14 +616,27 @@ struct Canvas {
 }
 
 impl Canvas {
+    fn format_title(
+        base_title: &str,
+        clipboard_direction: ClipboardDirection,
+        mic_live: bool,
+    ) -> String {
+        if mic_live {
+            format!("{base_title} {} [Mic: LIVE!]", clipboard_direction.title_tag())
+        } else {
+            format!("{base_title} {}", clipboard_direction.title_tag())
+        }
+    }
+
     fn new(
         base_title: &str,
         clipboard_direction: ClipboardDirection,
+        mic_live: bool,
         width: u32,
         height: u32,
         scale_override: Option<f32>,
     ) -> Result<Self> {
-        let full_title = format!("{base_title} {}", clipboard_direction.title_tag());
+        let full_title = Self::format_title(base_title, clipboard_direction, mic_live);
         let window = ViewerWindow::new(
             &full_title,
             "IrohView",
@@ -772,9 +789,9 @@ void main() {
         }
     }
 
-    fn set_clipboard_title(&self, direction: ClipboardDirection) {
+    fn set_status_title(&self, direction: ClipboardDirection, mic_live: bool) {
         self.window
-            .set_title(&format!("{} {}", self.base_title, direction.title_tag()));
+            .set_title(&Self::format_title(&self.base_title, direction, mic_live));
     }
 
     fn refresh_dpi_scale(&mut self) {
@@ -1424,6 +1441,8 @@ void main() {
                             input_grabbed,
                             clipboard_direction,
                             clipboard_can_send,
+                            mic_live,
+                            mic_can_send,
                         } => crate::overlay::render_switcher_rgba(
                             ow,
                             oh,
@@ -1435,6 +1454,8 @@ void main() {
                             *input_grabbed,
                             *clipboard_direction,
                             *clipboard_can_send,
+                            *mic_live,
+                            *mic_can_send,
                             hovered,
                             pressed,
                             self.dpi_scale,
@@ -2068,6 +2089,7 @@ pub async fn run(
         separate,
         fullscreen,
         grab,
+        mic: initial_mic,
         auto_pick_display,
         hotkeys,
         scale_override,
@@ -2081,21 +2103,28 @@ pub async fn run(
     let negotiated_capabilities = peer.capabilities.list();
     let touch_supported = peer.capabilities.has(cap::TOUCH);
     let clipboard_supported = peer.capabilities.has(cap::CLIPBOARD);
+    let mic_supported = peer.capabilities.has(cap::MIC);
     let clipboard_gate = Arc::new(ClipboardSendGate::new());
+    let mic_gate = Arc::new(audio::MicSendGate::new());
     write_message(&mut peer.send, &ClientMessage::Subscribe(request.clone())).await?;
     let wake = Arc::new(WakeFd::new()?);
     let stop = Arc::new(AtomicBool::new(false));
     let (control_tx, control_rx) = std::sync::mpsc::sync_channel(32);
     let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeEvent>(32);
     let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<MediaFrame>(8);
+    let (mic_tx, mut mic_rx) = mpsc::channel::<MediaFrame>(8);
     let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
     let (command_tx, command_rx) = mpsc::channel(256);
     let (source_tx, mut source_rx) = tokio::sync::watch::channel(Vec::<u64>::new());
     let conn = peer.conn.clone();
+    let mic_conn = peer.conn.clone();
     let recovered = Arc::new(AtomicU64::new(0));
     let audio_packets = Arc::new(AtomicU64::new(0));
+    let mic_packets_sent = Arc::new(AtomicU64::new(0));
     let network_recovered = recovered.clone();
     let network_audio_packets = audio_packets.clone();
+    let mic_packets_tx = mic_packets_sent.clone();
+    let mic_gate_tx = mic_gate.clone();
 
     let decode_shared = Arc::new(Mutex::new(DecodeShared::default()));
     let decode_pref_atomic = Arc::new(AtomicU8::new(0));
@@ -2278,11 +2307,35 @@ pub async fn run(
     });
 
     let writer_clipboard_gate = clipboard_gate.clone();
+    let writer_mic_gate = mic_gate.clone();
     let writer = tokio::spawn(run_outbound_writer(
         peer.send,
         command_rx,
         writer_clipboard_gate,
+        writer_mic_gate,
     ));
+
+    let mic_sender = tokio::spawn(async move {
+        while let Some(frame) = mic_rx.recv().await {
+            // Hard wire-level enforcement: drop any viewer mic datagram unless opt-in is active.
+            if !mic_gate_tx.is_enabled() {
+                continue;
+            }
+            let Some(mtu) = mic_conn.max_datagram_size() else {
+                continue;
+            };
+            if let Ok(packets) = fragments(&frame, mtu) {
+                for packet in packets {
+                    if !mic_gate_tx.is_enabled() {
+                        break;
+                    }
+                    if mic_conn.send_datagram(packet).is_ok() {
+                        mic_packets_tx.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    });
 
     let result = tokio::task::block_in_place(|| {
         ui(
@@ -2292,17 +2345,21 @@ pub async fn run(
             export_vaapi_flag,
             command_tx,
             clipboard_gate,
+            mic_tx,
+            mic_gate,
             wake,
             &request,
             separate,
             fullscreen,
             grab,
+            initial_mic,
             auto_pick_display,
             hotkeys,
             scale_override,
             duration,
             touch_supported,
             clipboard_supported,
+            mic_supported,
         )
     });
 
@@ -2326,6 +2383,7 @@ pub async fn run(
     control.abort();
     network.abort();
     writer.abort();
+    mic_sender.abort();
     let _ = decode_thread.join();
     if let Some(audio) = audio_thread {
         let _ = audio.join();
@@ -2336,6 +2394,7 @@ pub async fn run(
     stats.negotiated_capabilities = negotiated_capabilities;
     stats.fec_recovered_frames = recovered.load(Ordering::Relaxed);
     stats.audio_packets = audio_packets.load(Ordering::Relaxed);
+    stats.mic_packets_sent = mic_packets_sent.load(Ordering::Relaxed);
     if let Some((kind, rtt)) = path {
         stats.selected_path = kind;
         stats.path_rtt_ms = Some(rtt);
@@ -2348,15 +2407,65 @@ pub async fn run(
     Ok(())
 }
 
+struct ViewerMicCapture {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ViewerMicCapture {
+    fn start(mic_tx: mpsc::Sender<MediaFrame>, mic_gate: Arc<audio::MicSendGate>) -> Result<Self> {
+        let mut capture = audio::MicCapture::new()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_w = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("mic-capture".into())
+            .spawn(move || {
+                while !stop_w.load(Ordering::Acquire) {
+                    match capture.frame() {
+                        Ok(Some(frame)) => {
+                            if mic_gate.is_enabled() {
+                                let _ = mic_tx.try_send(frame);
+                            }
+                        }
+                        Ok(None) => (),
+                        Err(e) => {
+                            eprintln!("Microphone capture stopped ({e:#})");
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for ViewerMicCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 async fn run_outbound_writer<W: tokio::io::AsyncWrite + Unpin>(
     mut send: W,
     mut command_rx: mpsc::Receiver<ClientMessage>,
     clipboard_gate: Arc<ClipboardSendGate>,
+    mic_gate: Arc<audio::MicSendGate>,
 ) {
     while let Some(message) = command_rx.recv().await {
         // Hard wire-level enforcement: drop outbound local clipboard data unless
         // per-session local->remote sync is enabled or an explicit one-shot permit was granted.
         if !clipboard_gate.allow_outbound_message(&message) {
+            continue;
+        }
+        // Hard wire-level enforcement: never request remote virtual mic activation unless the
+        // session's opt-in microphone gate is explicitly enabled.
+        if matches!(message, ClientMessage::SetMic { enabled: true }) && !mic_gate.is_enabled() {
             continue;
         }
         if write_message(&mut send, &message).await.is_err() {
@@ -2373,17 +2482,21 @@ fn ui(
     export_vaapi_flag: Arc<AtomicBool>,
     commands: mpsc::Sender<ClientMessage>,
     clipboard_gate: Arc<ClipboardSendGate>,
+    mic_tx: mpsc::Sender<MediaFrame>,
+    mic_gate: Arc<audio::MicSendGate>,
     wake: Arc<WakeFd>,
     request: &StreamRequest,
     separate: bool,
     initial_fullscreen: bool,
     initial_grab: bool,
+    initial_mic: bool,
     auto_pick_display: bool,
     hotkey_config: HotkeyConfig,
     scale_override: Option<f32>,
     duration: Option<u64>,
     touch_supported: bool,
     clipboard_supported: bool,
+    mic_supported: bool,
 ) -> Result<Stats> {
     let mut stats = Stats {
         decoder: "FFmpeg H264 software; NV12 upload".into(),
@@ -2458,6 +2571,9 @@ fn ui(
     let mut fullscreen = initial_fullscreen;
     let mut grab_desired = initial_grab && input_allowed && hotkey_config.is_enabled();
     let mut grab_canvas: Option<u64> = None;
+    let mic_can_send = mic_supported && input_allowed;
+    let mut mic_capture: Option<ViewerMicCapture> = None;
+    let mut pending_initial_mic = initial_mic;
     let mut active_canvas_id: Option<u64> = None;
     let mut current_gl_canvas: Option<u64> = None;
     let configure_canvas_renderer = |canvas: &Canvas,
@@ -2537,7 +2653,7 @@ fn ui(
                         if !matches!(host_status, StreamStatus::Active) {
                             last_frame = Instant::now();
                             if drm_presenter.is_none() && canvases.is_empty() {
-                                let mut canvas = Canvas::new("IrohView", clipboard.direction(), 1280, 720, scale_override)?;
+                                let mut canvas = Canvas::new("IrohView", clipboard.direction(), mic_capture.is_some(), 1280, 720, scale_override)?;
                                 canvas.set_cursor_mode(input_active, request.local_isolated_input);
                                 if fullscreen {
                                     canvas.window.set_fullscreen(true);
@@ -2585,6 +2701,41 @@ fn ui(
                         && let Some(worker) = &clipboard_worker
                     {
                         worker.set_text(to_apply);
+                    }
+                }
+                ServerMessage::MicStatus { active, detail } => {
+                    if active {
+                        if mic_capture.is_some() {
+                            let sub = if detail.is_empty() {
+                                "Viewer mic streaming to remote host (Ctrl+Alt+Shift+U to mute)"
+                                    .into()
+                            } else {
+                                format!("Remote source: {detail} (Ctrl+Alt+Shift+U to mute)")
+                            };
+                            toast = Some((
+                                "MICROPHONE LIVE (LOCAL -> REMOTE)".into(),
+                                sub,
+                                Accent::Coral,
+                                Instant::now(),
+                            ));
+                        }
+                    } else if mic_capture.is_some() {
+                        mic_gate.set_enabled(false);
+                        mic_capture = None;
+                        let dir = clipboard.direction();
+                        for canvas in canvases.values() {
+                            canvas.set_status_title(dir, false);
+                        }
+                        toast = Some((
+                            "MICROPHONE UNAVAILABLE ON HOST".into(),
+                            if detail.is_empty() {
+                                "Host stopped virtual microphone".into()
+                            } else {
+                                detail
+                            },
+                            Accent::Amber,
+                            Instant::now(),
+                        ));
                     }
                 }
                 ServerMessage::Encoder {
@@ -2639,7 +2790,7 @@ fn ui(
                             && let std::collections::hash_map::Entry::Vacant(entry) =
                                 canvases.entry(0)
                         {
-                            let mut canvas = Canvas::new("IrohView", clipboard.direction(), 1280, 720, scale_override)?;
+                            let mut canvas = Canvas::new("IrohView", clipboard.direction(), mic_capture.is_some(), 1280, 720, scale_override)?;
                             canvas.set_cursor_mode(input_active, request.local_isolated_input);
                             if fullscreen {
                                 canvas.window.set_fullscreen(true);
@@ -2669,6 +2820,7 @@ fn ui(
                             let mut canvas = Canvas::new(
                                 if separate { &source.title } else { "IrohView" },
                                 clipboard.direction(),
+                                mic_capture.is_some(),
                                 if separate { source.width } else { 1280 },
                                 if separate { source.height } else { 720 },
                                 scale_override,
@@ -2754,6 +2906,10 @@ fn ui(
         }
 
         let mut pending_actions: Vec<CardAction> = Vec::new();
+        if pending_initial_mic {
+            pending_initial_mic = false;
+            pending_actions.push(CardAction::ToggleMic);
+        }
         for (&canvas_id, canvas) in canvases.iter_mut() {
             let events = canvas.window.events();
             let mut idx = 0;
@@ -3233,6 +3389,65 @@ fn ui(
                     last_frame = Instant::now();
                     toast = Some(selection_toast(&selection, &monitors));
                 }
+                CardAction::ToggleMic => {
+                    if mic_capture.is_some() {
+                        mic_gate.set_enabled(false);
+                        mic_capture = None;
+                        let _ = commands.try_send(ClientMessage::SetMic { enabled: false });
+                        let dir = clipboard.direction();
+                        for canvas in canvases.values() {
+                            canvas.set_status_title(dir, false);
+                        }
+                        toast = Some((
+                            "MICROPHONE MUTED".into(),
+                            "Viewer microphone capture closed".into(),
+                            Accent::Blue,
+                            Instant::now(),
+                        ));
+                    } else if !mic_supported {
+                        toast = Some((
+                            "MICROPHONE UNAVAILABLE".into(),
+                            "Remote host does not support microphone forwarding".into(),
+                            Accent::Amber,
+                            Instant::now(),
+                        ));
+                    } else if !input_allowed {
+                        toast = Some((
+                            "MICROPHONE BLOCKED".into(),
+                            "Read-only session (--no-input) blocks viewer -> remote mic".into(),
+                            Accent::Amber,
+                            Instant::now(),
+                        ));
+                    } else {
+                        match ViewerMicCapture::start(mic_tx.clone(), mic_gate.clone()) {
+                            Ok(cap_handle) => {
+                                mic_gate.set_enabled(true);
+                                mic_capture = Some(cap_handle);
+                                let _ = commands.try_send(ClientMessage::SetMic { enabled: true });
+                                let dir = clipboard.direction();
+                                for canvas in canvases.values() {
+                                    canvas.set_status_title(dir, true);
+                                }
+                                toast = Some((
+                                    "MICROPHONE LIVE (LOCAL -> REMOTE)".into(),
+                                    "Streaming viewer mic to host (Ctrl+Alt+Shift+U to mute)".into(),
+                                    Accent::Coral,
+                                    Instant::now(),
+                                ));
+                            }
+                            Err(e) => {
+                                mic_gate.set_enabled(false);
+                                eprintln!("Microphone capture unavailable ({e:#})");
+                                toast = Some((
+                                    "MICROPHONE UNAVAILABLE".into(),
+                                    format!("{e:#}"),
+                                    Accent::Amber,
+                                    Instant::now(),
+                                ));
+                            }
+                        }
+                    }
+                }
                 CardAction::ToggleSwitcher => {
                     if matches!(modal, ModalOverlay::Switcher { .. }) {
                         modal = ModalOverlay::None;
@@ -3405,7 +3620,7 @@ fn ui(
                             }
                             let dir = clipboard.direction();
                             for canvas in canvases.values() {
-                                canvas.set_clipboard_title(dir);
+                                canvas.set_status_title(dir, mic_capture.is_some());
                             }
                             toast = Some(if enabled {
                                 (
@@ -3711,6 +3926,8 @@ fn ui(
                     input_grabbed: grab_canvas.is_some(),
                     clipboard_direction: clipboard.direction(),
                     clipboard_can_send: clipboard.can_send_to_remote(),
+                    mic_live: mic_capture.is_some(),
+                    mic_can_send,
                 }),
                 ModalOverlay::Cheatsheet => Some(OverlaySpec::Cheatsheet {
                     config: hotkey_state.config.clone(),
@@ -3737,6 +3954,18 @@ fn ui(
                 title: format!("HOTKEYS ({})", hotkey_state.config.style.label()),
                 lines,
                 accent: Accent::Blue,
+            })
+        } else if mic_capture.is_some() && clipboard.direction() == ClipboardDirection::TwoWay {
+            Some(OverlaySpec::CornerBadge {
+                label: "MIC: LIVE + CLIP: 2-WAY  [CLICK TO MUTE MIC]".into(),
+                accent: Accent::Coral,
+                action: CardAction::ToggleMic,
+            })
+        } else if mic_capture.is_some() {
+            Some(OverlaySpec::CornerBadge {
+                label: "MIC: LIVE  [CLICK TO MUTE]".into(),
+                accent: Accent::Coral,
+                action: CardAction::ToggleMic,
             })
         } else if clipboard.direction() == ClipboardDirection::TwoWay {
             Some(OverlaySpec::CornerBadge {
@@ -3919,6 +4148,7 @@ fn hotkey_to_card_action(
         HotkeyAction::ToggleInput => Some(CardAction::ToggleInput),
         HotkeyAction::ToggleClipboardSend => Some(CardAction::ToggleClipboardSend),
         HotkeyAction::SendClipboardOnce => Some(CardAction::SendClipboardOnce),
+        HotkeyAction::ToggleMic => Some(CardAction::ToggleMic),
         HotkeyAction::Quit => Some(CardAction::CloseViewer),
     }
 }
@@ -4292,19 +4522,43 @@ mod tests {
             let (client_write, mut server_read) = tokio::io::duplex(64 * 1024);
             let (tx, rx) = mpsc::channel(16);
             let gate = Arc::new(ClipboardSendGate::new());
-            let writer_task = tokio::spawn(run_outbound_writer(client_write, rx, gate.clone()));
+            let mic_gate = Arc::new(audio::MicSendGate::new());
+            let writer_task = tokio::spawn(run_outbound_writer(
+                client_write,
+                rx,
+                gate.clone(),
+                mic_gate.clone(),
+            ));
 
-            // 1. Default state: outbound host->guest clipboard MUST be dropped before the wire.
+            // 1. Default state: outbound host->guest clipboard and un-gated mic enable MUST be
+            //    dropped before the wire.
             tx.send(ClientMessage::Clipboard {
                 text: ClipboardText::new("host-secret-password".into()).unwrap(),
             })
             .await
             .unwrap();
+            tx.send(ClientMessage::SetMic { enabled: true }).await.unwrap();
             tx.send(ClientMessage::Keyframe(1)).await.unwrap();
             let first: ClientMessage = read_message(&mut server_read).await.unwrap();
             assert!(
                 matches!(first, ClientMessage::Keyframe(1)),
-                "expected blocked clipboard to never reach wire, got {first:?}"
+                "expected blocked clipboard/mic to never reach wire, got {first:?}"
+            );
+
+            // 1b. Explicit mic opt-in allows SetMic(true) and SetMic(false) to reach wire.
+            mic_gate.set_enabled(true);
+            tx.send(ClientMessage::SetMic { enabled: true }).await.unwrap();
+            let mic_on: ClientMessage = read_message(&mut server_read).await.unwrap();
+            assert!(
+                matches!(mic_on, ClientMessage::SetMic { enabled: true }),
+                "expected opted-in SetMic(true), got {mic_on:?}"
+            );
+            mic_gate.set_enabled(false);
+            tx.send(ClientMessage::SetMic { enabled: false }).await.unwrap();
+            let mic_off: ClientMessage = read_message(&mut server_read).await.unwrap();
+            assert!(
+                matches!(mic_off, ClientMessage::SetMic { enabled: false }),
+                "expected SetMic(false), got {mic_off:?}"
             );
 
             // 2. Explicit one-shot permit sends exactly ONE clipboard message, then blocks again.

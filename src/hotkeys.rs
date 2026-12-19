@@ -369,6 +369,7 @@ impl HotkeyConfig {
         rows.push(("Pause/Resume Input".into(), fmt("I", "I")));
         rows.push(("Send Clipboard Once".into(), fmt("V", "V")));
         rows.push(("Toggle Local->Remote Clip".into(), fmt("C", "C")));
+        rows.push(("Toggle Mic -> Remote".into(), fmt("U", "U")));
         let help_bind = match (self.chord, self.escape_key) {
             (Some(c), Some(e)) => format!("{}+H  |  Hold {}", c.display(), e.label),
             (Some(c), None) => format!("{}+H", c.display()),
@@ -394,7 +395,7 @@ impl HotkeyConfig {
                         e.label
                     ),
                     format!(
-                        "[X] Fullscreen   [Z / Tap {}] Grab   [V] Send Clip   [C] 2-Way Clip   [H] Help",
+                        "[X] Fullscreen   [Z / Tap {}] Grab   [V/C] Clip   [U] Mic   [H] Help",
                         e.label
                     ),
                 ]
@@ -403,7 +404,7 @@ impl HotkeyConfig {
                 let p = c.display();
                 vec![
                     format!("{p}:  [F1-F12 / 1-9] Screen   [0] Layout   [M] Switcher"),
-                    "[X] Fullscreen   [Z] Grab   [V] Send Clip   [C] 2-Way Clip   [H] Help".into(),
+                    "[X] Fullscreen   [Z] Grab   [V/C] Clip   [U] Mic   [H] Help".into(),
                 ]
             }
             (None, Some(e)) => {
@@ -411,7 +412,7 @@ impl HotkeyConfig {
                 vec![
                     format!("{k}:  [1-9 / F1-F12] Screen   [0] Layout   [M] Switcher"),
                     format!(
-                        "[F] Fullscreen   [Tap {k}] Grab   [V] Send Clip   [C] 2-Way Clip   [Hold {k}] Help"
+                        "[F] Fullscreen   [Tap {k}] Grab   [V/C] Clip   [U] Mic   [Hold {k}] Help"
                     ),
                 ]
             }
@@ -432,6 +433,7 @@ pub enum HotkeyAction {
     ToggleInput,
     ToggleClipboardSend,
     SendClipboardOnce,
+    ToggleMic,
     Quit,
 }
 
@@ -575,6 +577,8 @@ pub fn map_action_keysym(keysym: u64, reverse_tab: bool) -> Option<HotkeyAction>
         0x43 | 0x63 => Some(HotkeyAction::ToggleClipboardSend),
         // V/v -> One-shot send local clipboard text to remote
         0x56 | 0x76 => Some(HotkeyAction::SendClipboardOnce),
+        // U/u -> Toggle opt-in viewer microphone -> remote virtual microphone
+        0x55 | 0x75 => Some(HotkeyAction::ToggleMic),
         // Q/q -> Quit viewer
         0x51 | 0x71 => Some(HotkeyAction::Quit),
         _ => None,
@@ -667,6 +671,12 @@ mod tests {
         assert_eq!(
             state.handle_key(0x76, 55, mods, true),
             (true, Some(HotkeyAction::SendClipboardOnce))
+        );
+
+        // Ctrl+Alt+Shift+U -> toggle opt-in viewer microphone -> remote virtual mic
+        assert_eq!(
+            state.handle_key(0x75, 30, mods, true),
+            (true, Some(HotkeyAction::ToggleMic))
         );
 
         // Plain X without chord passes through to remote host.

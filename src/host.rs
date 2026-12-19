@@ -52,6 +52,65 @@ impl Drop for ConnectionGuard {
         self.0.close(0u32.into(), b"session ended");
     }
 }
+
+struct HostMicSession {
+    tx: Option<std::sync::mpsc::SyncSender<MediaFrame>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    source_name: String,
+    description: String,
+}
+
+impl HostMicSession {
+    fn start(client: EndpointId) -> Result<Self> {
+        let mut vmic = audio::VirtualMic::new()?;
+        let source_name = vmic.source_name().to_owned();
+        let description = vmic.description().to_owned();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<MediaFrame>(8);
+        let thread = std::thread::Builder::new()
+            .name("mic-playback".into())
+            .spawn(move || {
+                let mut active = false;
+                loop {
+                    let frame = if active {
+                        match rx.recv_timeout(audio::PLAYBACK_IDLE_TIMEOUT) {
+                            Ok(frame) => frame,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                vmic.on_idle();
+                                active = false;
+                                continue;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(frame) => frame,
+                            Err(_) => break,
+                        }
+                    };
+                    if let Err(e) = vmic.play(&frame) {
+                        eprintln!("Viewer {client}: virtual microphone playback stopped ({e:#})");
+                        break;
+                    }
+                    active = true;
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            thread: Some(thread),
+            source_name,
+            description,
+        })
+    }
+}
+
+impl Drop for HostMicSession {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
 struct ReaderGuard(tokio::task::JoinHandle<()>);
 impl Drop for ReaderGuard {
     fn drop(&mut self) {
@@ -1717,6 +1776,10 @@ async fn serve(
     let audio_requested = request.audio;
     let clipboard_requested = request.clipboard && caps.has(cap::CLIPBOARD);
     let clipboard_input_allowed = clipboard_requested && request.input;
+    let mic_capable = caps.has(cap::MIC);
+    let mic_allowed = mic_capable && request.input;
+    let mut mic_session: Option<HostMicSession> = None;
+    let mut mic_reassembler = Reassembler::default();
     let min_fec = request.fec;
     let explicit_intra_refresh = request.intra_refresh;
     let mut fec = request.fec;
@@ -1968,7 +2031,115 @@ async fn serve(
                             worker.set_text(text.into_inner());
                         }
                     }
+                    ClientMessage::SetMic { enabled } => {
+                        if !mic_capable {
+                            continue;
+                        }
+                        if enabled {
+                            if !mic_allowed {
+                                write_message(
+                                    &mut send,
+                                    &ServerMessage::MicStatus {
+                                        active: false,
+                                        detail: "session is read-only (--no-input)".into(),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
+                            if let Some(session) = &mic_session {
+                                write_message(
+                                    &mut send,
+                                    &ServerMessage::MicStatus {
+                                        active: true,
+                                        detail: format!(
+                                            "{} ({})",
+                                            session.description, session.source_name
+                                        ),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
+                            mic_reassembler = Reassembler::default();
+                            match tokio::task::spawn_blocking(move || HostMicSession::start(client))
+                                .await
+                            {
+                                Ok(Ok(session)) => {
+                                    let detail = format!(
+                                        "{} ({})",
+                                        session.description, session.source_name
+                                    );
+                                    eprintln!(
+                                        "Viewer {client}: virtual microphone active ({detail})"
+                                    );
+                                    mic_session = Some(session);
+                                    write_message(
+                                        &mut send,
+                                        &ServerMessage::MicStatus {
+                                            active: true,
+                                            detail,
+                                        },
+                                    )
+                                    .await?;
+                                }
+                                Ok(Err(e)) => {
+                                    let detail = format!("{e:#}");
+                                    eprintln!(
+                                        "Viewer {client}: virtual microphone unavailable ({detail})"
+                                    );
+                                    write_message(
+                                        &mut send,
+                                        &ServerMessage::MicStatus {
+                                            active: false,
+                                            detail,
+                                        },
+                                    )
+                                    .await?;
+                                }
+                                Err(e) => {
+                                    let detail = format!("{e:#}");
+                                    write_message(
+                                        &mut send,
+                                        &ServerMessage::MicStatus {
+                                            active: false,
+                                            detail,
+                                        },
+                                    )
+                                    .await?;
+                                }
+                            }
+                        } else {
+                            if let Some(session) = mic_session.take() {
+                                let _ = tokio::task::spawn_blocking(move || drop(session)).await;
+                                eprintln!("Viewer {client}: virtual microphone stopped");
+                            }
+                            mic_reassembler = Reassembler::default();
+                            write_message(
+                                &mut send,
+                                &ServerMessage::MicStatus {
+                                    active: false,
+                                    detail: String::new(),
+                                },
+                            )
+                            .await?;
+                        }
+                    }
                     _ => (),
+                }
+            }
+            packet = conn.read_datagram(), if mic_allowed => {
+                if let Ok(packet) = packet
+                    && let Some(session) = &mic_session
+                    && packet.len() >= HEADER
+                {
+                    let src = u64::from_be_bytes(packet[4..12].try_into().unwrap());
+                    if src == MIC_AUDIO_SOURCE
+                        && let Ok(Some(frame)) = mic_reassembler.push(&packet)
+                        && let Some(mic_tx) = &session.tx
+                    {
+                        let _ = mic_tx.try_send(frame);
+                    }
                 }
             }
             output = rx.recv() => {
@@ -2029,6 +2200,7 @@ async fn serve(
                                 caps.has(cap::CURSOR)
                             }
                             ServerMessage::Clipboard { .. } => clipboard_requested,
+                            ServerMessage::MicStatus { .. } => mic_capable,
                         };
                         if send_allowed {
                             write_message(&mut send, &message).await?;
@@ -2128,6 +2300,9 @@ async fn serve(
     }
     drop(reader);
     stop.store(true, Ordering::Relaxed);
+    if let Some(session) = mic_session.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(session)).await;
+    }
     if let Some(handle) = input_thread {
         let _ = tokio::task::spawn_blocking(move || {
             let _ = handle.join();

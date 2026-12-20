@@ -20,6 +20,9 @@ impl Drop for XvfbGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let num = self.display.trim_start_matches(':');
+        let _ = std::fs::remove_file(format!("/tmp/.X{num}-lock"));
+        let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{num}"));
     }
 }
 

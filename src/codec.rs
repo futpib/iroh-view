@@ -1551,6 +1551,15 @@ impl Decoder {
                 }
                 for path in paths {
                     let c_path = path.as_deref().and_then(|s| CString::new(s).ok());
+                    let _xext = if c_path.is_none() {
+                        // FFmpeg's NULL-device VAAPI probe falls back to XOpenDisplay(NULL) +
+                        // libva-x11 + XCloseDisplay; ensure XInitThreads() has completed and
+                        // serialize against libXext/libXi extension teardown.
+                        let _ = crate::x11::init();
+                        Some(crate::x11::lock_xext())
+                    } else {
+                        None
+                    };
                     let mut device = ptr::null_mut();
                     if ff::ffi::av_hwdevice_ctx_create(
                         &mut device,

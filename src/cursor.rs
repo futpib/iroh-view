@@ -160,6 +160,7 @@ impl CursorTracker {
     }
 
     pub(crate) fn open_named(name: Option<&str>) -> Result<Self> {
+        crate::x11::init()?;
         let xfixes = api()?;
         let x = xlib::Xlib::open().context("open libX11 for cursor tracker")?;
         let cname = name.map(std::ffi::CString::new).transpose()?;
@@ -168,12 +169,17 @@ impl CursorTracker {
         };
         ensure!(!display.is_null(), "XOpenDisplay failed for cursor tracker");
         let (mut ev_base, mut err_base) = (0, 0);
-        let ok = unsafe { (xfixes.query_extension)(display, &mut ev_base, &mut err_base) };
+        let ok = {
+            let _xext = crate::x11::lock_xext();
+            unsafe { (xfixes.query_extension)(display, &mut ev_base, &mut err_base) }
+        };
         if ok == 0 {
+            let _xext = crate::x11::lock_xext();
             unsafe { (x.XCloseDisplay)(display) };
             anyhow::bail!("XFixes extension not available on X server");
         }
         if let Some(select) = xfixes.select_cursor_input {
+            let _xext = crate::x11::lock_xext();
             unsafe {
                 let root = (x.XDefaultRootWindow)(display);
                 select(display, root, XFIXES_DISPLAY_CURSOR_NOTIFY_MASK);
@@ -205,7 +211,10 @@ impl CursorTracker {
                 cursor_notified = true;
             }
         }
-        let img_ptr = unsafe { (xfixes.get_cursor_image)(self.display) };
+        let img_ptr = {
+            let _xext = crate::x11::lock_xext();
+            unsafe { (xfixes.get_cursor_image)(self.display) }
+        };
         if img_ptr.is_null() {
             return Ok(CursorPoll {
                 shape: None,
@@ -261,6 +270,7 @@ impl CursorTracker {
 
 impl Drop for CursorTracker {
     fn drop(&mut self) {
+        let _xext = crate::x11::lock_xext();
         unsafe {
             (self.x.XCloseDisplay)(self.display);
         }

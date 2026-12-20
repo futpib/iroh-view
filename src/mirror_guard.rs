@@ -1005,44 +1005,76 @@ mod tests {
             return;
         }
 
-        struct XvfbGuard(Child);
+        use std::io::{BufRead, BufReader};
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::CommandExt;
+
+        struct XvfbGuard {
+            child: Child,
+            display: String,
+        }
         impl Drop for XvfbGuard {
             fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let num = self.display.trim_start_matches(':');
+                let _ = std::fs::remove_file(format!("/tmp/.X{num}-lock"));
+                let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{num}"));
             }
         }
 
-        // Find a free display number and start Xvfb.
-        let mut started = None;
-        for num in 170..220u32 {
-            let lock = format!("/tmp/.X{num}-lock");
-            if std::path::Path::new(&lock).exists() {
-                continue;
-            }
-            let disp = format!(":{num}");
-            let Ok(child) = Command::new("Xvfb")
-                .args([&disp, "-screen", "0", "640x480x24", "-nolisten", "tcp"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            else {
-                continue;
-            };
-            let guard = XvfbGuard(child);
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < deadline {
-                if let Ok((conn, screen)) = x11rb::connect(Some(&disp)) {
-                    started = Some((disp, guard, conn, screen));
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            if started.is_some() {
-                break;
-            }
+        // Let Xvfb pick an unused display atomically via `-displayfd` so parallel tests never
+        // collide on fixed display numbers or leak lock/socket files.
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return;
         }
-        let (disp, _xvfb, conn, screen_num) = started.expect("failed to start Xvfb");
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        let mut cmd = Command::new("Xvfb");
+        cmd.args([
+            "-noreset",
+            "-screen",
+            "0",
+            "640x480x24",
+            "-nolisten",
+            "tcp",
+            "-displayfd",
+            &write_fd.to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(write_fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn();
+        unsafe { libc::close(write_fd) };
+        let Ok(mut child) = child else {
+            unsafe { libc::close(read_fd) };
+            eprintln!("Xvfb not available; skipping live mirror_guard test");
+            return;
+        };
+        let mut reader = BufReader::new(unsafe { std::fs::File::from_raw_fd(read_fd) });
+        let mut num_buf = String::new();
+        let _ = reader.read_line(&mut num_buf);
+        let num = num_buf.trim();
+        if num.is_empty() {
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("Xvfb failed to report display; skipping live mirror_guard test");
+            return;
+        }
+        let disp = format!(":{num}");
+        let _xvfb = XvfbGuard {
+            child,
+            display: disp.clone(),
+        };
+        let (conn, screen_num) = x11rb::connect(Some(&disp)).expect("connect to Xvfb");
         let root = conn.setup().roots[screen_num].root;
         let depth = conn.setup().roots[screen_num].root_depth;
 

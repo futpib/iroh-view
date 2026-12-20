@@ -11,6 +11,11 @@ use std::{
 };
 use x11_dl::{glx, xcursor, xinput, xinput2, xlib, xrandr, xshm, xtest};
 
+pub(crate) fn lock_xext() -> std::sync::MutexGuard<'static, ()> {
+    static XEXT_LOCK: Mutex<()> = Mutex::new(());
+    XEXT_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn init() -> Result<()> {
     static INIT: Once = Once::new();
     let x = xlib::Xlib::open()?;
@@ -244,6 +249,7 @@ impl Display {
         }];
         unsafe {
             if let Ok(randr) = xrandr::Xrandr::open() {
+                let _xext = lock_xext();
                 let mut count = 0;
                 let monitors = (randr.XRRGetMonitors)(self.raw, self.root(), 1, &mut count);
                 if !monitors.is_null() {
@@ -570,6 +576,7 @@ impl Display {
         let cy = i64::from(y) + i64::from(h) / 2;
         unsafe {
             let randr = xrandr::Xrandr::open().ok()?;
+            let _xext = lock_xext();
             let mut count = 0;
             let monitors = (randr.XRRGetMonitors)(self.raw, self.root(), 1, &mut count);
             if monitors.is_null() || count <= 0 {
@@ -727,6 +734,7 @@ impl Display {
             return false;
         };
         unsafe {
+            let _xext = lock_xext();
             let (mut ev, mut err) = (0, 0);
             if (fns.query)(self.raw, &mut ev, &mut err) == 0 || (fns.capable)(self.raw) == 0 {
                 return false;
@@ -741,6 +749,7 @@ impl Display {
     pub fn wake_display(&self) -> Result<()> {
         unsafe {
             if let Some(fns) = Self::dpms_fns() {
+                let _xext = lock_xext();
                 let (mut ev, mut err) = (0, 0);
                 if (fns.query)(self.raw, &mut ev, &mut err) != 0 && (fns.capable)(self.raw) != 0 {
                     // DPMSModeOn == 0
@@ -1144,6 +1153,10 @@ impl Display {
 
 impl Drop for Display {
     fn drop(&mut self) {
+        // Upstream libXext (`xge_close_display`) and libXi (`XInputClose`) free their global
+        // `XExtensionInfo` structs when `ndisplays` hits 0 inside `XCloseDisplay` without locking
+        // against concurrent `XextAddDisplay`/`XextFindDisplay` calls on other threads.
+        let _xext = lock_xext();
         unsafe {
             (self.x.XCloseDisplay)(self.raw);
         }
@@ -1285,6 +1298,7 @@ impl Capture {
         unsafe {
             let mut pixmap = 0;
             if composite {
+                let _xext = lock_xext();
                 let (mut event, mut error) = (0, 0);
                 ensure!(
                     composite::XCompositeQueryExtension(display.raw, &mut event, &mut error) != 0,
@@ -1311,16 +1325,19 @@ impl Capture {
                 "capture requires an 8-bit TrueColor visual"
             );
             let mut info: Box<xshm::XShmSegmentInfo> = Box::new(std::mem::zeroed());
-            let image = (shm.XShmCreateImage)(
-                display.raw,
-                attr.visual,
-                attr.depth as u32,
-                xlib::ZPixmap,
-                ptr::null_mut(),
-                &mut *info,
-                source.width,
-                source.height,
-            );
+            let image = {
+                let _xext = lock_xext();
+                (shm.XShmCreateImage)(
+                    display.raw,
+                    attr.visual,
+                    attr.depth as u32,
+                    xlib::ZPixmap,
+                    ptr::null_mut(),
+                    &mut *info,
+                    source.width,
+                    source.height,
+                )
+            };
             ensure!(!image.is_null(), "XShmCreateImage failed");
             let size = (*image).bytes_per_line as usize * source.height as usize;
             info.shmid = libc::shmget(libc::IPC_PRIVATE, size, libc::IPC_CREAT | 0o600);
@@ -1336,8 +1353,11 @@ impl Capture {
             }
             info.readOnly = 0;
             (*image).data = info.shmaddr;
-            (shm.XShmAttach)(display.raw, &mut *info);
-            (display.x.XSync)(display.raw, 0);
+            {
+                let _xext = lock_xext();
+                (shm.XShmAttach)(display.raw, &mut *info);
+                (display.x.XSync)(display.raw, 0);
+            }
             libc::shmctl(info.shmid, libc::IPC_RMID, ptr::null_mut());
             let dpi_scale =
                 display.dpi_scale_for_rect(source.x, source.y, source.width, source.height);
@@ -1473,10 +1493,11 @@ impl Capture {
             } else {
                 (self.display.root(), self.source.x, self.source.y)
             };
-            ensure!(
-                (self.shm.XShmGetImage)(self.display.raw, drawable, self.image, x, y, !0) != 0,
-                "capture source unavailable"
-            );
+            let shm_ok = {
+                let _xext = lock_xext();
+                (self.shm.XShmGetImage)(self.display.raw, drawable, self.image, x, y, !0) != 0
+            };
+            ensure!(shm_ok, "capture source unavailable");
             ensure!(
                 (*self.image).bits_per_pixel == 32 && (*self.image).byte_order == xlib::LSBFirst,
                 "capture requires 32-bit little-endian pixels"
@@ -1542,6 +1563,7 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        let _xext = lock_xext();
         unsafe {
             (self.shm.XShmDetach)(self.display.raw, &mut *self.info);
             (self.display.x.XSync)(self.display.raw, 0);
@@ -1559,7 +1581,6 @@ impl Drop for Capture {
 }
 
 const MPX_MASTER_BASE: &str = "iroh-view";
-static MPX_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 fn is_reusable_mpx_master_name(name: &str) -> bool {
     name == "iroh-view pointer"
@@ -1642,7 +1663,7 @@ impl MpxDevice {
     /// triggers a double-free in Qt 6's `QXcbConnection::xi2SetupDevices()` (QTBUG-146876)
     /// and segfaults every running Qt 6 XCB application on the desktop (e.g. Konsole, kmux).
     fn acquire(display: &Display) -> Result<Self> {
-        let _guard = MPX_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_xext();
         let xi2 = xinput2::XInput2::open()?;
         let xi1 = xinput::XInput::open()?;
         unsafe {
@@ -1703,6 +1724,7 @@ impl MpxDevice {
     /// Release client-side XDevice handles, clear MPX keyboard focus, and park the idle
     /// pointer at the bottom-right corner without calling `XIRemoveMaster` (QTBUG-146876).
     fn release(&mut self, display: &Display, test: &xtest::Xf86vmode) {
+        let _xext = lock_xext();
         unsafe {
             if self.master_keyboard_id > 0 {
                 let _ = (self.xi2.XISetFocus)(
@@ -1809,10 +1831,13 @@ impl InputSink {
     ) -> Result<Self> {
         let display = Display::open_named(display_name)?;
         let test = xtest::Xf86vmode::open()?;
-        unsafe {
-            // Remain impervious to XGrabServer calls from screen lockers or window managers.
-            (test.XTestGrabControl)(display.raw, 1);
-            (display.x.XFlush)(display.raw);
+        {
+            let _xext = lock_xext();
+            unsafe {
+                // Remain impervious to XGrabServer calls from screen lockers or window managers.
+                (test.XTestGrabControl)(display.raw, 1);
+                (display.x.XFlush)(display.raw);
+            }
         }
         let mpx = if isolated {
             match MpxDevice::acquire(&display) {
@@ -1882,6 +1907,7 @@ impl InputSink {
 
     fn release_xtest_all(&mut self) {
         let d = &self.display;
+        let _xext = lock_xext();
         unsafe {
             for code in self.keys.drain() {
                 if let Some(mpx) = &self.mpx {
@@ -2163,6 +2189,7 @@ impl InputSink {
                             return;
                         }
                     }
+                    let _xext = lock_xext();
                     if let Some(mpx) = &self.mpx {
                         let mut axes = [root_x, root_y];
                         (self.test.XTestFakeDeviceMotionEvent)(
@@ -2199,6 +2226,7 @@ impl InputSink {
                                 {
                                     self.raise_window(s.id);
                                 }
+                                let _xext = lock_xext();
                                 (mpx.xi2.XISetFocus)(
                                     d.raw,
                                     mpx.master_keyboard_id,
@@ -2208,6 +2236,7 @@ impl InputSink {
                             } else if let Some((rx, ry)) = self.last_pointer_pos
                                 && let Some(win) = d.client_window_at(rx, ry)
                             {
+                                let _xext = lock_xext();
                                 (mpx.xi2.XISetFocus)(
                                     d.raw,
                                     mpx.master_keyboard_id,
@@ -2215,6 +2244,7 @@ impl InputSink {
                                     xlib::CurrentTime,
                                 );
                             }
+                            let _xext = lock_xext();
                             (self.test.XTestFakeDeviceButtonEvent)(
                                 d.raw,
                                 mpx.slave_pointer,
@@ -2239,6 +2269,7 @@ impl InputSink {
                                     xlib::CurrentTime,
                                 );
                             }
+                            let _xext = lock_xext();
                             (self.test.XTestFakeButtonEvent)(d.raw, *button, 1, 0);
                         }
                         self.buttons.insert(*button);
@@ -2246,6 +2277,7 @@ impl InputSink {
                         if self.isolated && !self.buttons.contains(button) {
                             return;
                         }
+                        let _xext = lock_xext();
                         if let Some(mpx) = &self.mpx {
                             (self.test.XTestFakeDeviceButtonEvent)(
                                 d.raw,
@@ -2267,6 +2299,7 @@ impl InputSink {
                     let code = (d.x.XKeysymToKeycode)(d.raw, *keysym) as u32;
                     if code > 0 {
                         if let Some(mpx) = &self.mpx {
+                            let _xext = lock_xext();
                             if *down && s.kind == "window" {
                                 (mpx.xi2.XISetFocus)(
                                     d.raw,
@@ -2293,6 +2326,7 @@ impl InputSink {
                                     xlib::CurrentTime,
                                 );
                             }
+                            let _xext = lock_xext();
                             if *down && !self.keys.contains(&code) {
                                 let mut keys = [0i8; 32];
                                 (d.x.XQueryKeymap)(d.raw, keys.as_mut_ptr());
@@ -2486,7 +2520,10 @@ impl Xi2TouchState {
         let xi2 = xinput2::XInput2::open().ok()?;
         let mut major = 2;
         let mut minor = 2;
-        let rc = unsafe { (xi2.XIQueryVersion)(display.raw, &mut major, &mut minor) };
+        let rc = {
+            let _xext = lock_xext();
+            unsafe { (xi2.XIQueryVersion)(display.raw, &mut major, &mut minor) }
+        };
         if rc != 0 || major < 2 || (major == 2 && minor < 2) {
             return None;
         }
@@ -2506,6 +2543,7 @@ impl Xi2TouchState {
         let atom_orient = display.atom("Abs MT Orientation");
         let atom_pressure = display.atom("Abs MT Pressure");
 
+        let _xext = lock_xext();
         unsafe {
             let mut count = 0;
             let devs = (self.xi2.XIQueryDevice)(display.raw, xinput2::XIAllDevices, &mut count);
@@ -3134,44 +3172,48 @@ impl GlWindow {
                         let mut refresh_hier = false;
                         if let Some(xi) = self.xi2_touch.as_ref()
                             && cookie.extension == xi.opcode
-                            && (self.display.x.XGetEventData)(self.display.raw, &mut cookie) != 0
                         {
-                            match cookie.evtype {
-                                xinput2::XI_HierarchyChanged => {
-                                    refresh_hier = true;
-                                }
-                                xinput2::XI_TouchBegin
-                                | xinput2::XI_TouchUpdate
-                                | xinput2::XI_TouchEnd => {
-                                    if !cookie.data.is_null() {
-                                        let dev = &*(cookie.data as *const xinput2::XIDeviceEvent);
-                                        if let Some(vals) = xi.direct_devices.get(&dev.sourceid) {
-                                            let phase = match cookie.evtype {
-                                                xinput2::XI_TouchBegin => TouchPhase::Down,
-                                                xinput2::XI_TouchUpdate => TouchPhase::Motion,
-                                                _ => TouchPhase::Up,
-                                            };
-                                            let (major, minor, orientation, pressure) =
-                                                Xi2TouchState::decode_valuators(
-                                                    vals,
-                                                    &dev.valuators,
-                                                );
-                                            touch_ev = Some(WindowEvent::Touch {
-                                                id: dev.detail,
-                                                phase,
-                                                x: dev.event_x.round() as i32,
-                                                y: dev.event_y.round() as i32,
-                                                major,
-                                                minor,
-                                                orientation,
-                                                pressure,
-                                            });
+                            let _xext = lock_xext();
+                            if (self.display.x.XGetEventData)(self.display.raw, &mut cookie) != 0 {
+                                match cookie.evtype {
+                                    xinput2::XI_HierarchyChanged => {
+                                        refresh_hier = true;
+                                    }
+                                    xinput2::XI_TouchBegin
+                                    | xinput2::XI_TouchUpdate
+                                    | xinput2::XI_TouchEnd => {
+                                        if !cookie.data.is_null() {
+                                            let dev =
+                                                &*(cookie.data as *const xinput2::XIDeviceEvent);
+                                            if let Some(vals) = xi.direct_devices.get(&dev.sourceid)
+                                            {
+                                                let phase = match cookie.evtype {
+                                                    xinput2::XI_TouchBegin => TouchPhase::Down,
+                                                    xinput2::XI_TouchUpdate => TouchPhase::Motion,
+                                                    _ => TouchPhase::Up,
+                                                };
+                                                let (major, minor, orientation, pressure) =
+                                                    Xi2TouchState::decode_valuators(
+                                                        vals,
+                                                        &dev.valuators,
+                                                    );
+                                                touch_ev = Some(WindowEvent::Touch {
+                                                    id: dev.detail,
+                                                    phase,
+                                                    x: dev.event_x.round() as i32,
+                                                    y: dev.event_y.round() as i32,
+                                                    major,
+                                                    minor,
+                                                    orientation,
+                                                    pressure,
+                                                });
+                                            }
                                         }
                                     }
+                                    _ => (),
                                 }
-                                _ => (),
+                                (self.display.x.XFreeEventData)(self.display.raw, &mut cookie);
                             }
-                            (self.display.x.XFreeEventData)(self.display.raw, &mut cookie);
                         }
                         if refresh_hier
                             && let Some(xi) = self.xi2_touch.as_mut()
@@ -3387,6 +3429,9 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
+            let num = self.display.trim_start_matches(':');
+            let _ = std::fs::remove_file(format!("/tmp/.X{num}-lock"));
+            let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{num}"));
         }
     }
 
@@ -3472,6 +3517,7 @@ mod tests {
     }
 
     fn list_mpx_master_names(display: &Display) -> Vec<String> {
+        let _xext = lock_xext();
         let xi2 = xinput2::XInput2::open().unwrap();
         unsafe {
             let mut count = 0;
@@ -3512,7 +3558,10 @@ mod tests {
         // Park primary core pointer and keyboard focus on the viewer window.
         let test_ext = xtest::Xf86vmode::open().unwrap();
         unsafe {
-            (test_ext.XTestFakeMotionEvent)(observer.raw, observer.screen, 550, 150, 0);
+            {
+                let _xext = lock_xext();
+                (test_ext.XTestFakeMotionEvent)(observer.raw, observer.screen, 550, 150, 0);
+            }
             (observer.x.XSetInputFocus)(
                 observer.raw,
                 viewer_win,
@@ -3840,9 +3889,12 @@ mod tests {
             let d = Display::open_named(Some(&disp_for_click)).unwrap();
             let xt = xtest::Xf86vmode::open().unwrap();
             unsafe {
-                (xt.XTestFakeMotionEvent)(d.raw, d.screen, 200, 180, 0);
-                (xt.XTestFakeButtonEvent)(d.raw, 1, 1, 0);
-                (xt.XTestFakeButtonEvent)(d.raw, 1, 0, 0);
+                {
+                    let _xext = lock_xext();
+                    (xt.XTestFakeMotionEvent)(d.raw, d.screen, 200, 180, 0);
+                    (xt.XTestFakeButtonEvent)(d.raw, 1, 1, 0);
+                    (xt.XTestFakeButtonEvent)(d.raw, 1, 0, 0);
+                }
                 (d.x.XFlush)(d.raw);
             }
         });
@@ -3857,9 +3909,12 @@ mod tests {
             let d = Display::open_named(Some(&disp_for_cancel)).unwrap();
             let xt = xtest::Xf86vmode::open().unwrap();
             unsafe {
-                (xt.XTestFakeMotionEvent)(d.raw, d.screen, 200, 180, 0);
-                (xt.XTestFakeButtonEvent)(d.raw, 3, 1, 0);
-                (xt.XTestFakeButtonEvent)(d.raw, 3, 0, 0);
+                {
+                    let _xext = lock_xext();
+                    (xt.XTestFakeMotionEvent)(d.raw, d.screen, 200, 180, 0);
+                    (xt.XTestFakeButtonEvent)(d.raw, 3, 1, 0);
+                    (xt.XTestFakeButtonEvent)(d.raw, 3, 0, 0);
+                }
                 (d.x.XFlush)(d.raw);
             }
         });
@@ -3986,8 +4041,11 @@ mod tests {
             out
         };
         let tap_super = || unsafe {
-            (xt.XTestFakeKeyEvent)(injector.raw, super_code as u32, 1, 0);
-            (xt.XTestFakeKeyEvent)(injector.raw, super_code as u32, 0, 0);
+            {
+                let _xext = lock_xext();
+                (xt.XTestFakeKeyEvent)(injector.raw, super_code as u32, 1, 0);
+                (xt.XTestFakeKeyEvent)(injector.raw, super_code as u32, 0, 0);
+            }
             (injector.x.XSync)(injector.raw, 0);
             std::thread::sleep(Duration::from_millis(30));
         };
@@ -4055,7 +4113,10 @@ mod tests {
         // Move core pointer inside `win` so XFixes reports `win`'s defined cursor.
         let xt = xtest::Xf86vmode::open().unwrap();
         unsafe {
-            (xt.XTestFakeMotionEvent)(display.raw, display.screen, 120, 100, 0);
+            {
+                let _xext = lock_xext();
+                (xt.XTestFakeMotionEvent)(display.raw, display.screen, 120, 100, 0);
+            }
             (display.x.XSync)(display.raw, 0);
         }
 
@@ -4220,5 +4281,41 @@ mod tests {
             vec![b'p' as u64, 0xff0du64],
             "grabbed X11 screen locker must receive injected unlock keystrokes"
         );
+    }
+
+    #[test]
+    fn concurrent_libxext_and_libxi_lifecycle_does_not_corrupt_heap() {
+        init().unwrap();
+        let Some(xvfb) = spawn_xvfb() else {
+            eprintln!("Xvfb not available; skipping concurrent libXext/libXi stress test");
+            return;
+        };
+        let mut threads = Vec::new();
+        for worker in 0..4 {
+            let disp = xvfb.display.clone();
+            threads.push(std::thread::spawn(move || {
+                let xt = xtest::Xf86vmode::open().unwrap();
+                for i in 0..60 {
+                    let d = Display::open_named(Some(&disp)).unwrap();
+                    match (worker + i) % 3 {
+                        0 => {
+                            let names = list_mpx_master_names(&d);
+                            assert!(!names.is_empty());
+                        }
+                        1 => unsafe {
+                            let _xext = lock_xext();
+                            (xt.XTestFakeMotionEvent)(d.raw, d.screen, 10, 10, 0);
+                        },
+                        _ => {
+                            let _ = crate::cursor::CursorTracker::open_named(Some(&disp));
+                        }
+                    }
+                    drop(d);
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
     }
 }

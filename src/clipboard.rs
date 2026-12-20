@@ -434,6 +434,18 @@ impl ClipboardWorker {
     where
         F: FnMut(String) + Send + 'static,
     {
+        Self::spawn_with_x11_display(prefer_wayland, initial_watch_local, None, on_change)
+    }
+
+    fn spawn_with_x11_display<F>(
+        prefer_wayland: bool,
+        initial_watch_local: bool,
+        x11_display: Option<String>,
+        on_change: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(String) + Send + 'static,
+    {
         let wake = Arc::new(EventFd::new()?);
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerCommand>(32);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<&'static str>>(1);
@@ -441,7 +453,11 @@ impl ClipboardWorker {
         let thread = thread::Builder::new()
             .name("clipboard-sync".into())
             .spawn(move || {
-                let backend = match DesktopClipboard::open(prefer_wayland, initial_watch_local) {
+                let backend = match DesktopClipboard::open_with_x11_display(
+                    prefer_wayland,
+                    initial_watch_local,
+                    x11_display.as_deref(),
+                ) {
                     Ok(b) => {
                         let _ = ready_tx.send(Ok(b.name()));
                         b
@@ -589,14 +605,19 @@ enum DesktopClipboard {
 }
 
 impl DesktopClipboard {
-    fn open(prefer_wayland: bool, watch_local: bool) -> Result<Self> {
+    fn open_with_x11_display(
+        prefer_wayland: bool,
+        watch_local: bool,
+        x11_display: Option<&str>,
+    ) -> Result<Self> {
         if prefer_wayland {
             match WaylandClipboard::open(watch_local) {
                 Ok(wl) => return Ok(Self::Wayland(wl)),
                 Err(wl_err) => {
-                    let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+                    let has_display = x11_display.is_some()
+                        || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
                     if has_display
-                        && let Ok(x11) = X11Clipboard::open(watch_local)
+                        && let Ok(x11) = X11Clipboard::open_named(x11_display, watch_local)
                     {
                         return Ok(Self::X11(x11));
                     }
@@ -604,7 +625,7 @@ impl DesktopClipboard {
                 }
             }
         }
-        Ok(Self::X11(X11Clipboard::open(watch_local)?))
+        Ok(Self::X11(X11Clipboard::open_named(x11_display, watch_local)?))
     }
 
     fn name(&self) -> &'static str {
@@ -759,9 +780,12 @@ struct X11Clipboard {
 }
 
 impl X11Clipboard {
-    fn open(watch_local: bool) -> Result<Self> {
+    fn open_named(display_name: Option<&str>, watch_local: bool) -> Result<Self> {
+        crate::x11::init()?;
         let xlib = xlib::Xlib::open().context("libX11 unavailable")?;
-        let display = unsafe { (xlib.XOpenDisplay)(ptr::null()) };
+        let cname = display_name.map(CString::new).transpose()?;
+        let display =
+            unsafe { (xlib.XOpenDisplay)(cname.as_ref().map_or(ptr::null(), |s| s.as_ptr())) };
         ensure!(!display.is_null(), "cannot open X11 display for clipboard");
         let screen = unsafe { (xlib.XDefaultScreen)(display) };
         let root = unsafe { (xlib.XRootWindow)(display, screen) };
@@ -786,6 +810,7 @@ impl X11Clipboard {
         let atom_transfer_prop = intern("IROH_VIEW_CLIPBOARD_PROP");
 
         let xfixes_event_base = xfixes_sel_api().and_then(|api| {
+            let _xext = crate::x11::lock_xext();
             let mut event_base: c_int = 0;
             let mut error_base: c_int = 0;
             let ok = unsafe { (api.query_extension)(display, &mut event_base, &mut error_base) };
@@ -847,6 +872,7 @@ impl X11Clipboard {
             } else {
                 0
             };
+            let _xext = crate::x11::lock_xext();
             unsafe {
                 (api.select_selection_input)(self.display, self.root, self.atom_clipboard, mask);
                 (self.xlib.XFlush)(self.display);
@@ -1228,6 +1254,7 @@ impl Drop for X11Clipboard {
                 (self.xlib.XDestroyWindow)(self.display, self.window);
             }
             if !self.display.is_null() {
+                let _xext = crate::x11::lock_xext();
                 (self.xlib.XCloseDisplay)(self.display);
             }
         }
@@ -2188,22 +2215,32 @@ mod tests {
             let _ = xvfb.wait();
             return;
         }
-        let prev_display = std::env::var_os("DISPLAY");
-        // Safety: test restores DISPLAY immediately after opening connections.
-        unsafe { std::env::set_var("DISPLAY", format!(":{disp_num}")) };
+        struct XvfbCleanup {
+            child: std::process::Child,
+            disp_num: String,
+        }
+        impl Drop for XvfbCleanup {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = std::fs::remove_file(format!("/tmp/.X{}-lock", self.disp_num));
+                let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{}", self.disp_num));
+            }
+        }
+        let _xvfb = XvfbCleanup {
+            child: xvfb,
+            disp_num: disp_num.clone(),
+        };
+        let display = format!(":{disp_num}");
 
         let (watch_tx, watch_rx) = mpsc::channel();
-        let watcher = ClipboardWorker::spawn(false, false, move |text| {
-            let _ = watch_tx.send(text);
-        })
-        .expect("spawn watcher clipboard worker");
-        let writer = ClipboardWorker::spawn(false, false, |_| {})
+        let watcher =
+            ClipboardWorker::spawn_with_x11_display(false, false, Some(display.clone()), move |text| {
+                let _ = watch_tx.send(text);
+            })
+            .expect("spawn watcher clipboard worker");
+        let writer = ClipboardWorker::spawn_with_x11_display(false, false, Some(display), |_| {})
             .expect("spawn writer clipboard worker");
-
-        match prev_display {
-            Some(v) => unsafe { std::env::set_var("DISPLAY", v) },
-            None => unsafe { std::env::remove_var("DISPLAY") },
-        }
 
         // 1. With watch_local = false (viewer default), external X11 copies MUST NOT be emitted!
         writer.set_text("host-secret-while-watch-off".into());
@@ -2243,7 +2280,5 @@ mod tests {
 
         drop(writer);
         drop(watcher);
-        let _ = xvfb.kill();
-        let _ = xvfb.wait();
     }
 }

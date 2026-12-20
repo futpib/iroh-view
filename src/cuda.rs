@@ -362,6 +362,7 @@ impl GlBackend {
                     *pbuffer = 0;
                 }
                 if !display.is_null() {
+                    let _xext = crate::x11::lock_xext();
                     (xlib.XCloseDisplay)(*display);
                     *display = ptr::null_mut();
                 }
@@ -804,6 +805,7 @@ fn choose_tfp_config(
 }
 
 fn open_nvidia_x11_glx() -> Result<(GlBackend, glow::Context)> {
+    crate::x11::init()?;
     let xlib = xlib::Xlib::open().context("libX11 unavailable")?;
     let glx = glx::Glx::open().context("libGLX unavailable")?;
     unsafe {
@@ -940,6 +942,7 @@ fn open_nvidia_x11_glx() -> Result<(GlBackend, glow::Context)> {
                 if pbuffer != 0 {
                     (glx.glXDestroyPbuffer)(display, pbuffer);
                 }
+                let _xext = crate::x11::lock_xext();
                 (xlib.XCloseDisplay)(display);
                 Err(e)
             }

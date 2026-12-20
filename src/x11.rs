@@ -1168,6 +1168,73 @@ pub enum CapturedFrame {
     Cpu(ffmpeg_next::frame::Video),
 }
 
+/// Brief settle delay after a top-level X11 `MapNotify`/`UnmapNotify` (e.g. tiling WM workspace
+/// switches) so newly mapped windows finish handling `Expose` before `CopyArea(root)` snaps their
+/// transient `background_pixel`. Zero latency is added to normal draws without map/unmap events.
+const MAP_SETTLE_DELAY: Duration = Duration::from_millis(16);
+/// Hard upper bound on how long consecutive map/unmap bursts can defer a pending capture.
+const MAP_SETTLE_MAX_DEFER: Duration = Duration::from_millis(32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DamagePoll {
+    pub dirty: bool,
+    pub settling: bool,
+}
+
+/// Pure, clock-injected settle gate for X11 root `MapNotify`/`UnmapNotify` transitions.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MapSettleGate {
+    pending_dirty: bool,
+    defer_started: Option<Instant>,
+    settle_until: Option<Instant>,
+}
+
+impl MapSettleGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Observe damage (already clipped to this capture region) and top-level map/unmap events.
+    ///
+    /// - `map_or_unmap` alone never marks the region dirty (so mapping a window on another
+    ///   monitor cannot wake an idle monitor capture).
+    /// - When `damaged` is true with no active settle window, returns `dirty = true` immediately
+    ///   (0 ms added latency).
+    /// - When `map_or_unmap` arrives, arms a bounded settle window (`MAP_SETTLE_DELAY`, capped at
+    ///   `MAP_SETTLE_MAX_DEFER` from the start of the burst) and retains `pending_dirty` until
+    ///   `now >= settle_until`.
+    pub fn poll(&mut self, damaged: bool, map_or_unmap: bool, now: Instant) -> DamagePoll {
+        if damaged {
+            self.pending_dirty = true;
+        }
+        if map_or_unmap {
+            let started = *self.defer_started.get_or_insert(now);
+            let max_deadline = started + MAP_SETTLE_MAX_DEFER;
+            let target = (now + MAP_SETTLE_DELAY).min(max_deadline);
+            self.settle_until = Some(match self.settle_until {
+                Some(prev) => prev.max(target).min(max_deadline),
+                None => target,
+            });
+        }
+        if let Some(until) = self.settle_until {
+            if now < until {
+                return DamagePoll {
+                    dirty: false,
+                    settling: true,
+                };
+            }
+            self.defer_started = None;
+            self.settle_until = None;
+        }
+        let dirty = self.pending_dirty;
+        self.pending_dirty = false;
+        DamagePoll {
+            dirty,
+            settling: false,
+        }
+    }
+}
+
 /// Event-driven X11 `XDamage` tracker for skipping capture/encode of static frames.
 pub struct X11DamageTracker {
     conn: x11rb::rust_connection::RustConnection,
@@ -1175,6 +1242,7 @@ pub struct X11DamageTracker {
     /// Optional root-space clip rectangle `(x, y, w, h)` for monitor/layout capture so damage
     /// on an unrelated monitor does not wake capture.
     region: Option<(i32, i32, u32, u32)>,
+    settle: MapSettleGate,
 }
 
 impl X11DamageTracker {
@@ -1186,7 +1254,10 @@ impl X11DamageTracker {
         use anyhow::Context as _;
         use x11rb::{
             connection::Connection,
-            protocol::damage::{self, ConnectionExt as _, ReportLevel},
+            protocol::{
+                damage::{self, ConnectionExt as _, ReportLevel},
+                xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask},
+            },
         };
         let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(display_name)
             .context("connect X11 for XDamage")?;
@@ -1194,6 +1265,14 @@ impl X11DamageTracker {
             .reply()
             .context("XDamage extension unavailable")?;
         let target = drawable.unwrap_or_else(|| conn.setup().roots[screen_num].root);
+        if drawable.is_none() {
+            // Subscribe to root MapNotify/UnmapNotify so workspace switches settle briefly
+            // before CopyArea(root) snapshots newly mapped windows mid-Expose.
+            let _ = conn.change_window_attributes(
+                target,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+            );
+        }
         let damage = conn.generate_id()?;
         let level = if region.is_some() {
             ReportLevel::BOUNDING_BOX
@@ -1206,18 +1285,20 @@ impl X11DamageTracker {
             conn,
             damage,
             region,
+            settle: MapSettleGate::new(),
         })
     }
 
-    /// Drain queued `DamageNotify` events, subtract/re-arm the damage object, and return
-    /// whether any damaged area overlapped this source.
-    pub fn take_dirty(&mut self) -> bool {
+    /// Drain queued `DamageNotify` + `MapNotify`/`UnmapNotify` events, subtract/re-arm the damage
+    /// object, and return whether the tracked region is ready to capture or settling after a map.
+    pub fn poll_damage(&mut self) -> DamagePoll {
         use x11rb::{
             connection::Connection,
             protocol::{Event, damage::ConnectionExt as _},
         };
         let mut saw_event = false;
         let mut dirty = false;
+        let mut map_or_unmap = false;
         loop {
             match self.conn.poll_for_event() {
                 Ok(Some(Event::DamageNotify(ev))) if ev.damage == self.damage => {
@@ -1244,16 +1325,24 @@ impl X11DamageTracker {
                         dirty = true;
                     }
                 }
+                Ok(Some(Event::MapNotify(_) | Event::UnmapNotify(_))) => {
+                    map_or_unmap = true;
+                }
                 Ok(Some(_)) => continue,
                 Ok(None) => break,
-                Err(_) => return true,
+                Err(_) => {
+                    return DamagePoll {
+                        dirty: true,
+                        settling: false,
+                    };
+                }
             }
         }
         if saw_event {
             let _ = self.conn.damage_subtract(self.damage, 0u32, 0u32);
             let _ = self.conn.flush();
         }
-        dirty
+        self.settle.poll(dirty, map_or_unmap, Instant::now())
     }
 }
 
@@ -1449,8 +1538,8 @@ impl Capture {
             })
         }
     }
-    pub fn take_damage(&mut self) -> Option<bool> {
-        self.damage.as_mut().map(X11DamageTracker::take_dirty)
+    pub fn take_damage(&mut self) -> Option<DamagePoll> {
+        self.damage.as_mut().map(X11DamageTracker::poll_damage)
     }
     pub fn frame(&mut self) -> Result<CapturedFrame> {
         let empty = crate::mirror_guard::MaskRegions::default();
@@ -4173,37 +4262,217 @@ mod tests {
         let mut left_tracker =
             X11DamageTracker::open(Some(&xvfb.display), None, Some((0, 0, 320, 480))).unwrap();
         // Drain any initial damage from attaching.
-        let _ = left_tracker.take_dirty();
-        assert!(
-            !left_tracker.take_dirty(),
+        let _ = left_tracker.poll_damage();
+        assert_eq!(
+            left_tracker.poll_damage(),
+            DamagePoll {
+                dirty: false,
+                settling: false,
+            },
             "static screen with no draws must report no damage"
         );
 
-        // Draw inside the RIGHT half (x=400..500): left-half monitor tracker must stay idle.
+        // Map & draw inside the RIGHT half (x=400..500): left-half monitor tracker must stay idle
+        // both during settle and after settle completes.
         let right_win = create_test_window(&display, 400, 40, 100, 100, "RightMon");
         unsafe {
             (display.x.XClearWindow)(display.raw, right_win);
             (display.x.XSync)(display.raw, 0);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let p_right = left_tracker.poll_damage();
         assert!(
-            !left_tracker.take_dirty(),
+            !p_right.dirty,
             "damage on another monitor region must not wake left monitor capture"
         );
+        std::thread::sleep(MAP_SETTLE_DELAY + Duration::from_millis(5));
+        assert!(
+            !left_tracker.poll_damage().dirty,
+            "mapping on another monitor must not wake left monitor after settle"
+        );
 
-        // Draw inside the LEFT half (x=40..140): left-half monitor tracker must report dirty.
+        // Map a window inside the LEFT half (x=40..140): MapNotify defers capture during the
+        // brief settle window, then reports dirty once settled.
         let left_win = create_test_window(&display, 40, 40, 100, 100, "LeftMon");
+        let p_map = left_tracker.poll_damage();
+        assert!(
+            !p_map.dirty && p_map.settling,
+            "fresh MapNotify inside tracked monitor should briefly settle before capture: {p_map:?}"
+        );
+        std::thread::sleep(MAP_SETTLE_DELAY + Duration::from_millis(5));
+        assert_eq!(
+            left_tracker.poll_damage(),
+            DamagePoll {
+                dirty: true,
+                settling: false,
+            },
+            "tracked monitor must report dirty once map settle window completes"
+        );
+
+        // Drawing on an already-mapped window wakes capture immediately with 0 ms settle.
         unsafe {
             (display.x.XClearWindow)(display.raw, left_win);
             (display.x.XSync)(display.raw, 0);
         }
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(
-            left_tracker.take_dirty(),
-            "draw inside tracked monitor region must report dirty"
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(
+            left_tracker.poll_damage(),
+            DamagePoll {
+                dirty: true,
+                settling: false,
+            },
+            "normal draw without MapNotify must wake capture immediately"
         );
-        // Immediately after take_dirty() subtracts damage, a static poll returns false again.
-        assert!(!left_tracker.take_dirty());
+        // Immediately after poll_damage() subtracts damage, a static poll returns false again.
+        assert_eq!(
+            left_tracker.poll_damage(),
+            DamagePoll {
+                dirty: false,
+                settling: false,
+            }
+        );
+    }
+
+    #[test]
+    fn map_settle_gate_defers_workspace_switch_bounds_bursts_and_never_delays_normal_draws() {
+        let t0 = Instant::now();
+        let mut gate = MapSettleGate::new();
+
+        // 1. Normal draw without map/unmap: immediate dirty, zero settle.
+        assert_eq!(
+            gate.poll(true, false, t0),
+            DamagePoll {
+                dirty: true,
+                settling: false,
+            }
+        );
+        assert_eq!(
+            gate.poll(false, false, t0 + Duration::from_millis(1)),
+            DamagePoll {
+                dirty: false,
+                settling: false,
+            }
+        );
+
+        // 2. MapNotify on another monitor (no damage in region): settles briefly, never fires dirty.
+        let t1 = t0 + Duration::from_millis(10);
+        assert_eq!(
+            gate.poll(false, true, t1),
+            DamagePoll {
+                dirty: false,
+                settling: true,
+            }
+        );
+        assert_eq!(
+            gate.poll(false, false, t1 + MAP_SETTLE_DELAY),
+            DamagePoll {
+                dirty: false,
+                settling: false,
+            }
+        );
+
+        // 3. Workspace switch with damage inside region: defers for MAP_SETTLE_DELAY, then emits
+        // dirty even if no fresh DamageNotify arrives on the post-settle tick.
+        let t2 = t1 + Duration::from_millis(50);
+        assert_eq!(
+            gate.poll(true, true, t2),
+            DamagePoll {
+                dirty: false,
+                settling: true,
+            }
+        );
+        assert_eq!(
+            gate.poll(false, false, t2 + MAP_SETTLE_DELAY - Duration::from_millis(1)),
+            DamagePoll {
+                dirty: false,
+                settling: true,
+            }
+        );
+        assert_eq!(
+            gate.poll(false, false, t2 + MAP_SETTLE_DELAY),
+            DamagePoll {
+                dirty: true,
+                settling: false,
+            }
+        );
+
+        // 4. Continuous map/unmap storm is strictly bounded by MAP_SETTLE_MAX_DEFER (no starvation).
+        let t3 = t2 + Duration::from_millis(50);
+        assert_eq!(
+            gate.poll(true, true, t3),
+            DamagePoll {
+                dirty: false,
+                settling: true,
+            }
+        );
+        for ms in (4..32).step_by(4) {
+            let res = gate.poll(true, true, t3 + Duration::from_millis(ms));
+            assert_eq!(
+                res,
+                DamagePoll {
+                    dirty: false,
+                    settling: true,
+                }
+            );
+        }
+        assert_eq!(
+            gate.poll(false, true, t3 + MAP_SETTLE_MAX_DEFER),
+            DamagePoll {
+                dirty: true,
+                settling: false,
+            }
+        );
+    }
+
+    #[test]
+    fn map_settle_gate_randomized_invariants() {
+        let mut seed: u64 = 0xfeed_face_cafe_1234;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut now = Instant::now();
+        let mut gate = MapSettleGate::new();
+        let mut oracle_dirty = false;
+        let mut first_deferred_dirty: Option<Instant> = None;
+
+        for step in 0..2000 {
+            let dt = match next() % 5 {
+                0 => 1,
+                1 => 4,
+                2 => 8,
+                3 => 16,
+                _ => 40,
+            };
+            now += Duration::from_millis(dt);
+            let damaged = (next() % 3) == 0;
+            let map_or_unmap = (next() % 5) == 0;
+            if damaged {
+                oracle_dirty = true;
+                first_deferred_dirty.get_or_insert(now);
+            }
+            let out = gate.poll(damaged, map_or_unmap, now);
+            assert!(
+                !(out.dirty && out.settling),
+                "step {step}: cannot be simultaneously dirty and settling"
+            );
+            if out.dirty {
+                assert!(
+                    oracle_dirty,
+                    "step {step}: emitted dirty without any region damage"
+                );
+                oracle_dirty = false;
+                first_deferred_dirty = None;
+            } else if oracle_dirty && !out.settling {
+                panic!("step {step}: lost pending dirty event while not settling");
+            } else if let Some(since) = first_deferred_dirty {
+                assert!(
+                    now.saturating_duration_since(since) < MAP_SETTLE_MAX_DEFER,
+                    "step {step}: dirty event deferred longer than MAP_SETTLE_MAX_DEFER"
+                );
+            }
+        }
     }
 
     #[test]

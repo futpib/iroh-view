@@ -25,21 +25,24 @@ use tokio::{
 
 const IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(900);
 
-/// Pure host capture decision combining XDamage idle skipping, warmup frames, explicit keyframe
-/// requests (including resume from viewer-hidden pause), and the ~1 Hz keepalive heartbeat
-/// (well under the viewer's 2 s stall detector).
+/// Pure host capture decision combining XDamage idle skipping, root map/unmap settle deferral,
+/// warmup frames, explicit keyframe requests (including resume from viewer-hidden pause), and
+/// the ~1 Hz keepalive heartbeat (well under the viewer's 2 s stall detector).
 fn should_capture_frame(
     idle_skip_enabled: bool,
     warmup_frames: u8,
     key_requested: bool,
     damaged: bool,
+    settling: bool,
     since_last_capture: Duration,
 ) -> bool {
-    !idle_skip_enabled
-        || warmup_frames > 0
-        || key_requested
-        || damaged
-        || since_last_capture >= IDLE_KEEPALIVE_INTERVAL
+    if !idle_skip_enabled || warmup_frames > 0 || key_requested {
+        return true;
+    }
+    if settling {
+        return false;
+    }
+    damaged || since_last_capture >= IDLE_KEEPALIVE_INTERVAL
 }
 
 struct PeerGrant {
@@ -743,10 +746,13 @@ impl CaptureBackend {
         }
     }
 
-    fn take_damage(&mut self) -> Option<bool> {
+    fn take_damage(&mut self) -> Option<x11::DamagePoll> {
         match self {
             Self::X11(c) => c.take_damage(),
-            Self::PipeWire(pw) => pw.take_damage(),
+            Self::PipeWire(pw) => pw.take_damage().map(|dirty| x11::DamagePoll {
+                dirty,
+                settling: false,
+            }),
             Self::Kms { .. } => None,
         }
     }
@@ -1500,13 +1506,17 @@ fn capture(
             // Always drain & subtract XDamage before capturing so any draw during capture
             // immediately re-arms the next frame; skip unchanged static frames except for
             // warmup, requested keyframes, and ~1 Hz keepalive heartbeats (well under the
-            // viewer's 2 s stall detector).
-            let damaged = track.capture.take_damage().unwrap_or(true);
+            // viewer's 2 s stall detector). Defer briefly while a top-level MapNotify settles.
+            let damage = track.capture.take_damage().unwrap_or(x11::DamagePoll {
+                dirty: true,
+                settling: false,
+            });
             if !should_capture_frame(
                 idle_skip_enabled,
                 track.warmup_frames,
                 track.key.load(Ordering::Acquire),
-                damaged,
+                damage.dirty,
+                damage.settling,
                 track.last_captured_at.elapsed(),
             ) {
                 continue;
@@ -2512,24 +2522,37 @@ mod tests {
             0,
             false,
             false,
+            false,
             Duration::from_millis(100),
         ));
         // Resume from viewer pause sets key_requested=true -> must capture immediately even on a
-        // 100% static desktop with zero damage.
+        // 100% static desktop with zero damage (and even while settling).
         assert!(should_capture_frame(
             true,
             0,
+            true,
+            false,
+            true,
+            Duration::from_millis(16),
+        ));
+        // Any damage immediately wakes capture when not settling.
+        assert!(should_capture_frame(
+            true,
+            0,
+            false,
             true,
             false,
             Duration::from_millis(16),
         ));
-        // Any damage immediately wakes capture.
-        assert!(should_capture_frame(
+        // While a root MapNotify/UnmapNotify is settling, defer normal & keepalive captures so
+        // newly mapped windows finish painting their Expose event before CopyArea(root).
+        assert!(!should_capture_frame(
             true,
             0,
             false,
             true,
-            Duration::from_millis(16),
+            true,
+            IDLE_KEEPALIVE_INTERVAL + Duration::from_millis(100),
         ));
         // Warmup frames always capture so initial decode pipeline fills.
         assert!(should_capture_frame(
@@ -2537,6 +2560,7 @@ mod tests {
             1,
             false,
             false,
+            true,
             Duration::from_millis(16),
         ));
         // Idle keepalive fires at 900 ms (< viewer's 2 s stall threshold and 30 s watchdog).
@@ -2545,11 +2569,13 @@ mod tests {
             0,
             false,
             false,
+            false,
             IDLE_KEEPALIVE_INTERVAL - Duration::from_millis(1),
         ));
         assert!(should_capture_frame(
             true,
             0,
+            false,
             false,
             false,
             IDLE_KEEPALIVE_INTERVAL,
@@ -2560,6 +2586,7 @@ mod tests {
             0,
             false,
             false,
+            true,
             Duration::from_millis(1),
         ));
     }

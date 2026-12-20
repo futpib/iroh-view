@@ -896,3 +896,553 @@ fn clipboard_sync_guest_to_host_opt_in_host_to_guest_readonly_block_and_no_secre
         );
     });
 }
+
+static UINPUT_INTEGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn uinput_writable() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/uinput")
+        .is_ok()
+}
+
+fn find_sys_input_device(name_substr: &str) -> Option<(String, String, String)> {
+    let entries = std::fs::read_dir("/sys/class/input").ok()?;
+    for entry in entries.flatten() {
+        let name_path = entry.path().join("device/name");
+        let Ok(name) = std::fs::read_to_string(&name_path) else {
+            continue;
+        };
+        let name = name.trim();
+        if name.contains(name_substr) {
+            let vendor = std::fs::read_to_string(entry.path().join("device/id/vendor"))
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let product = std::fs::read_to_string(entry.path().join("device/id/product"))
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            return Some((name.to_owned(), vendor, product));
+        }
+    }
+    None
+}
+
+async fn wait_sys_input_state(name_substr: &str, expect_present: bool, timeout: Duration) -> Option<(String, String, String)> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let found = find_sys_input_device(name_substr);
+        if found.is_some() == expect_present {
+            return found;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+struct HeadlessKwin {
+    child: std::process::Child,
+    runtime_dir: tempfile::TempDir,
+    wayland_display: String,
+}
+
+impl HeadlessKwin {
+    fn spawn() -> Option<Self> {
+        let runtime_dir = tempfile::tempdir().ok()?;
+        let wayland_display = format!("iroh-test-wl-{}", std::process::id());
+        // Symlink live PipeWire/D-Bus sockets if present so KWin can publish screencast streams
+        // without touching the user's running Wayland/X11 session.
+        let orig_rt = std::env::var("XDG_RUNTIME_DIR")
+            .unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
+        for sock in ["pipewire-0", "pipewire-0-manager", "bus"] {
+            let src = std::path::Path::new(&orig_rt).join(sock);
+            if src.exists() {
+                let _ = std::os::unix::fs::symlink(&src, runtime_dir.path().join(sock));
+            }
+        }
+        let mut child = std::process::Command::new("kwin_wayland")
+            .args([
+                "--virtual",
+                "--socket",
+                &wayland_display,
+                "--no-lockscreen",
+                "--no-global-shortcuts",
+                "--no-kactivities",
+            ])
+            .env("XDG_RUNTIME_DIR", runtime_dir.path())
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("KWIN_DRM_DEVICES", "")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+
+        let sock_path = runtime_dir.path().join(&wayland_display);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if sock_path.exists() {
+                return Some(Self {
+                    child,
+                    runtime_dir,
+                    wayland_display,
+                });
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    }
+}
+
+impl Drop for HeadlessKwin {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn x11_xvfb_lazy_touch_gamepad_uinput_and_qp_observability_end_to_end() {
+    let _guard = UINPUT_INTEGRATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(xvfb) = spawn_xvfb() else {
+        eprintln!("Xvfb not installed; skipping X11 touch/gamepad integration test");
+        return;
+    };
+    let has_uinput = uinput_writable();
+
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let runtime = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(["bootstrap", "--session", "auto", "--no-relay"])
+            .env("DISPLAY", &xvfb.display)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("XDG_SESSION_TYPE", "x11")
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let req = serde_json::to_vec(&serde_json::json!({
+            "client": client.id(),
+            "app_version": "test-client",
+            "capabilities": ["touch", "gamepad", "auto_fps", "auto_bitrate", "pause_video", "status", "monitors", "apps"]
+        }))
+        .unwrap();
+        write_frame(child.stdin.as_mut().unwrap(), &req).await;
+        let reply_bytes = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_frame(child.stdout.as_mut().unwrap()),
+        )
+        .await
+        .expect("X11 oneshot bootstrap timed out");
+        let reply: Value = serde_json::from_slice(&reply_bytes).unwrap();
+        let addr: iroh::EndpointAddr = serde_json::from_value(reply["addr"].clone()).unwrap();
+
+        let conn = client.connect(addr, b"iroh-view/1").await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let sub = serde_json::to_vec(&serde_json::json!({
+            "Subscribe": {
+                "profile": true,
+                "selection": "Layout",
+                "fps": 30,
+                "auto_fps": true,
+                "bitrate": 12000,
+                "auto_bitrate": true,
+                "encoder": "libx264",
+                "audio": false,
+                "input": true,
+                "clipboard": false,
+                "gamepad": true,
+                "mirror_guard": false,
+                "quality": "auto"
+            }
+        }))
+        .unwrap();
+        write_frame(&mut send, &sub).await;
+
+        let mut source_id = None;
+        let mut datagrams = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && (source_id.is_none() || datagrams == 0) {
+            tokio::select! {
+                d = conn.read_datagram() => {
+                    if d.is_ok() { datagrams += 1; }
+                }
+                msg = read_frame(&mut recv) => {
+                    let val: Value = serde_json::from_slice(&msg).unwrap();
+                    if let Some(err) = val.get("Error") {
+                        panic!("host error: {err}");
+                    }
+                    if let Some(srcs) = val.get("Sources").and_then(Value::as_array)
+                        && let Some(first) = srcs.first()
+                    {
+                        source_id = first.get("id").and_then(Value::as_u64);
+                    }
+                }
+            }
+        }
+        let source_id = source_id.expect("never received Sources");
+        assert!(datagrams > 0, "never received encoded video datagrams");
+
+        let pad_label = format!("X11Pad-{}", std::process::id());
+        if has_uinput {
+            // Lazy guarantee: neither virtual gamepad nor virtual touchscreen exists before input.
+            assert!(
+                find_sys_input_device(&pad_label).is_none(),
+                "virtual gamepad must not exist before GamepadConnect"
+            );
+            assert!(
+                find_sys_input_device("iroh-view virtual touchscreen").is_none(),
+                "virtual touchscreen must not exist before first touch input"
+            );
+        }
+
+        // 1. Hotplug virtual Xbox 360 gamepad -> verify kernel sysfs appearance & clean unplug.
+        write_frame(
+            &mut send,
+            &serde_json::to_vec(&serde_json::json!({
+                "Input": { "GamepadConnect": { "slot": 0, "name": pad_label } }
+            }))
+            .unwrap(),
+        )
+        .await;
+        if has_uinput {
+            let dev = wait_sys_input_state(&pad_label, true, Duration::from_secs(3)).await;
+            let (name, vendor, product) =
+                dev.expect("virtual Xbox 360 gamepad did not appear in /sys/class/input");
+            assert!(name.starts_with("IrohView Gamepad"), "unexpected name: {name}");
+            assert_eq!(vendor, "045e", "virtual gamepad vendor must be Xbox 360 (045e)");
+            assert_eq!(product, "028e", "virtual gamepad product must be Xbox 360 (028e)");
+        }
+        write_frame(
+            &mut send,
+            &serde_json::to_vec(&serde_json::json!({
+                "Input": {
+                    "GamepadState": {
+                        "slot": 0, "buttons": 1, "lx": 16000, "ly": -8000,
+                        "rx": 0, "ry": 0, "lt": 128, "rt": 255
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .await;
+        write_frame(
+            &mut send,
+            &serde_json::to_vec(&serde_json::json!({
+                "Input": { "GamepadDisconnect": { "slot": 0 } }
+            }))
+            .unwrap(),
+        )
+        .await;
+        if has_uinput {
+            let gone = wait_sys_input_state(&pad_label, false, Duration::from_secs(3)).await;
+            assert!(
+                gone.is_none(),
+                "virtual gamepad must be destroyed cleanly after GamepadDisconnect"
+            );
+        }
+
+        // 2. Multi-finger touch sequence -> verify lazy virtual touchscreen spawns on first touch.
+        for touch in [
+            serde_json::json!({ "source": source_id, "id": 1, "phase": "Down", "x": 100, "y": 120 }),
+            serde_json::json!({ "source": source_id, "id": 2, "phase": "Down", "x": 200, "y": 220 }),
+            serde_json::json!({ "source": source_id, "id": 0, "phase": "Frame", "x": 0, "y": 0 }),
+            serde_json::json!({ "source": source_id, "id": 1, "phase": "Motion", "x": 140, "y": 160 }),
+            serde_json::json!({ "source": source_id, "id": 0, "phase": "Frame", "x": 0, "y": 0 }),
+            serde_json::json!({ "source": source_id, "id": 1, "phase": "Up", "x": 140, "y": 160 }),
+            serde_json::json!({ "source": source_id, "id": 2, "phase": "Up", "x": 200, "y": 220 }),
+            serde_json::json!({ "source": source_id, "id": 0, "phase": "Frame", "x": 0, "y": 0 }),
+        ] {
+            write_frame(
+                &mut send,
+                &serde_json::to_vec(&serde_json::json!({ "Input": { "Touch": touch } })).unwrap(),
+            )
+            .await;
+        }
+        if has_uinput {
+            let ts = wait_sys_input_state(
+                "iroh-view virtual touchscreen",
+                true,
+                Duration::from_secs(3),
+            )
+            .await;
+            assert!(
+                ts.is_some(),
+                "virtual touchscreen should spawn lazily in /sys/class/input on first touch"
+            );
+        }
+
+        // 3. Verify Performance telemetry includes new QP / frame_bytes / VBV observability.
+        let mut got_perf = false;
+        let perf_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < perf_deadline && !got_perf {
+            tokio::select! {
+                _ = tokio::time::sleep_until(perf_deadline) => break,
+                d = conn.read_datagram() => { let _ = d; }
+                msg = read_frame(&mut recv) => {
+                    let val: Value = serde_json::from_slice(&msg).unwrap();
+                    if let Some(err) = val.get("Error") {
+                        panic!("host error during perf wait: {err}");
+                    }
+                    if let Some(arr) = val.get("Performance").and_then(Value::as_array)
+                        && let Some(t) = arr.first()
+                    {
+                        assert!(t["fps"].as_u64().unwrap_or(0) > 0, "missing fps: {t}");
+                        assert!(t["vbv_kbytes"].as_u64().unwrap_or(0) > 0, "missing vbv_kbytes: {t}");
+                        assert!(t["frame_bytes"]["count"].as_u64().unwrap_or(0) > 0, "missing frame_bytes: {t}");
+                        assert!(t["encoded_qp"]["count"].as_u64().unwrap_or(0) > 0, "missing encoded_qp: {t}");
+                        got_perf = true;
+                    }
+                }
+            }
+        }
+        assert!(got_perf, "never received Performance telemetry with QP/VBV stats");
+
+        write_frame(&mut send, &serde_json::to_vec("Stop").unwrap()).await;
+        conn.close(0u32.into(), b"done");
+        client.close().await;
+        drop(child.stdin.take());
+        let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .expect("X11 oneshot host did not exit")
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "X11 oneshot host failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if has_uinput {
+            let cleaned = wait_sys_input_state(
+                "iroh-view virtual touchscreen",
+                false,
+                Duration::from_secs(3),
+            )
+            .await;
+            assert!(
+                cleaned.is_none(),
+                "virtual touchscreen must be destroyed when host exits"
+            );
+        }
+    });
+}
+
+#[test]
+fn isolated_wayland_kwin_streams_video_accepts_touch_gamepad_and_pause_resume() {
+    let _guard = UINPUT_INTEGRATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(kwin) = HeadlessKwin::spawn() else {
+        eprintln!("kwin_wayland --virtual unavailable; skipping isolated Wayland integration test");
+        return;
+    };
+    let has_uinput = uinput_writable();
+
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(["bootstrap", "--session", "auto", "--no-relay"])
+            .env("XDG_RUNTIME_DIR", kwin.runtime_dir.path())
+            .env("WAYLAND_DISPLAY", &kwin.wayland_display)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env_remove("DISPLAY")
+            .env_remove("XAUTHORITY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let req = serde_json::to_vec(&serde_json::json!({
+            "client": client.id(),
+            "app_version": "test-client",
+            "capabilities": [
+                "monitors", "apps", "status", "cursor", "touch", "gamepad",
+                "pause_video", "auto_fps", "auto_bitrate", "auto_quality"
+            ]
+        }))
+        .unwrap();
+        write_frame(child.stdin.as_mut().unwrap(), &req).await;
+
+        let reply_bytes = tokio::time::timeout(
+            Duration::from_secs(15),
+            read_frame(child.stdout.as_mut().unwrap()),
+        )
+        .await
+        .expect("isolated Wayland bootstrap timed out");
+        let reply: Value = serde_json::from_slice(&reply_bytes).unwrap();
+        let addr: iroh::EndpointAddr = serde_json::from_value(reply["addr"].clone()).unwrap();
+
+        let conn = client.connect(addr, b"iroh-view/1").await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+
+        let sub = serde_json::to_vec(&serde_json::json!({
+            "Subscribe": {
+                "profile": true,
+                "selection": "Layout",
+                "fps": 30,
+                "auto_fps": true,
+                "bitrate": 12000,
+                "auto_bitrate": true,
+                "encoder": "libx264",
+                "audio": false,
+                "input": true,
+                "clipboard": false,
+                "gamepad": true,
+                "mirror_guard": false,
+                "quality": "auto"
+            }
+        }))
+        .unwrap();
+        write_frame(&mut send, &sub).await;
+
+        let mut source_id = None;
+        let mut got_encoder = false;
+        let mut datagrams = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline
+            && (source_id.is_none() || !got_encoder || datagrams == 0)
+        {
+            tokio::select! {
+                d = conn.read_datagram() => {
+                    let bytes = d.expect("datagram read failed");
+                    assert!(bytes.len() > 32 && (&bytes[..4] == b"IV01" || &bytes[..4] == b"IV02"));
+                    datagrams += 1;
+                }
+                msg = read_frame(&mut recv) => {
+                    let val: Value = serde_json::from_slice(&msg).unwrap();
+                    if let Some(err) = val.get("Error") {
+                        panic!("Wayland host error: {err}");
+                    }
+                    if let Some(srcs) = val.get("Sources").and_then(Value::as_array)
+                        && let Some(first) = srcs.first()
+                    {
+                        source_id = first.get("id").and_then(Value::as_u64);
+                    } else if val.get("Encoder").is_some() {
+                        got_encoder = true;
+                    }
+                }
+            }
+        }
+        let source_id = source_id.expect("Wayland host never sent Sources");
+        assert!(got_encoder, "Wayland host never sent Encoder");
+        assert!(datagrams > 0, "Wayland host never sent live video datagrams");
+
+        // Exercise real multi-finger touch + hotplug gamepad + pause/resume on Wayland host.
+        for touch in [
+            serde_json::json!({ "source": source_id, "id": 1, "phase": "Down", "x": 120, "y": 140 }),
+            serde_json::json!({ "source": source_id, "id": 0, "phase": "Frame", "x": 0, "y": 0 }),
+            serde_json::json!({ "source": source_id, "id": 1, "phase": "Motion", "x": 220, "y": 240 }),
+            serde_json::json!({ "source": source_id, "id": 0, "phase": "Frame", "x": 0, "y": 0 }),
+            serde_json::json!({ "source": source_id, "id": 1, "phase": "Up", "x": 220, "y": 240 }),
+            serde_json::json!({ "source": source_id, "id": 0, "phase": "Frame", "x": 0, "y": 0 }),
+        ] {
+            write_frame(
+                &mut send,
+                &serde_json::to_vec(&serde_json::json!({ "Input": { "Touch": touch } })).unwrap(),
+            )
+            .await;
+        }
+
+        let wl_pad = format!("WLPad-{}", std::process::id());
+        write_frame(
+            &mut send,
+            &serde_json::to_vec(&serde_json::json!({
+                "Input": { "GamepadConnect": { "slot": 0, "name": wl_pad } }
+            }))
+            .unwrap(),
+        )
+        .await;
+        if has_uinput {
+            let dev = wait_sys_input_state(&wl_pad, true, Duration::from_secs(3)).await;
+            assert!(dev.is_some(), "Wayland host did not create virtual gamepad");
+        }
+        write_frame(
+            &mut send,
+            &serde_json::to_vec(&serde_json::json!({
+                "Input": { "GamepadDisconnect": { "slot": 0 } }
+            }))
+            .unwrap(),
+        )
+        .await;
+        if has_uinput {
+            let gone = wait_sys_input_state(&wl_pad, false, Duration::from_secs(3)).await;
+            assert!(gone.is_none(), "Wayland host did not destroy virtual gamepad");
+        }
+
+        // Exercise viewer-hidden pause -> resume on live Wayland stream.
+        write_frame(
+            &mut send,
+            &serde_json::to_vec(&serde_json::json!({ "SetVideoPaused": { "paused": true } }))
+                .unwrap(),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        write_frame(
+            &mut send,
+            &serde_json::to_vec(&serde_json::json!({ "SetVideoPaused": { "paused": false } }))
+                .unwrap(),
+        )
+        .await;
+        let resumed_before = datagrams;
+        let resume_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < resume_deadline && datagrams == resumed_before {
+            tokio::select! {
+                _ = tokio::time::sleep_until(resume_deadline) => break,
+                d = conn.read_datagram() => {
+                    if d.is_ok() { datagrams += 1; }
+                }
+                msg = read_frame(&mut recv) => {
+                    let val: Value = serde_json::from_slice(&msg).unwrap();
+                    if let Some(err) = val.get("Error") {
+                        panic!("Wayland host error after resume: {err}");
+                    }
+                }
+            }
+        }
+        assert!(
+            datagrams > resumed_before,
+            "Wayland host did not resume video frames after SetVideoPaused(false)"
+        );
+
+        write_frame(&mut send, &serde_json::to_vec("Stop").unwrap()).await;
+        conn.close(0u32.into(), b"done");
+        client.close().await;
+        drop(child.stdin.take());
+        let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .expect("Wayland oneshot host did not exit")
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "Wayland oneshot host failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+}

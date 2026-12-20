@@ -4,12 +4,16 @@ Always work directly on `master` in this repository. Do not create side branches
 
 ## Guardrails
 
-### 1. Native / GPU / OS Resource Lifetimes & Leaks
-- Wrap every native resource (FDs, pixmaps, DMA-BUFs, GEM/DRM handles, GL/CUDA/VAAPI objects) in RAII owners with explicit teardown on every error path and `Drop`.
-- Enforce cross-subsystem drop ordering in types (e.g., keep-alive tokens ensuring imported/derived handles are destroyed and synced before their backing allocations).
-- Never trust that OS/driver APIs reclaim memory on handle close after a single run—verify steady-state memory/VRAM/FD counts across repeated create/connect/disconnect cycles.
+### 1. External Resource Lifetimes
+- Own every external or OS-managed resource via RAII with deterministic teardown on all error paths and drop, encoding cross-subsystem lifetime dependencies in types rather than convention.
+- Never assume an external API reclaims resources cleanly from a single run—verify steady-state resource usage across repeated create, use, and teardown cycles.
 
-### 2. Cross-Feature State & Time Interactions
-- Do not manage cross-cutting state (timers, watchdogs, pause/resume, idle-skip, rate control, privacy gates) via ad-hoc mutable locals and wall-clock `Instant::now()` inside I/O loops. Extract a pure, clock-injected state machine with one shared predicate for every mode that interacts.
-- Consume cross-thread mailbox state (`.take()`) and advance timestamps monotonically so stale pre-transition events can never overwrite a reset.
-- Pair every stateful feature with multi-feature interaction tests (long simulated durations, stale/out-of-order events, and randomized state-machine invariant tests against a simple oracle)—not just isolated happy-path unit tests.
+### 2. Cross-Feature State & Time
+- Model cross-cutting stateful behavior as pure, clock-injected state machines with unified predicates rather than ad-hoc mutable locals scattered across I/O loops.
+- Ensure cross-thread handoffs consume rather than re-read stale state and advance time/epochs monotonically so pre-transition events cannot overwrite newer transitions.
+- Test stateful features under combined mode interactions, long simulated durations, and out-of-order or randomized event sequences—not only isolated happy paths.
+
+### 3. Real-Environment Verification & Lazy Integration
+- Treat mocks and isolated unit tests as insufficient across external boundaries; verify behavior end-to-end against real isolated runtimes whenever feasible.
+- Allocate external resources and watchers lazily on demand rather than eagerly at startup, and handle asynchronous external readiness explicitly instead of assuming immediate availability.
+- Make runtime behavior directly observable in logs and metrics so failures can be diagnosed from real runs without guessing, and prefer portable APIs over cutting-edge toolchain features.

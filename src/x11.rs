@@ -2815,7 +2815,9 @@ impl Xi2TouchState {
             let devs = (self.xi2.XIQueryDevice)(display.raw, xinput2::XIAllDevices, &mut count);
             if !devs.is_null() {
                 for dev in std::slice::from_raw_parts(devs, count.max(0) as usize) {
-                    if dev._use != xinput2::XISlavePointer || dev.enabled == 0 {
+                    if !matches!(dev._use, xinput2::XISlavePointer | xinput2::XIFloatingSlave)
+                        || dev.enabled == 0
+                    {
                         continue;
                     }
                     let classes =
@@ -3367,12 +3369,18 @@ impl GlWindow {
     }
     pub fn window_events(&mut self) -> Vec<crate::wayland_viewer::WindowEvent> {
         use crate::wayland_viewer::WindowEvent;
-        let raw_events = self.events();
-        let mut out = Vec::with_capacity(raw_events.len());
-        for mut e in raw_events {
-            let kind = e.get_type();
-            let ev = unsafe {
-                match kind {
+        let mut out = Vec::new();
+        // CRITICAL libX11 invariant: XNextEvent() frees any previously unclaimed
+        // XGenericEventCookie data (`_XFreeEventCookies`). We MUST call XGetEventData() and
+        // XFreeEventData() immediately for each GenericEvent BEFORE calling XNextEvent() again,
+        // otherwise multi-touch batches (e.g. 2-finger pinch-to-zoom) lose all earlier touch
+        // events in the same XPending drain.
+        unsafe {
+            while (self.display.x.XPending)(self.display.raw) > 0 {
+                let mut e: xlib::XEvent = std::mem::zeroed();
+                (self.display.x.XNextEvent)(self.display.raw, &mut e);
+                let kind = e.get_type();
+                let ev = match kind {
                     xlib::ClientMessage => Some(WindowEvent::Close),
                     xlib::Expose => {
                         self.mapped = true;
@@ -3386,7 +3394,11 @@ impl GlWindow {
                         self.push_visibility_if_changed(&mut out);
                         Some(WindowEvent::Expose)
                     }
-                    xlib::ConfigureNotify => Some(WindowEvent::Configure),
+                    xlib::ConfigureNotify => {
+                        self.width = e.configure.width.max(1) as u32;
+                        self.height = e.configure.height.max(1) as u32;
+                        Some(WindowEvent::Configure)
+                    }
                     xlib::UnmapNotify => {
                         self.mapped = false;
                         self.push_visibility_if_changed(&mut out);
@@ -3508,10 +3520,10 @@ impl GlWindow {
                         None
                     }
                     _ => None,
+                };
+                if let Some(ev) = ev {
+                    out.push(ev);
                 }
-            };
-            if let Some(ev) = ev {
-                out.push(ev);
             }
         }
         out
@@ -4790,5 +4802,54 @@ mod tests {
         assert_eq!(xrr_mode_refresh_hz(0, 2200, 1125, 0), None);
         assert_eq!(xrr_mode_refresh_hz(148_500_000, 0, 1125, 0), None);
         assert_eq!(xrr_mode_refresh_hz(148_500_000, 2200, 0, 0), None);
+    }
+
+    #[test]
+    fn xi2_touch_selects_hierarchy_on_root_and_cleanly_configures_window_on_xvfb() {
+        init().unwrap();
+        let Some(xvfb) = spawn_xvfb() else {
+            eprintln!("Xvfb not available; skipping XI2 touch selection integration test");
+            return;
+        };
+        let display = Display::open_named(Some(&xvfb.display)).unwrap();
+        let window = unsafe {
+            let win = (display.x.XCreateSimpleWindow)(
+                display.raw,
+                display.root(),
+                0,
+                0,
+                320,
+                240,
+                0,
+                0,
+                0,
+            );
+            (display.x.XMapWindow)(display.raw, win);
+            (display.x.XSync)(display.raw, 0);
+            win
+        };
+        let xi = Xi2TouchState::open(&display, window)
+            .expect("Xvfb with XInput 2.2 should initialize Xi2TouchState");
+        unsafe {
+            let _xext = lock_xext();
+            (display.x.XSync)(display.raw, 0);
+            let mut n = 0;
+            let masks = (xi.xi2.XIGetSelectedEvents)(display.raw, display.root(), &mut n);
+            assert!(!masks.is_null() && n > 0, "root must have XI2 hierarchy mask selected");
+            let slice = std::slice::from_raw_parts(masks, n as usize);
+            let has_hier = slice.iter().any(|m| {
+                m.deviceid == xinput2::XIAllDevices
+                    && m.mask_len > (xinput2::XI_HierarchyChanged >> 3)
+                    && ((*m.mask.add((xinput2::XI_HierarchyChanged >> 3) as usize))
+                        & (1 << (xinput2::XI_HierarchyChanged & 7)))
+                        != 0
+            });
+            (display.x.XFree)(masks.cast());
+            assert!(
+                has_hier,
+                "XI_HierarchyChanged must be selected on the root window (XIAllDevices)"
+            );
+            (display.x.XDestroyWindow)(display.raw, window);
+        }
     }
 }

@@ -442,6 +442,7 @@ pub struct UinputSink {
     keyboard: File,
     pointer: File,
     touchscreen: Option<File>,
+    touchscreen_failed: bool,
     keys: HashSet<u16>,
     buttons: HashSet<u16>,
     touch_slots: [Option<TouchSlot>; MAX_TOUCH_SLOTS],
@@ -460,17 +461,13 @@ impl UinputSink {
                 return Err(e);
             }
         };
-        let touchscreen = match create_touchscreen() {
-            Ok(ts) => Some(ts),
-            Err(e) => {
-                eprintln!("Virtual uinput touchscreen unavailable ({e:#}); continuing with keyboard/pointer");
-                None
-            }
-        };
         Ok(Self {
             keyboard,
             pointer,
-            touchscreen,
+            // Lazily created on the first actual touch event so desktop sessions without a
+            // touchscreen never spawn an unused virtual touch device.
+            touchscreen: None,
+            touchscreen_failed: false,
             keys: HashSet::new(),
             buttons: HashSet::new(),
             touch_slots: [None; MAX_TOUCH_SLOTS],
@@ -480,8 +477,32 @@ impl UinputSink {
         })
     }
 
+    #[cfg(test)]
     pub fn has_touchscreen(&self) -> bool {
         self.touchscreen.is_some()
+    }
+
+    /// Lazily create the virtual MT Protocol B touchscreen on the first incoming touch event.
+    pub fn ensure_touchscreen(&mut self) -> bool {
+        if self.touchscreen.is_some() {
+            return true;
+        }
+        if self.touchscreen_failed {
+            return false;
+        }
+        match create_touchscreen() {
+            Ok(ts) => {
+                self.touchscreen = Some(ts);
+                true
+            }
+            Err(e) => {
+                self.touchscreen_failed = true;
+                eprintln!(
+                    "Virtual uinput touchscreen unavailable ({e:#}); continuing with keyboard/pointer"
+                );
+                false
+            }
+        }
     }
 
     fn alloc_tracking_id(&mut self) -> i32 {
@@ -803,9 +824,14 @@ mod tests {
             return;
         };
         // Exercise safe no-op paths and clean UI_DEV_DESTROY without warping a live desktop cursor.
+        // Virtual touchscreen is lazy: not created until the first touch event arrives.
         assert!(
-            sink.has_touchscreen(),
-            "virtual MT Protocol B touchscreen should be created alongside keyboard/pointer"
+            !sink.has_touchscreen(),
+            "virtual touchscreen should not be created eagerly before any touch input"
+        );
+        assert!(
+            sink.ensure_touchscreen() && sink.has_touchscreen(),
+            "virtual MT Protocol B touchscreen should spawn lazily on first touch"
         );
         sink.button(4, false).unwrap();
         sink.key(0, false).unwrap();

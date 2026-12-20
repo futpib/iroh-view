@@ -44,6 +44,7 @@ pub mod cap {
     pub const PAUSE_VIDEO: &str = "pause_video";
     pub const AUTO_FPS: &str = "auto_fps";
     pub const AUTO_BITRATE: &str = "auto_bitrate";
+    pub const GAMEPAD: &str = "gamepad";
 }
 
 /// Capabilities advertised by this build of `iroh-view`.
@@ -71,6 +72,7 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     cap::PAUSE_VIDEO,
     cap::AUTO_FPS,
     cap::AUTO_BITRATE,
+    cap::GAMEPAD,
 ];
 
 pub fn local_capabilities() -> Vec<String> {
@@ -176,6 +178,9 @@ impl NegotiatedCapabilities {
         }
         if req.clipboard && !self.has(cap::CLIPBOARD) {
             req.clipboard = false;
+        }
+        if req.gamepad && !self.has(cap::GAMEPAD) {
+            req.gamepad = false;
         }
         let is_hevc = req.encoder == "hevc" || req.encoder.starts_with("hevc_");
         let is_av1 = req.encoder == "av1" || req.encoder.starts_with("av1_");
@@ -360,6 +365,8 @@ pub struct StreamRequest {
     pub mirror_guard: bool,
     #[serde(default = "default_clipboard")]
     pub clipboard: bool,
+    #[serde(default)]
+    pub gamepad: bool,
 }
 
 impl StreamRequest {
@@ -573,6 +580,23 @@ pub enum Input {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pressure: Option<u16>,
     },
+    GamepadConnect {
+        slot: u8,
+        name: String,
+    },
+    GamepadState {
+        slot: u8,
+        buttons: u16,
+        lx: i16,
+        ly: i16,
+        rx: i16,
+        ry: i16,
+        lt: u8,
+        rt: u8,
+    },
+    GamepadDisconnect {
+        slot: u8,
+    },
     ReleaseAll,
 }
 
@@ -637,6 +661,12 @@ pub enum ServerMessage {
     MicStatus {
         active: bool,
         detail: String,
+    },
+    /// Dual-motor rumble feedback from a host virtual gamepad back to the viewer controller.
+    GamepadRumble {
+        slot: u8,
+        strong: u16,
+        weak: u16,
     },
     Error(String),
 }
@@ -1300,6 +1330,7 @@ mod tests {
                 quality: String::new(),
                 mirror_guard: true,
                 clipboard: true,
+                gamepad: false,
             };
             req.validate().unwrap();
         }
@@ -1441,6 +1472,7 @@ mod tests {
             profile: false,
             mirror_guard: false,
             clipboard: false,
+            gamepad: false,
         };
         for q in ["", "auto", "fast", "balanced", "high"] {
             let mut req = base.clone();
@@ -1540,6 +1572,7 @@ mod tests {
             profile: false,
             mirror_guard: true,
             clipboard: true,
+            gamepad: true,
         };
         let warnings = req.sanitize_for_host(&caps).unwrap();
         assert!(!warnings.is_empty());
@@ -1596,6 +1629,7 @@ mod tests {
         .unwrap();
         assert!(!legacy_req.auto_fps);
         assert!(!legacy_req.auto_bitrate);
+        assert!(!legacy_req.gamepad);
         let legacy_src: Source = serde_json::from_str(
             r#"{"id":1,"title":"DP-0","app":"","kind":"screen","x":0,"y":0,"width":3840,"height":2160,"parent":null}"#,
         )

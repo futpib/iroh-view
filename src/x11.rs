@@ -2277,6 +2277,9 @@ impl InputSink {
                 phase: TouchPhase::Up | TouchPhase::Cancel | TouchPhase::Frame,
                 ..
             }
+            | Input::GamepadConnect { .. }
+            | Input::GamepadState { .. }
+            | Input::GamepadDisconnect { .. }
             | Input::ReleaseAll => None,
         };
         let source = source_id.and_then(|id| sources.iter().find(|s| s.id == id));
@@ -2324,7 +2327,7 @@ impl InputSink {
                 let _ = self.raise_window(s.id);
             }
             if let Some(u) = &mut self.uinput
-                && u.has_touchscreen()
+                && u.ensure_touchscreen()
             {
                 let (root_w, root_h) = unsafe {
                     (

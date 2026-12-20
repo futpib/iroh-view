@@ -2874,6 +2874,9 @@ impl WaylandInputSink {
                 phase: TouchPhase::Up | TouchPhase::Cancel | TouchPhase::Frame,
                 ..
             }
+            | Input::GamepadConnect { .. }
+            | Input::GamepadState { .. }
+            | Input::GamepadDisconnect { .. }
             | Input::ReleaseAll => None,
         };
         let source = source_id.and_then(|id| sources.iter().find(|s| s.id == id));
@@ -2955,7 +2958,7 @@ impl WaylandInputSink {
             };
             let ws = self.coords.workspace;
             if let Some(u) = &mut self.uinput
-                && u.has_touchscreen()
+                && u.ensure_touchscreen()
             {
                 let ws_w = ws.width.round().max(1.0) as u32;
                 let ws_h = ws.height.round().max(1.0) as u32;

@@ -112,6 +112,7 @@ pub struct ViewConfig {
     pub audio: Option<bool>,
     pub input: Option<bool>,
     pub clipboard: Option<bool>,
+    pub gamepad: Option<bool>,
     pub mirror_guard: Option<bool>,
     /// UI/overlay DPI scale override (1.0..=4.0). Overridden by `IROH_VIEW_SCALE`.
     pub scale: Option<f32>,
@@ -151,6 +152,7 @@ pub struct TargetConfig {
     pub audio: Option<bool>,
     pub input: Option<bool>,
     pub clipboard: Option<bool>,
+    pub gamepad: Option<bool>,
     pub mirror_guard: Option<bool>,
     pub scale: Option<f32>,
 
@@ -384,6 +386,7 @@ impl TargetConfig {
             audio: self.audio.or(base.audio),
             input: self.input.or(base.input),
             clipboard: self.clipboard.or(base.clipboard),
+            gamepad: self.gamepad.or(base.gamepad),
             mirror_guard: self.mirror_guard.or(base.mirror_guard),
             scale: self.scale.or(base.scale),
         }

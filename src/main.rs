@@ -10,6 +10,7 @@ mod cuda;
 mod cursor;
 mod desktop;
 mod drm_kms;
+mod gamepad;
 mod graphics;
 mod host;
 mod hotkeys;
@@ -207,6 +208,12 @@ struct ViewArgs {
     /// Disable clipboard text sync for this session.
     #[arg(long, conflicts_with = "clipboard")]
     no_clipboard: bool,
+    /// Enable automatic hotplug gamepad forwarding to the remote host (default: auto for remote sessions with input enabled; virtual host gamepads are created lazily only when a controller is plugged in).
+    #[arg(long, conflicts_with = "no_gamepad")]
+    gamepad: bool,
+    /// Disable gamepad forwarding for this session.
+    #[arg(long, conflicts_with = "gamepad")]
+    no_gamepad: bool,
     /// Enable the hall-of-mirrors guard (overrides mirror_guard = false in config.toml).
     #[arg(long, conflicts_with = "no_mirror_guard")]
     mirror_guard: bool,
@@ -468,6 +475,8 @@ fn resolve_view_plan(
         no_input,
         clipboard,
         no_clipboard,
+        gamepad,
+        no_gamepad,
         mirror_guard,
         no_mirror_guard,
         fullscreen,
@@ -566,6 +575,12 @@ fn resolve_view_plan(
         &resolved_target.destination,
         cli_tri_state(clipboard, no_clipboard).or(view_cfg.clipboard),
     );
+    let effective_gamepad = resolve_gamepad_mode(
+        &resolved_target.destination,
+        local_host.as_deref(),
+        effective_input,
+        cli_tri_state(gamepad, no_gamepad).or(view_cfg.gamepad),
+    );
 
     let (effective_fps, auto_fps) = match fps.or(view_cfg.fps) {
         Some(explicit) => (explicit, false),
@@ -605,6 +620,7 @@ fn resolve_view_plan(
             .unwrap_or_else(|| "auto".into()),
         mirror_guard: bool_override(mirror_guard, no_mirror_guard, view_cfg.mirror_guard, true),
         clipboard: effective_clipboard,
+        gamepad: effective_gamepad,
     };
     request.validate()?;
 
@@ -784,6 +800,18 @@ fn resolve_audio_mode(
 
 fn resolve_clipboard_mode(destination: &str, explicit: Option<bool>) -> bool {
     explicit.unwrap_or(destination != "local")
+}
+
+fn resolve_gamepad_mode(
+    destination: &str,
+    local_hostname: Option<&str>,
+    input_enabled: bool,
+    explicit: Option<bool>,
+) -> bool {
+    if !input_enabled {
+        return false;
+    }
+    explicit.unwrap_or_else(|| !is_same_machine_destination(destination, local_hostname))
 }
 
 #[cfg(test)]
@@ -1202,6 +1230,43 @@ audio = false
         assert!(!resolve_clip(&["iroh-view", "ssh:alice@vm"], &cfg_off));
         assert!(resolve_clip(
             &["iroh-view", "ssh:alice@vm", "--clipboard"],
+            &cfg_off
+        ));
+    }
+
+    #[test]
+    fn gamepad_defaults_remote_with_input_and_honors_cli_and_config_flags() {
+        let cfg = config::Config::default();
+        let resolve_gp = |args: &[&str], cfg: &config::Config| {
+            let parsed = Cli::try_parse_default(args).unwrap().command;
+            let Command::View(view_args) = parsed else {
+                panic!("expected View");
+            };
+            resolve_view_plan(cfg, view_args).unwrap().2.gamepad
+        };
+        assert!(resolve_gp(&["iroh-view", "view", "ssh:alice@vm"], &cfg));
+        assert!(resolve_gp(&["iroh-view", "alice@vm"], &cfg));
+        assert!(!resolve_gp(&["iroh-view", "view", "local"], &cfg));
+        assert!(!resolve_gp(
+            &["iroh-view", "view", "ssh:alice@vm", "--no-input"],
+            &cfg
+        ));
+        assert!(!resolve_gp(
+            &["iroh-view", "view", "ssh:alice@vm", "--no-input", "--gamepad"],
+            &cfg
+        ));
+        assert!(!resolve_gp(
+            &["iroh-view", "view", "ssh:alice@vm", "--no-gamepad"],
+            &cfg
+        ));
+        assert!(resolve_gp(
+            &["iroh-view", "view", "local", "--input", "--gamepad"],
+            &cfg
+        ));
+        let cfg_off: config::Config = toml::from_str("[view]\ngamepad = false\n").unwrap();
+        assert!(!resolve_gp(&["iroh-view", "ssh:alice@vm"], &cfg_off));
+        assert!(resolve_gp(
+            &["iroh-view", "ssh:alice@vm", "--gamepad"],
             &cfg_off
         ));
     }

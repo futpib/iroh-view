@@ -1188,28 +1188,65 @@ struct LiveHostLoad {
 
 fn input(
     commands: std::sync::mpsc::Receiver<InputCommand>,
+    tx: mpsc::Sender<Output>,
     stop: Arc<AtomicBool>,
     isolated: bool,
     prefer_uinput: bool,
+    allow_gamepad: bool,
 ) -> Result<()> {
     let mut sink = HostInputSink::open(isolated, prefer_uinput)?;
+    let mut gamepads = crate::gamepad::HostGamepadManager::default();
     let mut sources: Vec<Source> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        match commands.recv_timeout(Duration::from_millis(100)) {
+        let timeout = if gamepads.has_active() {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(100)
+        };
+        match commands.recv_timeout(timeout) {
             Ok(InputCommand::Sources(selected)) => {
                 if sources
                     .iter()
                     .any(|old| !selected.iter().any(|new| new.id == old.id))
                 {
                     sink.apply(&Input::ReleaseAll, &[]);
+                    let _ = gamepads.handle_input(&Input::ReleaseAll);
                 }
                 sources = selected;
                 sink.on_sources_changed();
             }
             Ok(InputCommand::Status(status)) => sink.set_stream_status(&status),
-            Ok(InputCommand::Event(event)) => sink.apply(&event, &sources),
+            Ok(InputCommand::Event(event)) => match &event {
+                Input::GamepadConnect { .. }
+                | Input::GamepadState { .. }
+                | Input::GamepadDisconnect { .. } => {
+                    if allow_gamepad
+                        && let Some((slot, strong, weak)) = gamepads.handle_input(&event)
+                    {
+                        let _ = tx.try_send(Output::Control(ServerMessage::GamepadRumble {
+                            slot,
+                            strong,
+                            weak,
+                        }));
+                    }
+                }
+                Input::ReleaseAll => {
+                    sink.apply(&event, &sources);
+                    let _ = gamepads.handle_input(&event);
+                }
+                _ => sink.apply(&event, &sources),
+            },
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if allow_gamepad && gamepads.has_active() {
+            for (slot, strong, weak) in gamepads.poll_rumble() {
+                let _ = tx.try_send(Output::Control(ServerMessage::GamepadRumble {
+                    slot,
+                    strong,
+                    weak,
+                }));
+            }
         }
     }
     Ok(())
@@ -2109,10 +2146,18 @@ async fn serve(
             env_capture.as_str()
         };
         let prefer_uinput = matches!(effective_capture, "kms" | "pipewire");
+        let allow_gamepad = request.gamepad && caps.has(cap::GAMEPAD);
         let handle = std::thread::Builder::new()
             .name("remote-input".into())
             .spawn(move || {
-                if let Err(e) = input(input_rx, stop, isolated, prefer_uinput) {
+                if let Err(e) = input(
+                    input_rx,
+                    tx.clone(),
+                    stop,
+                    isolated,
+                    prefer_uinput,
+                    allow_gamepad,
+                ) {
                     let _ = tx.blocking_send(Output::Control(ServerMessage::Error(format!(
                         "input: {e:#}"
                     ))));
@@ -2558,6 +2603,7 @@ async fn serve(
                             }
                             ServerMessage::Clipboard { .. } => clipboard_requested,
                             ServerMessage::MicStatus { .. } => mic_capable,
+                            ServerMessage::GamepadRumble { .. } => caps.has(cap::GAMEPAD),
                         };
                         if send_allowed {
                             write_message(&mut send, &message).await?;

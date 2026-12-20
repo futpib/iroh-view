@@ -2260,6 +2260,7 @@ pub async fn run(
     let clipboard_supported = peer.capabilities.has(cap::CLIPBOARD);
     let mic_supported = peer.capabilities.has(cap::MIC);
     let pause_video_supported = peer.capabilities.has(cap::PAUSE_VIDEO);
+    let gamepad_supported = peer.capabilities.has(cap::GAMEPAD);
     let clipboard_gate = Arc::new(ClipboardSendGate::new());
     let mic_gate = Arc::new(audio::MicSendGate::new());
     let decode_paused = Arc::new(AtomicBool::new(false));
@@ -2521,6 +2522,7 @@ pub async fn run(
             clipboard_supported,
             mic_supported,
             pause_video_supported,
+            gamepad_supported,
         )
     });
 
@@ -2660,6 +2662,7 @@ fn ui(
     clipboard_supported: bool,
     mic_supported: bool,
     pause_video_supported: bool,
+    gamepad_supported: bool,
 ) -> Result<Stats> {
     let mut stats = Stats {
         decoder: "FFmpeg H264 software; NV12 upload".into(),
@@ -2737,6 +2740,18 @@ fn ui(
     let mic_can_send = mic_supported && input_allowed;
     let mut mic_capture: Option<ViewerMicCapture> = None;
     let mut pending_initial_mic = initial_mic;
+    let mut window_focused = drm_presenter.is_some();
+    let gamepad_worker = if request.gamepad && gamepad_supported && input_allowed {
+        match crate::gamepad::ViewerGamepadManager::start(commands.clone(), window_focused) {
+            Ok(worker) => Some(worker),
+            Err(e) => {
+                eprintln!("Gamepad hotplug watcher unavailable ({e:#}); continuing without gamepad");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut active_canvas_id: Option<u64> = None;
     let mut current_gl_canvas: Option<u64> = None;
     let configure_canvas_renderer = |canvas: &Canvas,
@@ -2899,6 +2914,15 @@ fn ui(
                             Accent::Amber,
                             Instant::now(),
                         ));
+                    }
+                }
+                ServerMessage::GamepadRumble {
+                    slot,
+                    strong,
+                    weak,
+                } => {
+                    if let Some(gp) = &gamepad_worker {
+                        gp.rumble(slot, strong, weak);
                     }
                 }
                 ServerMessage::Encoder {
@@ -3095,6 +3119,9 @@ fn ui(
                         }
                 ) {
                     active_canvas_id = Some(canvas_id);
+                    if !matches!(event, WindowEvent::Motion { .. }) {
+                        window_focused = true;
+                    }
                 }
                 if matches!(
                     event,
@@ -3170,7 +3197,8 @@ fn ui(
                 }
                 let synthetic_grab_focus =
                     matches!(event, WindowEvent::FocusOut { synthetic_grab: true });
-                if matches!(event, WindowEvent::FocusOut { synthetic_grab: false }) {
+                if matches!(event, WindowEvent::FocusOut { synthetic_grab: false } | WindowEvent::Unmap) {
+                    window_focused = false;
                     hotkey_state.reset();
                 }
 
@@ -4087,6 +4115,14 @@ fn ui(
         let any_visible = drm_presenter.is_some()
             || canvases.is_empty()
             || canvases.values().any(|c| c.visible);
+        if let Some(gp) = &gamepad_worker {
+            gp.set_focused(
+                input_active
+                    && any_visible
+                    && window_focused
+                    && matches!(modal, ModalOverlay::None),
+            );
+        }
         match stream_guard.update_visibility(any_visible, Instant::now()) {
             Some(true) => {
                 decode_paused.store(true, Ordering::Release);

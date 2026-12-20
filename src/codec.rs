@@ -658,23 +658,55 @@ pub struct Encoder {
     pub hw_import: crate::metrics::Samples,
     pub submit: crate::metrics::Samples,
     pub receive: crate::metrics::Samples,
+    pub frame_bytes: crate::metrics::ScalarSamples,
+    pub encoded_qp: crate::metrics::ScalarSamples,
+    pub keyframes: u64,
+    pub last_packet_bytes: usize,
+    pub last_packet_qp: Option<f64>,
+}
+
+fn packet_qp(packet: &ff::Packet) -> Option<f64> {
+    use ff::packet::Ref as _;
+    unsafe {
+        let mut size: usize = 0;
+        let ptr = ff::ffi::av_packet_get_side_data(
+            packet.as_ptr(),
+            ff::ffi::AVPacketSideDataType::AV_PKT_DATA_QUALITY_STATS,
+            &mut size,
+        );
+        if ptr.is_null() || size < 4 {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(ptr, 4);
+        let quality = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if quality == 0 {
+            return None;
+        }
+        let qp = f64::from(quality) / f64::from(ff::ffi::FF_QP2LAMBDA);
+        (qp.is_finite() && (0.0..=100.0).contains(&qp)).then_some(qp)
+    }
 }
 
 fn nvenc_vbv_ms(quality: EncodeQuality) -> i64 {
     match quality {
-        EncodeQuality::Fast => 17,
-        EncodeQuality::Balanced | EncodeQuality::High => 100,
+        EncodeQuality::Fast => 100,
+        // 500 ms VBV window (0-frame latency: delay=0, surfaces=1, zerolatency=1) gives 4K
+        // full-screen scene cuts (e.g. switching dense terminals) burst headroom instead of
+        // crushing them to QP 45+ while keeping sustained bitrate capped at rc_max_rate.
+        EncodeQuality::Balanced | EncodeQuality::High => 500,
     }
 }
 
-fn nvenc_vbv_bytes(bps: i64, fps: u32, quality: EncodeQuality) -> i32 {
+fn nvenc_vbv_bits(bps: i64, fps: u32, quality: EncodeQuality) -> i32 {
     (bps * nvenc_vbv_ms(quality) / 1000)
-        .max(bps / i64::from(fps.max(1)))
+        .max(bps / i64::from(fps.max(1)) * 2)
         .clamp(16_384, i32::MAX as i64) as i32
 }
 
-fn x264_vbv_bytes(bps: i64, fps: u32) -> i32 {
-    (bps / i64::from(fps.max(1)) * 2).clamp(16_384, i32::MAX as i64) as i32
+fn x264_vbv_bits(bps: i64, fps: u32) -> i32 {
+    (bps / 2)
+        .max(bps / i64::from(fps.max(1)) * 2)
+        .clamp(16_384, i32::MAX as i64) as i32
 }
 
 fn auto_candidates(
@@ -804,7 +836,15 @@ impl Encoder {
                 prefer_x11_glx,
             ) {
                 Ok(encoder) => {
-                    eprintln!("Encoder ready: {candidate}; {rate_desc}");
+                    let vbv_kb = encoder.vbv_bytes() / 1024;
+                    if vbv_kb > 0 && qp.is_none() {
+                        let rc = if is_nvenc_encoder(name) { "vbr" } else { "cbr" };
+                        eprintln!(
+                            "Encoder ready: {candidate}; {rate_desc}, rc {rc}, vbv {vbv_kb} KB"
+                        );
+                    } else {
+                        eprintln!("Encoder ready: {candidate}; {rate_desc}");
+                    }
                     if name == "libx264" && !errors.is_empty() {
                         eprintln!(
                             "Encoder fallback: hardware encoding unavailable; continuing with libx264 on the CPU. Frame rate may be lower."
@@ -1006,9 +1046,11 @@ impl Encoder {
                     } else {
                         let bps = i64::from(bitrate) * 1000;
                         (*ctx).rc_max_rate = bps;
-                        // ExtBRC needs room for detailed keyframes; this does not queue frames.
-                        (*ctx).rc_buffer_size = ((bitrate * 1000 / fps.max(1) * 2) as i32)
-                            .max((bitrate * 100) as i32);
+                        // 250 ms VBV window gives ExtBRC headroom for detailed keyframes & scene
+                        // cuts without queuing frames or exceeding 1-second CBR budgets.
+                        (*ctx).rc_buffer_size = (bps / 4)
+                            .max(bps / i64::from(fps.max(1)) * 2)
+                            .clamp(32_768, i32::MAX as i64) as i32;
                     }
                 } else {
                     encoder.set_format(Pixel::VAAPI);
@@ -1034,9 +1076,9 @@ impl Encoder {
                         let bps = i64::from(bitrate) * 1000;
                         (*ctx).rc_max_rate = bps;
                         if vendor == VaapiVendor::Intel || vcodec == VideoCodec::Av1 {
-                            // 100 ms VBV window (zero frame delay) gives 4K keyframes & scene cuts
+                            // 500 ms VBV window (zero frame delay) gives 4K keyframes & scene cuts
                             // full quality while capping sustained bursts cleanly.
-                            let vbv = (bps / 10).max(bps / i64::from(fps.max(1)) * 2)
+                            let vbv = (bps / 2).max(bps / i64::from(fps.max(1)) * 2)
                                 .clamp(32_768, i32::MAX as i64) as i32;
                             (*ctx).rc_buffer_size = vbv;
                             (*ctx).rc_initial_buffer_occupancy = vbv;
@@ -1136,7 +1178,10 @@ impl Encoder {
                 options.set("spatial-aq", nv_aq);
                 options.set("multipass", nv_multipass);
                 options.set("b_ref_mode", "disabled");
-                options.set("rc", if qp.is_some() { "constqp" } else { "cbr" });
+                // Constrained VBR (capped by rc_max_rate + rc_buffer_size) avoids CBR wasting
+                // bits on static screens and refines 4K text scene cuts dramatically faster
+                // (+4..8 dB on frame+1, ~40-50 dB within 0.5 s) with zero added latency.
+                options.set("rc", if qp.is_some() { "constqp" } else { "vbr" });
                 if vcodec != VideoCodec::Av1 {
                     options.set("dpb_size", "4");
                     if opts.intra_refresh {
@@ -1158,9 +1203,7 @@ impl Encoder {
                 if qp.is_none() {
                     let bps = i64::from(bitrate) * 1000;
                     (*ctx).rc_max_rate = bps;
-                    // 100 ms VBV window (6 frames at 60 fps, zero frame buffering) prevents NVENC
-                    // ULL CBR from starving 4K IDR keyframes and undershooting target bitrate.
-                    let vbv = nvenc_vbv_bytes(bps, fps, opts.quality);
+                    let vbv = nvenc_vbv_bits(bps, fps, opts.quality);
                     (*ctx).rc_buffer_size = vbv;
                     (*ctx).rc_initial_buffer_occupancy = vbv;
                 }
@@ -1234,7 +1277,7 @@ impl Encoder {
                 if qp.is_none() {
                     let bps = i64::from(bitrate) * 1000;
                     (*ctx).rc_max_rate = bps;
-                    (*ctx).rc_buffer_size = x264_vbv_bytes(bps, fps);
+                    (*ctx).rc_buffer_size = x264_vbv_bits(bps, fps);
                 }
             }
         }
@@ -1299,7 +1342,20 @@ impl Encoder {
             hw_import: Default::default(),
             submit: Default::default(),
             receive: Default::default(),
+            frame_bytes: Default::default(),
+            encoded_qp: Default::default(),
+            keyframes: 0,
+            last_packet_bytes: 0,
+            last_packet_qp: None,
         })
+    }
+
+    /// Configured rate-control VBV buffer size in bytes (0 when in CQP / uncapped mode).
+    pub fn vbv_bytes(&self) -> u32 {
+        unsafe {
+            let bits = (*self.encoder.as_ptr()).rc_buffer_size;
+            if bits > 0 { (bits as u32) / 8 } else { 0 }
+        }
     }
 
     /// Returns true when the active FFmpeg encoder supports live in-place bitrate updates via
@@ -1324,11 +1380,11 @@ impl Encoder {
             (*ctx).bit_rate = bps;
             (*ctx).rc_max_rate = bps;
             if is_nvenc_encoder(&self.name) {
-                let vbv = nvenc_vbv_bytes(bps, self.fps, self.quality);
+                let vbv = nvenc_vbv_bits(bps, self.fps, self.quality);
                 (*ctx).rc_buffer_size = vbv;
                 (*ctx).rc_initial_buffer_occupancy = vbv;
             } else {
-                (*ctx).rc_buffer_size = x264_vbv_bytes(bps, self.fps);
+                (*ctx).rc_buffer_size = x264_vbv_bits(bps, self.fps);
             }
         }
         self.bitrate = bitrate;
@@ -1389,7 +1445,19 @@ impl Encoder {
         loop {
             match self.encoder.receive_packet(&mut packet) {
                 Ok(()) => {
-                    out.push((packet.is_key(), packet.data().unwrap_or_default().to_vec()));
+                    let is_key = packet.is_key();
+                    let data = packet.data().unwrap_or_default().to_vec();
+                    let qp = packet_qp(&packet);
+                    if is_key {
+                        self.keyframes = self.keyframes.saturating_add(1);
+                    }
+                    self.frame_bytes.record(data.len() as f64);
+                    self.last_packet_bytes = data.len();
+                    self.last_packet_qp = qp;
+                    if let Some(qp) = qp {
+                        self.encoded_qp.record(qp);
+                    }
+                    out.push((is_key, data));
                     if let Some(pts) = packet.pts() {
                         while self
                             .capture_leases
@@ -2254,5 +2322,167 @@ mod tests {
             recovered_bytes > low_bytes * 2,
             "{choice} live bitrate recovery did not increase output size: low={low_bytes}B recovered={recovered_bytes}B"
         );
+    }
+
+    /// Synthesize a realistic dense terminal text frame ("htop" vs "top") with 1-2 px glyphs on a
+    /// dark background for scene-cut compression & refinement tests.
+    fn make_terminal_bgra(w: u32, h: u32, seed: u32) -> frame::Video {
+        let mut frame = frame::Video::new(Pixel::BGRA, w, h);
+        let stride = frame.stride(0);
+        let data = frame.data_mut(0);
+        let cols = (w as usize / 10) * 7 / 10;
+        for y in 0..h as usize {
+            let row = &mut data[y * stride..y * stride + w as usize * 4];
+            let cell_y = y / 20;
+            let gy = y % 20;
+            for x in 0..w as usize {
+                let cell_x = x / 10;
+                let gx = x % 10;
+                let in_text = cell_x < cols && (cell_y % 2 == 0 || cell_y < 10);
+                let hash = ((cell_x as u32)
+                    .wrapping_mul(2654435761)
+                    ^ (cell_y as u32).wrapping_mul(2246822519)
+                    ^ seed.wrapping_mul(3266489917))
+                    >> 16;
+                let glyph_on = in_text
+                    && (2..=7).contains(&gx)
+                    && (4..=15).contains(&gy)
+                    && (hash & 3) != 0
+                    && (((hash >> ((gx + gy) & 15)) & 1) != 0);
+                let px = if glyph_on {
+                    if seed == 1 && cell_y < 6 {
+                        [110, 230, 120, 255]
+                    } else {
+                        [225, 225, 225, 255]
+                    }
+                } else {
+                    [18, 20, 24, 255]
+                };
+                row[x * 4..x * 4 + 4].copy_from_slice(&px);
+            }
+        }
+        frame
+    }
+
+    fn text_scene_cut_refines(choice: &str, w: u32, h: u32, bitrate_kbps: u32) -> (f64, f64, Option<f64>) {
+        ff::init().unwrap();
+        let vcodec = VideoCodec::from_encoder_name(choice);
+        let opts = EncodeOptions {
+            quality: EncodeQuality::High,
+            ..EncodeOptions::default()
+        };
+        let mut encoder =
+            Encoder::new_with_options(w, h, 60, bitrate_kbps, choice, None, opts).unwrap();
+        let mut decoder = Decoder::new_with(vcodec, DecodePreference::Software).unwrap();
+
+        let bgra_htop = make_terminal_bgra(w, h, 1);
+        let bgra_top = make_terminal_bgra(w, h, 2);
+        let mut sws = Scaler::get(Pixel::BGRA, w, h, Pixel::NV12, w, h, Flags::BILINEAR).unwrap();
+        unsafe {
+            let cs = ff::ffi::sws_getCoefficients(ff::ffi::SWS_CS_ITU709 as i32);
+            ff::ffi::sws_setColorspaceDetails(
+                sws.as_mut_ptr(),
+                cs,
+                1,
+                cs,
+                0,
+                0,
+                1 << 16,
+                1 << 16,
+            );
+        }
+        let mut ref_top = frame::Video::new(Pixel::NV12, w, h);
+        sws.run(&bgra_top, &mut ref_top).unwrap();
+        let psnr_y = |dec: &frame::Video, target: &frame::Video| -> f64 {
+            let ds = dec.stride(0);
+            let dd = dec.data(0);
+            let ts = target.stride(0);
+            let td = target.data(0);
+            let mut mse = 0.0f64;
+            let mut count = 0usize;
+            for y in (0..h as usize).step_by(2) {
+                let drow = &dd[y * ds..y * ds + w as usize];
+                let trow = &td[y * ts..y * ts + w as usize];
+                for x in (0..w as usize).step_by(2) {
+                    let diff = f64::from(drow[x]) - f64::from(trow[x]);
+                    mse += diff * diff;
+                    count += 1;
+                }
+            }
+            mse /= count.max(1) as f64;
+            if mse <= 1e-9 {
+                99.0
+            } else {
+                10.0 * (255.0 * 255.0 / mse).log10()
+            }
+        };
+
+        for i in 0..30 {
+            let mut f = frame::Video::empty();
+            unsafe {
+                assert!(ff::ffi::av_frame_ref(f.as_mut_ptr(), bgra_htop.as_ptr()) >= 0);
+            }
+            let pkts = encoder.encode(f, i == 0).unwrap();
+            let _ = decoder.decode(&pkts[0].1).unwrap();
+        }
+        let mut psnr_first = 0.0;
+        let mut psnr_last = 0.0;
+        for step in 0..30 {
+            let mut f = frame::Video::empty();
+            unsafe {
+                assert!(ff::ffi::av_frame_ref(f.as_mut_ptr(), bgra_top.as_ptr()) >= 0);
+            }
+            let pkts = encoder.encode(f, false).unwrap();
+            let dec = decoder.decode(&pkts[0].1).unwrap().unwrap();
+            let p = psnr_y(&dec, &ref_top);
+            if step == 0 {
+                psnr_first = p;
+            }
+            psnr_last = p;
+        }
+        assert!(
+            encoder.frame_bytes.summary().count >= 60,
+            "{choice} should record frame_bytes observability"
+        );
+        assert!(
+            encoder.encoded_qp.summary().count >= 60,
+            "{choice} should record encoded_qp observability"
+        );
+        assert!(
+            encoder.vbv_bytes() >= (bitrate_kbps * 1000 / 8) / 3,
+            "{choice} VBV should give >= 333 ms burst headroom, got {}B",
+            encoder.vbv_bytes()
+        );
+        eprintln!(
+            "{choice} {w}x{h}@{bitrate_kbps}k: cut0={psnr_first:.2} dB -> cut29={psnr_last:.2} dB (last_qp={:?}, vbv={}KB)",
+            encoder.last_packet_qp,
+            encoder.vbv_bytes() / 1024
+        );
+        (psnr_first, psnr_last, encoder.last_packet_qp)
+    }
+
+    #[test]
+    fn libx264_text_scene_cut_refines_cleanly() {
+        let (first, last, last_qp) = text_scene_cut_refines("libx264", 1280, 720, 2_000);
+        assert!(
+            last > first + 6.0 && last >= 33.0,
+            "libx264 30-frame refinement should sharpen text scene cut: first={first:.2} dB last={last:.2} dB qp={last_qp:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA GPU with NVENC"]
+    fn nvenc_4k_text_scene_cut_refines_cleanly() {
+        for choice in ["h264_nvenc", "hevc_nvenc"] {
+            let (first, last, last_qp) = text_scene_cut_refines(choice, 3840, 2160, 12_000);
+            assert!(
+                last > first + 8.0 && last >= 36.0,
+                "{choice} 30-frame refinement should sharpen 4K text scene cut: first={first:.2} dB last={last:.2} dB qp={last_qp:?}"
+            );
+            assert!(
+                last_qp.is_some_and(|q| q <= 24.0),
+                "{choice} should converge to crisp QP <= 24 after 0.5 s static refinement, got {last_qp:?}"
+            );
+        }
     }
 }

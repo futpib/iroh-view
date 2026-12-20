@@ -14,7 +14,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -24,14 +24,76 @@ use tokio::{
 };
 
 const IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(900);
+/// Post-scene-change refinement burst target (~0.5 s at live FPS, clamped to 12..=30 frames)
+/// so full-screen text switches (e.g. `htop` <-> `top`) sharpen from initial P-frame
+/// quantization (~25-30 dB) up to crisp text (~38-50 dB) before dropping back to 1 Hz idle.
+const REFINE_TRIGGER_QP: f64 = 28.0;
+const REFINE_DONE_QP: f64 = 22.0;
+
+fn refine_burst_frames(fps: u32) -> u8 {
+    (fps / 2).clamp(12, 30) as u8
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefineAction {
+    /// Arm (or extend) the static refinement burst after a real screen change or keyframe.
+    Arm(u8),
+    /// Cancel remaining refinement early because the frame is already crisp.
+    Cancel,
+    /// Leave the capture thread's monotonic countdown untouched.
+    Keep,
+}
+
+/// Pure refinement-burst policy evaluated after each encoded frame.
+///
+/// Termination guarantee:
+/// - Only frames with real screen damage (`damaged == true`) or keyframes (`is_key`) can arm
+///   refinement. Static refinement frames (`!damaged && !is_key`) NEVER re-arm, so the capture
+///   thread's atomic countdown strictly terminates within `<= refine_burst_frames(fps)` (~0.5 s)
+///   even under extreme bitrate constraints where QP stays high.
+/// - As soon as a static refinement frame finishes crisp (`qp <= 22` with a small residual),
+///   refinement cancels immediately so idle desktops drop straight back to 1 Hz keepalive.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_refine_action(
+    damaged: bool,
+    is_key: bool,
+    current_remaining: u8,
+    bytes: usize,
+    qp: Option<f64>,
+    bitrate_kbps: u32,
+    fps: u32,
+    vbv_bytes: u32,
+) -> RefineAction {
+    let avg_frame_bytes =
+        ((u64::from(bitrate_kbps) * 1000) / 8 / u64::from(fps.max(1))).max(1024) as usize;
+    if damaged || is_key {
+        let vbv_pressure = vbv_bytes > 0 && bytes >= (vbv_bytes as usize * 60 / 100);
+        let high_qp = qp.is_some_and(|q| q >= REFINE_TRIGGER_QP);
+        let big_scene_change = bytes >= avg_frame_bytes.saturating_mul(2);
+        if high_qp || vbv_pressure || (qp.is_none() && big_scene_change) {
+            return RefineAction::Arm(refine_burst_frames(fps));
+        }
+        return RefineAction::Keep;
+    }
+    if current_remaining == 0 {
+        return RefineAction::Keep;
+    }
+    let crisp_qp = qp.is_some_and(|q| q <= REFINE_DONE_QP) && bytes <= avg_frame_bytes / 2;
+    if crisp_qp {
+        RefineAction::Cancel
+    } else {
+        RefineAction::Keep
+    }
+}
 
 /// Pure host capture decision combining XDamage idle skipping, root map/unmap settle deferral,
-/// warmup frames, explicit keyframe requests (including resume from viewer-hidden pause), and
-/// the ~1 Hz keepalive heartbeat (well under the viewer's 2 s stall detector).
+/// post-scene-change quality refinement bursts, warmup frames, explicit keyframe requests
+/// (including resume from viewer-hidden pause), and the ~1 Hz keepalive heartbeat.
 fn should_capture_frame(
     idle_skip_enabled: bool,
     warmup_frames: u8,
     key_requested: bool,
+    refine_remaining: u8,
     damaged: bool,
     settling: bool,
     since_last_capture: Duration,
@@ -42,7 +104,7 @@ fn should_capture_frame(
     if settling {
         return false;
     }
-    damaged || since_last_capture >= IDLE_KEEPALIVE_INTERVAL
+    damaged || refine_remaining > 0 || since_last_capture >= IDLE_KEEPALIVE_INTERVAL
 }
 
 struct PeerGrant {
@@ -556,6 +618,7 @@ struct EncodeJob {
     prepared: PreparedFrame,
     capture_start: Instant,
     prepare_elapsed: Duration,
+    damaged: bool,
 }
 
 #[derive(Default)]
@@ -566,6 +629,10 @@ struct TrackMetrics {
     hw_import: crate::metrics::Samples,
     submit: crate::metrics::Samples,
     receive: crate::metrics::Samples,
+    frame_bytes: crate::metrics::ScalarSamples,
+    encoded_qp: crate::metrics::ScalarSamples,
+    keyframes: u64,
+    vbv_kbytes: u32,
     producer_drops: u64,
     error: Option<String>,
 }
@@ -790,12 +857,15 @@ struct Track {
     bitrate: u32,
     supports_live_bitrate: bool,
     target_bitrate: Arc<AtomicU32>,
+    refine_remaining: Arc<AtomicU8>,
     key: Arc<AtomicBool>,
     encode_tx: Option<std::sync::mpsc::SyncSender<EncodeJob>>,
     encode_thread: Option<std::thread::JoinHandle<()>>,
     metrics: Arc<Mutex<TrackMetrics>>,
     capture_failures: u32,
     capture_time: crate::metrics::Samples,
+    idle_skipped: u64,
+    refine_frames: u64,
     warmup_frames: u8,
     last_captured_at: Instant,
 }
@@ -906,18 +976,24 @@ impl Track {
         let actual_bitrate = encoder.bitrate;
         let supports_live_bitrate = encoder.supports_live_bitrate();
         let target_bitrate = Arc::new(AtomicU32::new(actual_bitrate));
+        let refine_remaining = Arc::new(AtomicU8::new(0));
         let key = Arc::new(AtomicBool::new(true));
-        let metrics = Arc::new(Mutex::new(TrackMetrics::default()));
+        let metrics = Arc::new(Mutex::new(TrackMetrics {
+            vbv_kbytes: encoder.vbv_bytes() / 1024,
+            ..Default::default()
+        }));
         // Capacity 1 lets capture+GPU-convert of frame N+1 overlap with hardware encode of frame N
         // without ever running ahead or wasting conversions.
         let (encode_tx, encode_rx) = std::sync::mpsc::sync_channel::<EncodeJob>(1);
         let source_id = source.id;
         let target_bitrate_w = target_bitrate.clone();
+        let refine_w = refine_remaining.clone();
         let key_w = key.clone();
         let metrics_w = metrics.clone();
         let encode_thread = std::thread::Builder::new()
             .name(format!("video-encode-{source_id}"))
             .spawn(move || {
+                let mut last_pressure_log: Option<Instant> = None;
                 while let Ok(job) = encode_rx.recv() {
                     let desired_bitrate = target_bitrate_w.load(Ordering::Acquire);
                     if desired_bitrate != encoder.bitrate {
@@ -935,6 +1011,51 @@ impl Track {
                     let total_encode = job.prepare_elapsed + enc_start.elapsed();
                     let mut dropped = false;
                     let enqueued = Instant::now();
+                    let vbv_bytes = encoder.vbv_bytes();
+                    if !packets.is_empty() && encoder.qp.is_none() {
+                        let any_key = packets.iter().any(|(k, _)| *k);
+                        let cur_refine = refine_w.load(Ordering::Acquire);
+                        let next_refine = match evaluate_refine_action(
+                            job.damaged,
+                            any_key,
+                            cur_refine,
+                            encoder.last_packet_bytes,
+                            encoder.last_packet_qp,
+                            encoder.bitrate,
+                            fps,
+                            vbv_bytes,
+                        ) {
+                            RefineAction::Arm(burst) => {
+                                let target = cur_refine.max(burst);
+                                refine_w.store(target, Ordering::Release);
+                                target
+                            }
+                            RefineAction::Cancel => {
+                                refine_w.store(0, Ordering::Release);
+                                0
+                            }
+                            RefineAction::Keep => cur_refine,
+                        };
+                        let high_qp = encoder.last_packet_qp.is_some_and(|q| q >= 34.0);
+                        let near_vbv = vbv_bytes > 0
+                            && encoder.last_packet_bytes >= (vbv_bytes as usize * 80 / 100);
+                        if (high_qp || near_vbv)
+                            && last_pressure_log
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                        {
+                            last_pressure_log = Some(Instant::now());
+                            let qp_str = encoder
+                                .last_packet_qp
+                                .map_or_else(|| "n/a".into(), |q| format!("{q:.1}"));
+                            let kind = if job.damaged { "scene" } else { "refine" };
+                            eprintln!(
+                                "quality-pressure: source=0x{source_id:x} kind={kind} frame={}KB/{}KB_vbv qp={qp_str} bitrate={}k fps={fps} refine={next_refine}",
+                                encoder.last_packet_bytes / 1024,
+                                vbv_bytes / 1024,
+                                encoder.bitrate,
+                            );
+                        }
+                    }
                     for (is_key, data) in packets {
                         let seq = sequence.fetch_add(1, Ordering::Relaxed) + 1;
                         let frame = MediaFrame {
@@ -958,6 +1079,10 @@ impl Track {
                     m.hw_import = encoder.hw_import.clone();
                     m.submit = encoder.submit.clone();
                     m.receive = encoder.receive.clone();
+                    m.frame_bytes = encoder.frame_bytes.clone();
+                    m.encoded_qp = encoder.encoded_qp.clone();
+                    m.keyframes = encoder.keyframes;
+                    m.vbv_kbytes = vbv_bytes / 1024;
                     if dropped {
                         m.producer_drops += 1;
                     }
@@ -974,12 +1099,15 @@ impl Track {
             bitrate: actual_bitrate,
             supports_live_bitrate,
             target_bitrate,
+            refine_remaining,
             key,
             encode_tx: Some(encode_tx),
             encode_thread: Some(encode_thread),
             metrics,
             capture_failures: 0,
             capture_time: Default::default(),
+            idle_skipped: 0,
+            refine_frames: 0,
             warmup_frames: 5,
             last_captured_at: Instant::now() - Duration::from_secs(10),
         })
@@ -1048,6 +1176,8 @@ fn apply_host_action(display: &HostSession, selection: &Selection, action: &Host
 #[derive(Default)]
 struct LiveHostLoad {
     encode_p95_ms: f64,
+    qp_p95: f64,
+    frame_kb_p95: f64,
     producer_drops: u64,
     supports_intra_refresh: bool,
     initial_tier: Option<EncodeQuality>,
@@ -1546,15 +1676,26 @@ fn capture(
                 dirty: true,
                 settling: false,
             });
+            let refine_rem = track.refine_remaining.load(Ordering::Acquire);
             if !should_capture_frame(
                 idle_skip_enabled,
                 track.warmup_frames,
                 track.key.load(Ordering::Acquire),
+                refine_rem,
                 damage.dirty,
                 damage.settling,
                 track.last_captured_at.elapsed(),
             ) {
+                track.idle_skipped = track.idle_skipped.saturating_add(1);
                 continue;
+            }
+            if !damage.dirty && refine_rem > 0 {
+                let _ = track.refine_remaining.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |v| Some(v.saturating_sub(1)),
+                );
+                track.refine_frames = track.refine_frames.saturating_add(1);
             }
             let previous_capture = track.capture.name();
             let capture_start = Instant::now();
@@ -1636,6 +1777,7 @@ fn capture(
                         prepared,
                         capture_start,
                         prepare_elapsed,
+                        damaged: damage.dirty,
                     })
                     .is_err()
             {
@@ -1739,11 +1881,15 @@ fn capture(
         if auto_quality && load_measured.elapsed() >= Duration::from_millis(500) {
             let window = (effective_fps as usize).max(15);
             let mut max_p95_ms = 0.0f64;
+            let mut max_qp_p95 = 0.0f64;
+            let mut max_kb_p95 = 0.0f64;
             let mut active_drops = 0u64;
             let mut supports_ir = false;
             for t in tracks.values() {
                 let m = t.metrics.lock().unwrap();
                 max_p95_ms = max_p95_ms.max(m.encode_time.recent_p95_ms(window));
+                max_qp_p95 = max_qp_p95.max(m.encoded_qp.recent_p95(window));
+                max_kb_p95 = max_kb_p95.max(m.frame_bytes.recent_p95(window) / 1024.0);
                 active_drops = active_drops.saturating_add(m.producer_drops);
                 if matches!(t.encoder_name.as_str(), "h264_nvenc" | "hevc_nvenc") {
                     supports_ir = true;
@@ -1751,6 +1897,8 @@ fn capture(
             }
             let mut snapshot = load.lock().unwrap();
             snapshot.encode_p95_ms = max_p95_ms;
+            snapshot.qp_p95 = max_qp_p95;
+            snapshot.frame_kb_p95 = max_kb_p95;
             snapshot.producer_drops = cumulative_producer_drops.saturating_add(active_drops);
             snapshot.supports_intra_refresh = supports_ir;
             load_measured = Instant::now();
@@ -1763,13 +1911,20 @@ fn capture(
                     crate::metrics::HostTiming {
                         source: *id,
                         congestion: String::new(),
+                        fps: t.fps,
                         gpu_conversion: t.preparer.gpu_conversion(),
                         qp: t.qp,
                         low_power: t.low_power,
                         bitrate_kbps: t.qp.is_none().then_some(t.bitrate),
+                        vbv_kbytes: m.vbv_kbytes,
                         quality: current_quality.as_str().into(),
                         fec: request.fec,
                         capture_backend: t.capture.name().into(),
+                        keyframes: m.keyframes,
+                        idle_skipped: t.idle_skipped,
+                        refine_frames: t.refine_frames,
+                        frame_bytes: m.frame_bytes.summary(),
+                        encoded_qp: m.encoded_qp.summary(),
                         capture: t.capture_time.summary(),
                         encode: m.encode_time.summary(),
                         producer_drops: m.producer_drops,
@@ -2042,10 +2197,20 @@ async fn serve(
                 let now = Instant::now();
                 let bytes = conn.stats().udp_tx.bytes;
                 let transmitted = ((bytes.saturating_sub(sent_bytes) as f64 * 8.0 / sampled.elapsed().as_secs_f64() / 1000.0) as u64).min(u32::MAX as u64) as u32;
-                let (encode_p95_ms, producer_drops, supports_intra_refresh, initial_tier, live_fps) = {
+                let (
+                    encode_p95_ms,
+                    qp_p95,
+                    frame_kb_p95,
+                    producer_drops,
+                    supports_intra_refresh,
+                    initial_tier,
+                    live_fps,
+                ) = {
                     let s = host_load.lock().unwrap();
                     (
                         s.encode_p95_ms,
+                        s.qp_p95,
+                        s.frame_kb_p95,
                         s.producer_drops,
                         s.supports_intra_refresh,
                         s.initial_tier,
@@ -2092,13 +2257,15 @@ async fn serve(
                     }) {
                         fec = update.state.fec;
                         eprintln!(
-                            "auto-quality: tier={} bitrate={}k fec={}% intra_refresh={} (enc_p95={:.1}ms/{:.1}ms rtt={:.1}ms sent={}k backpressure={} loss_req={})",
+                            "auto-quality: tier={} bitrate={}k fec={}% intra_refresh={} (enc_p95={:.1}ms/{:.1}ms qp_p95={:.1} frame_p95={:.0}KB rtt={:.1}ms sent={}k backpressure={} loss_req={})",
                             update.state.tier.as_str(),
                             update.state.bitrate_kbps,
                             update.state.fec,
                             update.state.intra_refresh,
                             encode_p95_ms,
                             frame_budget_ms,
+                            qp_p95,
+                            frame_kb_p95,
                             path.rtt().as_secs_f64() * 1000.0,
                             transmitted,
                             backpressure,
@@ -2562,9 +2729,30 @@ mod tests {
             true,
             0,
             false,
+            0,
             false,
             false,
             Duration::from_millis(100),
+        ));
+        // Pending post-scene-change refinement burst captures static frames even with zero damage
+        // so high-QP transitions sharpen quickly, unless a MapNotify is actively settling.
+        assert!(should_capture_frame(
+            true,
+            0,
+            false,
+            5,
+            false,
+            false,
+            Duration::from_millis(16),
+        ));
+        assert!(!should_capture_frame(
+            true,
+            0,
+            false,
+            5,
+            false,
+            true,
+            Duration::from_millis(16),
         ));
         // Resume from viewer pause sets key_requested=true -> must capture immediately even on a
         // 100% static desktop with zero damage (and even while settling).
@@ -2572,6 +2760,7 @@ mod tests {
             true,
             0,
             true,
+            0,
             false,
             true,
             Duration::from_millis(16),
@@ -2581,6 +2770,7 @@ mod tests {
             true,
             0,
             false,
+            0,
             true,
             false,
             Duration::from_millis(16),
@@ -2591,6 +2781,7 @@ mod tests {
             true,
             0,
             false,
+            0,
             true,
             true,
             IDLE_KEEPALIVE_INTERVAL + Duration::from_millis(100),
@@ -2600,6 +2791,7 @@ mod tests {
             true,
             1,
             false,
+            0,
             false,
             true,
             Duration::from_millis(16),
@@ -2609,6 +2801,7 @@ mod tests {
             true,
             0,
             false,
+            0,
             false,
             false,
             IDLE_KEEPALIVE_INTERVAL - Duration::from_millis(1),
@@ -2617,6 +2810,7 @@ mod tests {
             true,
             0,
             false,
+            0,
             false,
             false,
             IDLE_KEEPALIVE_INTERVAL,
@@ -2626,9 +2820,104 @@ mod tests {
             false,
             0,
             false,
+            0,
             false,
             true,
             Duration::from_millis(1),
+        ));
+    }
+
+    #[test]
+    fn refine_policy_arms_on_damaged_scene_cut_terminates_monotonically_and_cancels_when_crisp() {
+        let vbv = 750_000; // 500 ms at 12 Mbps
+        let burst = refine_burst_frames(60);
+        assert_eq!(burst, 30);
+
+        // Damaged high-QP scene cut arms full ~0.5 s refinement burst.
+        assert_eq!(
+            evaluate_refine_action(true, false, 0, 175_000, Some(36.0), 12_000, 60, vbv),
+            RefineAction::Arm(burst)
+        );
+        // Damaged near-VBV burst also arms even without QP side data.
+        assert_eq!(
+            evaluate_refine_action(true, false, 0, 500_000, None, 12_000, 60, vbv),
+            RefineAction::Arm(burst)
+        );
+        // Keyframe with high QP arms refinement even if damage wasn't flagged.
+        assert_eq!(
+            evaluate_refine_action(false, true, 0, 250_000, Some(34.0), 12_000, 60, vbv),
+            RefineAction::Arm(burst)
+        );
+        // CRITICAL termination invariant: static refinement frame (`!damaged && !is_key`)
+        // MUST NEVER re-arm even if QP remains stuck high (e.g. 50.0 under tight bitrate),
+        // guaranteeing idle-skip always resumes within <= burst frames.
+        assert_eq!(
+            evaluate_refine_action(false, false, 5, 0, Some(50.0), 12_000, 60, vbv),
+            RefineAction::Keep
+        );
+        assert_eq!(
+            evaluate_refine_action(false, false, 0, 0, Some(50.0), 12_000, 60, vbv),
+            RefineAction::Keep
+        );
+        // Once QP drops <= 22 and residual is small on a static refinement frame, cancel early.
+        assert_eq!(
+            evaluate_refine_action(false, false, 18, 4_000, Some(20.0), 12_000, 60, vbv),
+            RefineAction::Cancel
+        );
+        // Already-crisp damaged frame does not waste refinement frames.
+        assert_eq!(
+            evaluate_refine_action(true, false, 0, 12_000, Some(18.0), 12_000, 60, vbv),
+            RefineAction::Keep
+        );
+
+        // End-to-end interaction with `should_capture_frame`: damaged scene cut -> refinement
+        // burst captures statically -> guaranteed return to 1 Hz idle-skip even under high QP.
+        let mut remaining: u8 = 0;
+        let mut static_captures = 0u32;
+        if let RefineAction::Arm(b) =
+            evaluate_refine_action(true, false, remaining, 175_000, Some(36.0), 12_000, 60, vbv)
+        {
+            remaining = b;
+        }
+        for _tick in 0..100 {
+            if !should_capture_frame(
+                true,
+                0,
+                false,
+                remaining,
+                false,
+                false,
+                Duration::from_millis(16),
+            ) {
+                break;
+            }
+            remaining = remaining.saturating_sub(1);
+            static_captures += 1;
+            match evaluate_refine_action(
+                false,
+                false,
+                remaining,
+                1_000,
+                Some(42.0),
+                12_000,
+                60,
+                vbv,
+            ) {
+                RefineAction::Arm(b) => remaining = remaining.max(b),
+                RefineAction::Cancel => remaining = 0,
+                RefineAction::Keep => {}
+            }
+        }
+        assert_eq!(static_captures, u32::from(burst));
+        assert_eq!(remaining, 0);
+        assert!(!should_capture_frame(
+            true,
+            0,
+            false,
+            remaining,
+            false,
+            false,
+            Duration::from_millis(16),
         ));
     }
 }

@@ -666,6 +666,15 @@ fn connect_wayland_with_kwin_permissions() -> Result<WlConn> {
 // Wayland output & window enumeration
 // ============================================================================
 
+/// Convert a Wayland `wl_output::mode` refresh rate in millihertz (e.g. `59950`, `144000`) to
+/// integer Hz clamped to `1..=240`.
+pub(crate) fn wayland_refresh_mhz_to_hz(mhz: i32) -> Option<u32> {
+    if !(1000..=480_000).contains(&mhz) {
+        return None;
+    }
+    Some(((f64::from(mhz) / 1000.0).round() as u32).clamp(1, crate::protocol::MAX_FPS))
+}
+
 #[derive(Clone, Debug)]
 struct WaylandOutput {
     global_name: u32,
@@ -677,6 +686,7 @@ struct WaylandOutput {
     physical_width: u32,
     physical_height: u32,
     primary: bool,
+    refresh_hz: Option<u32>,
 }
 
 impl WaylandOutput {
@@ -791,6 +801,7 @@ fn query_wayland_snapshot(conn: &mut WlConn) -> Result<WaylandSnapshot> {
         transform: i32,
         mode_w: u32,
         mode_h: u32,
+        refresh_hz: Option<u32>,
         scale: i32,
         wl_name: Option<String>,
         xdg_name: Option<String>,
@@ -877,13 +888,15 @@ fn query_wayland_snapshot(conn: &mut WlConn) -> Result<WaylandSnapshot> {
                     }
                 }
                 WL_OUTPUT_EVENT_MODE => {
-                    if let (Some(flags), Some(w), Some(h)) = (r.u32(), r.i32(), r.i32())
+                    if let (Some(flags), Some(w), Some(h), refresh_mhz) =
+                        (r.u32(), r.i32(), r.i32(), r.i32())
                         && (flags & WL_OUTPUT_MODE_CURRENT) != 0
                         && w > 0
                         && h > 0
                     {
                         raw.mode_w = w as u32;
                         raw.mode_h = h as u32;
+                        raw.refresh_hz = refresh_mhz.and_then(wayland_refresh_mhz_to_hz);
                     }
                 }
                 WL_OUTPUT_EVENT_SCALE => {
@@ -1160,6 +1173,7 @@ fn query_wayland_snapshot(conn: &mut WlConn) -> Result<WaylandSnapshot> {
             physical_width: pw,
             physical_height: ph,
             primary,
+            refresh_hz: raw.refresh_hz,
         });
     }
     outputs.sort_by(|a, b| (a.logical_x, a.logical_y, &a.name).cmp(&(b.logical_x, b.logical_y, &b.name)));
@@ -1659,6 +1673,13 @@ impl WaylandDisplay {
     fn snapshot_sources(snap: &WaylandSnapshot) -> Vec<Source> {
         let (ws_x, ws_y, _, _) = snap.workspace_logical;
         let (layout_w, layout_h) = snap.layout_physical;
+        let max_hz = snap.outputs.iter().filter_map(|o| o.refresh_hz).max();
+        let primary_hz = snap
+            .outputs
+            .iter()
+            .find(|o| o.primary)
+            .and_then(|o| o.refresh_hz)
+            .or(max_hz);
         let mut out = vec![Source {
             id: 1,
             title: "Full screen layout".into(),
@@ -1670,6 +1691,7 @@ impl WaylandDisplay {
             height: layout_h,
             parent: None,
             primary: false,
+            refresh_hz: max_hz,
         }];
         for o in &snap.outputs {
             out.push(Source {
@@ -1683,6 +1705,7 @@ impl WaylandDisplay {
                 height: o.physical_height,
                 parent: None,
                 primary: o.primary,
+                refresh_hz: o.refresh_hz,
             });
         }
         let uuid_to_id: HashMap<&str, u64> = snap
@@ -1699,6 +1722,20 @@ impl WaylandDisplay {
                 .parent_uuid
                 .as_deref()
                 .and_then(|u| uuid_to_id.get(u).copied());
+            let cx = i64::from(w.logical_x) + i64::from(w.logical_width) / 2;
+            let cy = i64::from(w.logical_y) + i64::from(w.logical_height) / 2;
+            let win_hz = snap
+                .outputs
+                .iter()
+                .find_map(|o| {
+                    (cx >= i64::from(o.logical_x)
+                        && cy >= i64::from(o.logical_y)
+                        && cx < i64::from(o.logical_x) + i64::from(o.logical_width)
+                        && cy < i64::from(o.logical_y) + i64::from(o.logical_height))
+                    .then_some(o.refresh_hz)
+                    .flatten()
+                })
+                .or(primary_hz);
             out.push(Source {
                 id: w.id,
                 title: w.title.clone(),
@@ -1710,9 +1747,19 @@ impl WaylandDisplay {
                 height: w.physical_height,
                 parent,
                 primary: false,
+                refresh_hz: win_hz,
             });
         }
         out
+    }
+
+    pub fn preferred_refresh_hz(&self) -> Option<u32> {
+        let snap = self.snapshot.lock().unwrap();
+        snap.outputs
+            .iter()
+            .find(|o| o.primary)
+            .and_then(|o| o.refresh_hz)
+            .or_else(|| snap.outputs.iter().filter_map(|o| o.refresh_hz).max())
     }
 
     pub fn sources(&self) -> Result<Vec<Source>> {
@@ -5819,6 +5866,7 @@ mod tests {
             height: 2160,
             parent: None,
             primary: true,
+            refresh_hz: Some(60),
         };
         let (lx0, ly0) = sink.map_to_logical(&src, 0, 0);
         assert!((lx0 - 2048.0).abs() < 1e-6 && ly0.abs() < 1e-6);
@@ -5839,6 +5887,7 @@ mod tests {
             physical_width: 1920,
             physical_height: 1080,
             primary: true,
+            refresh_hz: Some(144),
         };
         let screen_src = Source {
             id: screen_id_from_name("DP-1"),
@@ -5851,6 +5900,7 @@ mod tests {
             height: 1080,
             parent: None,
             primary: true,
+            refresh_hz: Some(144),
         };
         // wlroots compositor (no KWin screencast, has wlr-screencopy)
         let wlr_disp = WaylandDisplay {
@@ -6178,5 +6228,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wayland_refresh_mhz_to_hz_rounds_and_bounds_cleanly() {
+        assert_eq!(wayland_refresh_mhz_to_hz(59_950), Some(60));
+        assert_eq!(wayland_refresh_mhz_to_hz(60_000), Some(60));
+        assert_eq!(wayland_refresh_mhz_to_hz(119_880), Some(120));
+        assert_eq!(wayland_refresh_mhz_to_hz(143_998), Some(144));
+        assert_eq!(wayland_refresh_mhz_to_hz(29_970), Some(30));
+        assert_eq!(wayland_refresh_mhz_to_hz(360_000), Some(240));
+        assert_eq!(wayland_refresh_mhz_to_hz(0), None);
+        assert_eq!(wayland_refresh_mhz_to_hz(-60_000), None);
     }
 }

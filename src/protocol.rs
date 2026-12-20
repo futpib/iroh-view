@@ -42,6 +42,7 @@ pub mod cap {
     pub const CLIPBOARD: &str = "clipboard";
     pub const MIC: &str = "mic";
     pub const PAUSE_VIDEO: &str = "pause_video";
+    pub const AUTO_FPS: &str = "auto_fps";
 }
 
 /// Capabilities advertised by this build of `iroh-view`.
@@ -67,6 +68,7 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     cap::CLIPBOARD,
     cap::MIC,
     cap::PAUSE_VIDEO,
+    cap::AUTO_FPS,
 ];
 
 pub fn local_capabilities() -> Vec<String> {
@@ -227,6 +229,26 @@ pub fn log_version_exchange(
     }
 }
 
+pub const DEFAULT_FPS: u32 = 60;
+pub const MAX_FPS: u32 = 240;
+
+/// Negotiate effective capture/encode FPS from the viewer's requested FPS, whether auto-FPS is
+/// active, and the active host source's probed display refresh rate (if known).
+///
+/// - Explicit `--fps` (`auto_fps == false`): always honors `requested_fps` verbatim.
+/// - Auto FPS (`auto_fps == true`): uses `min(viewer_hz, host_hz)` when the host display refresh
+///   rate is known, or `viewer_hz` when the host display is headless/virtual/unknown.
+pub fn negotiate_fps(requested_fps: u32, auto_fps: bool, host_refresh_hz: Option<u32>) -> u32 {
+    let req = requested_fps.clamp(1, MAX_FPS);
+    if !auto_fps {
+        return req;
+    }
+    match host_refresh_hz.filter(|&hz| (1..=MAX_FPS).contains(&hz)) {
+        Some(host_hz) => req.min(host_hz),
+        None => req,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Source {
     pub id: u64,
@@ -240,6 +262,8 @@ pub struct Source {
     pub parent: Option<u64>,
     #[serde(default)]
     pub primary: bool,
+    #[serde(default)]
+    pub refresh_hz: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -302,6 +326,8 @@ pub struct StreamRequest {
     pub profile: bool,
     pub selection: Selection,
     pub fps: u32,
+    #[serde(default)]
+    pub auto_fps: bool,
     pub bitrate: u32,
     #[serde(default)]
     pub adaptive_bitrate: bool,
@@ -1252,6 +1278,7 @@ mod tests {
                 profile: true,
                 selection: Selection::Layout,
                 fps: 60,
+                auto_fps: false,
                 bitrate: 50_000,
                 adaptive_bitrate: false,
                 fec: 20,
@@ -1390,6 +1417,7 @@ mod tests {
         let base = StreamRequest {
             selection: Selection::Layout,
             fps: 60,
+            auto_fps: true,
             bitrate: 25_000,
             encoder: "auto".into(),
             capture: "auto".into(),
@@ -1487,6 +1515,7 @@ mod tests {
         let mut req = StreamRequest {
             selection: Selection::Layout,
             fps: 60,
+            auto_fps: true,
             bitrate: 25_000,
             encoder: "hevc_vaapi".into(),
             capture: "future_backend".into(),
@@ -1536,5 +1565,33 @@ mod tests {
             let second: Option<ServerMessage> = read_message_best_effort(&mut cursor).await.unwrap();
             assert!(matches!(second, Some(ServerMessage::Apps(apps)) if apps == vec!["firefox"]));
         });
+    }
+
+    #[test]
+    fn negotiate_fps_matches_viewer_host_and_explicit_overrides() {
+        // Auto mode picks min(viewer_hz, host_hz) when host refresh is known.
+        assert_eq!(negotiate_fps(60, true, Some(144)), 60);
+        assert_eq!(negotiate_fps(144, true, Some(60)), 60);
+        assert_eq!(negotiate_fps(144, true, Some(144)), 144);
+        assert_eq!(negotiate_fps(120, true, Some(144)), 120);
+        assert_eq!(negotiate_fps(60, true, Some(30)), 30);
+        // Headless / unknown host refresh falls back to viewer's probed rate.
+        assert_eq!(negotiate_fps(144, true, None), 144);
+        assert_eq!(negotiate_fps(60, true, Some(0)), 60);
+        // Explicit --fps always wins regardless of host refresh rate.
+        assert_eq!(negotiate_fps(90, false, Some(60)), 90);
+        assert_eq!(negotiate_fps(30, false, Some(144)), 30);
+
+        // Older peers omitting `auto_fps` and `refresh_hz` deserialize cleanly with safe defaults.
+        let legacy_req: StreamRequest = serde_json::from_str(
+            r#"{"selection":"Layout","fps":60,"bitrate":12000,"encoder":"auto","audio":false,"input":false}"#,
+        )
+        .unwrap();
+        assert!(!legacy_req.auto_fps);
+        let legacy_src: Source = serde_json::from_str(
+            r#"{"id":1,"title":"DP-0","app":"","kind":"screen","x":0,"y":0,"width":3840,"height":2160,"parent":null}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_src.refresh_hz, None);
     }
 }

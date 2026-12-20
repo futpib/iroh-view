@@ -4655,6 +4655,7 @@ mod tests {
             height: h,
             parent: None,
             primary,
+            refresh_hz: None,
         }
     }
 

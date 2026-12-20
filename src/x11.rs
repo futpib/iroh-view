@@ -95,6 +95,34 @@ fn env_toolkit_scale() -> Option<f32> {
     None
 }
 
+/// Compute integer refresh rate (Hz, clamped to 1..=240) from XRandR `XRRModeInfo` timings,
+/// matching `xrandr(1)` handling of `RR_Interlace` (0x10) and `RR_DoubleScan` (0x20).
+pub(crate) fn xrr_mode_refresh_hz(
+    dot_clock: u64,
+    h_total: u32,
+    v_total: u32,
+    mode_flags: u64,
+) -> Option<u32> {
+    if dot_clock == 0 || h_total == 0 || v_total == 0 {
+        return None;
+    }
+    let mut v = f64::from(v_total);
+    if (mode_flags & 0x20) != 0 {
+        // RR_DoubleScan
+        v *= 2.0;
+    }
+    if (mode_flags & 0x10) != 0 {
+        // RR_Interlace
+        v /= 2.0;
+    }
+    let hz = (dot_clock as f64) / (f64::from(h_total) * v);
+    if hz.is_finite() && (1.0..=480.0).contains(&hz) {
+        Some((hz.round() as u32).clamp(1, crate::protocol::MAX_FPS))
+    } else {
+        None
+    }
+}
+
 pub struct Display {
     pub x: xlib::Xlib,
     pub raw: *mut xlib::Display,
@@ -233,6 +261,110 @@ impl Display {
             Ok((x, y, attr.width as u32, attr.height as u32))
         }
     }
+    /// Map each connected XRandR `RROutput` ID to its active CRTC refresh rate in Hz.
+    /// Caller must hold `lock_xext()`.
+    unsafe fn xrandr_output_refresh_map(&self, randr: &xrandr::Xrandr) -> HashMap<u64, u32> {
+        let mut out = HashMap::new();
+        let res = unsafe { (randr.XRRGetScreenResourcesCurrent)(self.raw, self.root()) };
+        if res.is_null() {
+            return out;
+        }
+        unsafe {
+            let modes = if (*res).nmode > 0 && !(*res).modes.is_null() {
+                std::slice::from_raw_parts((*res).modes, (*res).nmode as usize)
+            } else {
+                &[]
+            };
+            let mut mode_hz: HashMap<u64, u32> = HashMap::with_capacity(modes.len());
+            for mode in modes {
+                if let Some(hz) = xrr_mode_refresh_hz(
+                    mode.dotClock,
+                    mode.hTotal,
+                    mode.vTotal,
+                    mode.modeFlags,
+                ) {
+                    mode_hz.insert(mode.id, hz);
+                }
+            }
+            let crtcs = if (*res).ncrtc > 0 && !(*res).crtcs.is_null() {
+                std::slice::from_raw_parts((*res).crtcs, (*res).ncrtc as usize)
+            } else {
+                &[]
+            };
+            let mut crtc_hz: HashMap<u64, u32> = HashMap::with_capacity(crtcs.len());
+            for &crtc in crtcs {
+                let info = (randr.XRRGetCrtcInfo)(self.raw, res, crtc);
+                if info.is_null() {
+                    continue;
+                }
+                if (*info).mode != 0
+                    && let Some(&hz) = mode_hz.get(&(*info).mode)
+                {
+                    crtc_hz.insert(crtc, hz);
+                }
+                (randr.XRRFreeCrtcInfo)(info);
+            }
+            let outputs = if (*res).noutput > 0 && !(*res).outputs.is_null() {
+                std::slice::from_raw_parts((*res).outputs, (*res).noutput as usize)
+            } else {
+                &[]
+            };
+            for &output in outputs {
+                let info = (randr.XRRGetOutputInfo)(self.raw, res, output);
+                if info.is_null() {
+                    continue;
+                }
+                if (*info).crtc != 0
+                    && let Some(&hz) = crtc_hz.get(&(*info).crtc)
+                {
+                    out.insert(output, hz);
+                }
+                (randr.XRRFreeOutputInfo)(info);
+            }
+            (randr.XRRFreeScreenResources)(res);
+        }
+        out
+    }
+
+    /// Probe the active X11 monitor's refresh rate (Hz), preferring the monitor under the pointer,
+    /// then the primary monitor, then the highest connected monitor refresh rate.
+    pub fn preferred_refresh_hz(&self) -> Option<u32> {
+        let monitors = self.monitors().ok()?;
+        let ptr_pos = unsafe {
+            let (mut root_ret, mut child_ret) = (0u64, 0u64);
+            let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
+            let mut mask = 0u32;
+            ((self.x.XQueryPointer)(
+                self.raw,
+                self.root(),
+                &mut root_ret,
+                &mut child_ret,
+                &mut rx,
+                &mut ry,
+                &mut wx,
+                &mut wy,
+                &mut mask,
+            ) != 0)
+                .then_some((rx, ry))
+        };
+        if let Some((px, py)) = ptr_pos
+            && let Some(hz) = monitors.iter().find_map(|m| {
+                let inside = px >= m.x
+                    && py >= m.y
+                    && px < m.x.saturating_add(m.width as i32)
+                    && py < m.y.saturating_add(m.height as i32);
+                inside.then_some(m.refresh_hz).flatten()
+            })
+        {
+            return Some(hz);
+        }
+        monitors
+            .iter()
+            .find(|m| m.primary)
+            .and_then(|m| m.refresh_hz)
+            .or_else(|| monitors.iter().filter_map(|m| m.refresh_hz).max())
+    }
+
     pub fn sources(&self) -> Result<Vec<Source>> {
         let (x, y, width, height) = self.geometry(self.root())?;
         let mut out = vec![Source {
@@ -246,10 +378,13 @@ impl Display {
             height,
             parent: None,
             primary: false,
+            refresh_hz: None,
         }];
+        let mut screen_rects: Vec<(i32, i32, u32, u32, bool, Option<u32>)> = Vec::new();
         unsafe {
             if let Ok(randr) = xrandr::Xrandr::open() {
                 let _xext = lock_xext();
+                let output_hz = self.xrandr_output_refresh_map(&randr);
                 let mut count = 0;
                 let monitors = (randr.XRRGetMonitors)(self.raw, self.root(), 1, &mut count);
                 if !monitors.is_null() {
@@ -262,6 +397,23 @@ impl Display {
                             (self.x.XFree)(name.cast());
                             s
                         };
+                        let mon_outputs = if m.noutput > 0 && !m.outputs.is_null() {
+                            std::slice::from_raw_parts(m.outputs, m.noutput as usize)
+                        } else {
+                            &[]
+                        };
+                        let refresh_hz = mon_outputs
+                            .iter()
+                            .filter_map(|o| output_hz.get(o).copied())
+                            .max();
+                        screen_rects.push((
+                            m.x,
+                            m.y,
+                            m.width as u32,
+                            m.height as u32,
+                            m.primary != 0,
+                            refresh_hz,
+                        ));
                         out.push(Source {
                             id: (1u64 << 63) | m.name,
                             title,
@@ -273,12 +425,20 @@ impl Display {
                             height: m.height as u32,
                             parent: None,
                             primary: m.primary != 0,
+                            refresh_hz,
                         });
                     }
                     (randr.XRRFreeMonitors)(monitors);
                 }
             }
         }
+        let max_monitor_hz = screen_rects.iter().filter_map(|s| s.5).max();
+        let primary_monitor_hz = screen_rects
+            .iter()
+            .find(|s| s.4)
+            .and_then(|s| s.5)
+            .or(max_monitor_hz);
+        out[0].refresh_hz = max_monitor_hz;
         let mut windows = self.longs(self.root(), "_NET_CLIENT_LIST_STACKING");
         if windows.is_empty() {
             unsafe {
@@ -340,6 +500,19 @@ impl Display {
                 continue;
             }
             let parent = self.longs(window, "WM_TRANSIENT_FOR").first().copied();
+            let cx = i64::from(x) + i64::from(width) / 2;
+            let cy = i64::from(y) + i64::from(height) / 2;
+            let win_hz = screen_rects
+                .iter()
+                .find_map(|&(mx, my, mw, mh, _, hz)| {
+                    (cx >= i64::from(mx)
+                        && cy >= i64::from(my)
+                        && cx < i64::from(mx) + i64::from(mw)
+                        && cy < i64::from(my) + i64::from(mh))
+                    .then_some(hz)
+                    .flatten()
+                })
+                .or(primary_monitor_hz);
             out.push(Source {
                 id: window,
                 title,
@@ -351,6 +524,7 @@ impl Display {
                 height,
                 parent,
                 primary: false,
+                refresh_hz: win_hz,
             });
         }
         Ok(out)
@@ -3676,6 +3850,7 @@ mod tests {
             height: 200,
             parent: None,
             primary: false,
+            refresh_hz: None,
         };
 
         let mut sink = InputSink::new_on_display(Some(&xvfb.display), true, false).unwrap();
@@ -3922,6 +4097,7 @@ mod tests {
             height: 200,
             parent: None,
             primary: false,
+            refresh_hz: None,
         };
 
         // Run two full open -> input -> close cycles; Qt 6 must survive both without SIGSEGV.
@@ -4197,6 +4373,7 @@ mod tests {
             height: 180,
             parent: None,
             primary: false,
+            refresh_hz: None,
         };
 
         // Move core pointer inside `win` so XFixes reports `win`'s defined cursor.
@@ -4586,5 +4763,23 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
+    }
+
+    #[test]
+    fn xrr_mode_refresh_hz_computes_standard_interlaced_and_doublescan_rates() {
+        // 3840x2160 @ 60.00 Hz (533.25 MHz / (4000 * 2222) = 59.997 Hz)
+        assert_eq!(xrr_mode_refresh_hz(533_250_000, 4000, 2222, 0), Some(60));
+        // 1920x1080 @ 144.00 Hz (325.08 MHz / (2080 * 1085) = 144.04 Hz)
+        assert_eq!(xrr_mode_refresh_hz(325_080_000, 2080, 1085, 0), Some(144));
+        // 1920x1080 @ 59.94 Hz
+        assert_eq!(xrr_mode_refresh_hz(148_350_000, 2200, 1125, 0), Some(60));
+        // Interlaced (0x10) halves effective vTotal -> doubles field rate.
+        assert_eq!(xrr_mode_refresh_hz(74_250_000, 2200, 1125, 0x10), Some(60));
+        // DoubleScan (0x20) doubles effective vTotal -> halves rate.
+        assert_eq!(xrr_mode_refresh_hz(148_500_000, 2200, 1125, 0x20), Some(30));
+        // Zero/invalid timings return None.
+        assert_eq!(xrr_mode_refresh_hz(0, 2200, 1125, 0), None);
+        assert_eq!(xrr_mode_refresh_hz(148_500_000, 0, 1125, 0), None);
+        assert_eq!(xrr_mode_refresh_hz(148_500_000, 2200, 0, 0), None);
     }
 }

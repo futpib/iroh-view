@@ -786,6 +786,7 @@ struct Track {
     encoder_name: String,
     qp: Option<u8>,
     low_power: bool,
+    fps: u32,
     bitrate: u32,
     supports_live_bitrate: bool,
     target_bitrate: Arc<AtomicU32>,
@@ -969,6 +970,7 @@ impl Track {
             encoder_name,
             qp: actual_qp,
             low_power,
+            fps,
             bitrate: actual_bitrate,
             supports_live_bitrate,
             target_bitrate,
@@ -1049,6 +1051,7 @@ struct LiveHostLoad {
     producer_drops: u64,
     supports_intra_refresh: bool,
     initial_tier: Option<EncodeQuality>,
+    effective_fps: u32,
 }
 
 fn input(
@@ -1226,19 +1229,27 @@ fn capture(
     let auto_quality = EncodeQuality::is_auto(&request.quality);
     let adapt_bitrate = request.qp.is_none() && (request.adaptive_bitrate || auto_quality);
     let mut bitrate = request.bitrate;
+    let initial_host_hz = pending_update
+        .as_ref()
+        .and_then(|(s, _, _, _)| s.iter().filter_map(|src| src.refresh_hz).max());
+    let mut effective_fps = negotiate_fps(request.fps, request.auto_fps, initial_host_hz);
     let mut current_quality = if auto_quality {
         pending_update
             .as_ref()
             .and_then(|(s, _, _, _)| s.first())
             .map(|s| {
-                crate::rate::initial_auto_tier(s.width, s.height, request.fps, &request.encoder)
+                crate::rate::initial_auto_tier(s.width, s.height, effective_fps, &request.encoder)
             })
             .unwrap_or(EncodeQuality::Balanced)
     } else {
         EncodeQuality::parse(&request.quality)
     };
     let mut current_intra_refresh = request.intra_refresh;
-    load.lock().unwrap().initial_tier = Some(current_quality);
+    {
+        let mut s = load.lock().unwrap();
+        s.initial_tier = Some(current_quality);
+        s.effective_fps = effective_fps;
+    }
     let mirror_guard = crate::mirror_guard::is_enabled(request.mirror_guard);
     let idle_skip_enabled = std::env::var("IROH_VIEW_IDLE_SKIP").as_deref() != Ok("0");
     let trace_enabled = std::env::var_os("IROH_VIEW_TRACE").is_some();
@@ -1252,10 +1263,11 @@ fn capture(
     };
     let mut active_wayland_cursor_track: Option<u64> = None;
     let mut pending_cursor_shape: Option<ServerMessage> = None;
-    let period = Duration::from_secs_f64(1.0 / request.fps as f64);
+    let mut period = Duration::from_secs_f64(1.0 / effective_fps as f64);
     let mut next_frame = Instant::now();
     let mut video_paused = false;
     let mut pending_command: Option<CaptureCommand> = None;
+    let mut last_logged_fps: Option<u32> = None;
 
     while !stop.load(Ordering::Relaxed) {
         while let Ok(update) = source_rx.try_recv() {
@@ -1272,7 +1284,28 @@ fn capture(
             if let Some(apps) = apps_update {
                 tx.blocking_send(Output::Control(ServerMessage::Apps(apps)))?;
             }
-            let sources_changed = !initialized || selected != sources;
+            let host_hz = selected.iter().filter_map(|s| s.refresh_hz).max();
+            let next_fps = negotiate_fps(request.fps, request.auto_fps, host_hz);
+            let fps_changed = next_fps != effective_fps;
+            if fps_changed {
+                effective_fps = next_fps;
+                period = Duration::from_secs_f64(1.0 / effective_fps as f64);
+                load.lock().unwrap().effective_fps = effective_fps;
+            }
+            if request.auto_fps && last_logged_fps != Some(effective_fps) && !selected.is_empty() {
+                last_logged_fps = Some(effective_fps);
+                match host_hz {
+                    Some(hz) => eprintln!(
+                        "Auto FPS: {effective_fps} fps (viewer={} Hz, host={hz} Hz)",
+                        request.fps
+                    ),
+                    None => eprintln!(
+                        "Auto FPS: {effective_fps} fps (viewer={} Hz, host refresh unknown)",
+                        request.fps
+                    ),
+                }
+            }
+            let sources_changed = !initialized || selected != sources || fps_changed;
             selection_status = next_status;
             if sources_changed {
                 initialized = true;
@@ -1296,6 +1329,7 @@ fn capture(
                     if tracks.get(&source.id).is_some_and(|t| {
                         (t.source.width & !1) != (source.width & !1)
                             || (t.source.height & !1) != (source.height & !1)
+                            || t.fps != effective_fps
                     }) {
                         if let Some(removed) = tracks.remove(&source.id) {
                             cumulative_producer_drops = cumulative_producer_drops
@@ -1306,7 +1340,7 @@ fn capture(
                         let seq = sequences.entry(source.id).or_default().clone();
                         let track = Track::spawn(
                             source.clone(),
-                            request.fps,
+                            effective_fps,
                             bitrate,
                             &request.encoder,
                             request.qp,
@@ -1330,12 +1364,13 @@ fn capture(
                             dims_adjusted = true;
                         }
                         eprintln!(
-                            "Source ready: {} 0x{:x} {:?}, {}x{}; encoder={}; capture={}; quality={}",
+                            "Source ready: {} 0x{:x} {:?}, {}x{}@{}fps; encoder={}; capture={}; quality={}",
                             source.kind,
                             source.id,
                             source.title,
                             source.width & !1,
                             source.height & !1,
+                            effective_fps,
                             track.encoder_name,
                             track.capture.name(),
                             current_quality.as_str()
@@ -1461,7 +1496,7 @@ fn capture(
                         let seq = sequences.entry(source.id).or_default().clone();
                         let track = Track::spawn(
                             source.clone(),
-                            request.fps,
+                            effective_fps,
                             bitrate,
                             &request.encoder,
                             request.qp,
@@ -1528,7 +1563,7 @@ fn capture(
                 Err(e) => {
                     track.capture_failures += 1;
                     ensure!(
-                        track.capture_failures < request.fps.max(10),
+                        track.capture_failures < effective_fps.max(10),
                         "capture {} failed repeatedly: {e:#}",
                         track.source.title
                     );
@@ -1702,7 +1737,7 @@ fn capture(
             &sources,
         );
         if auto_quality && load_measured.elapsed() >= Duration::from_millis(500) {
-            let window = (request.fps as usize).max(15);
+            let window = (effective_fps as usize).max(15);
             let mut max_p95_ms = 0.0f64;
             let mut active_drops = 0u64;
             let mut supports_ir = false;
@@ -2007,15 +2042,17 @@ async fn serve(
                 let now = Instant::now();
                 let bytes = conn.stats().udp_tx.bytes;
                 let transmitted = ((bytes.saturating_sub(sent_bytes) as f64 * 8.0 / sampled.elapsed().as_secs_f64() / 1000.0) as u64).min(u32::MAX as u64) as u32;
-                let (encode_p95_ms, producer_drops, supports_intra_refresh, initial_tier) = {
+                let (encode_p95_ms, producer_drops, supports_intra_refresh, initial_tier, live_fps) = {
                     let s = host_load.lock().unwrap();
                     (
                         s.encode_p95_ms,
                         s.producer_drops,
                         s.supports_intra_refresh,
                         s.initial_tier,
+                        s.effective_fps,
                     )
                 };
+                let effective_fps = if live_fps > 0 { live_fps } else { request_fps };
                 let drops_delta = producer_drops.saturating_sub(prev_producer_drops);
                 prev_producer_drops = producer_drops;
                 let total_expired: u64 = delivery.values().map(|d| d.expired).sum();
@@ -2039,7 +2076,7 @@ async fn serve(
                         control.reset_path(path.rtt());
                         path_id = Some(path.id());
                     }
-                    let frame_budget_ms = 1000.0 / request_fps.max(1) as f64;
+                    let frame_budget_ms = 1000.0 / effective_fps.max(1) as f64;
                     if let Some(update) = control.sample(crate::rate::LoadSample {
                         rtt: path.rtt(),
                         transmitted_kbps: transmitted,
@@ -2328,9 +2365,13 @@ async fn serve(
                             .find(|p| p.is_selected())
                             .map(|p| p.rtt())
                             .unwrap_or_default();
+                        let pacing_fps = {
+                            let f = host_load.lock().unwrap().effective_fps;
+                            if f > 0 { f } else { request_fps }
+                        };
                         let mut sent = 0usize;
                         if let Some((chunk_pkts, gap)) =
-                            burst_pacing_plan(total_bytes, packets.len(), request_fps, path_rtt)
+                            burst_pacing_plan(total_bytes, packets.len(), pacing_fps, path_rtt)
                         {
                             let mut chunks = packets.chunks(chunk_pkts).peekable();
                             while let Some(chunk) = chunks.next() {

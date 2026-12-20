@@ -144,7 +144,7 @@ struct ViewArgs {
     /// Present all sources in a single shared window (overrides separate = true in config.toml).
     #[arg(long, conflicts_with = "separate")]
     no_separate: bool,
-    /// Target frame rate (1..240; default: 60).
+    /// Target frame rate (1..240; default: auto, negotiated from viewer and host display refresh rates).
     #[arg(long)]
     fps: Option<u32>,
     /// Target kbit/s per active video track (default: 12000).
@@ -310,6 +310,21 @@ enum Command {
         #[arg(long)]
         stress: bool,
     },
+}
+
+fn probe_viewer_refresh_hz() -> Option<u32> {
+    if wayland_viewer::should_use_wayland_viewer()
+        && let Ok(wl) = wayland::WaylandDisplay::open()
+        && let Some(hz) = wl.preferred_refresh_hz()
+    {
+        return Some(hz);
+    }
+    if let Ok(d) = x11::Display::open()
+        && let Some(hz) = d.preferred_refresh_hz()
+    {
+        return Some(hz);
+    }
+    None
 }
 
 fn main() -> Result<()> {
@@ -549,10 +564,16 @@ fn resolve_view_plan(
         cli_tri_state(clipboard, no_clipboard).or(view_cfg.clipboard),
     );
 
+    let (effective_fps, auto_fps) = match fps.or(view_cfg.fps) {
+        Some(explicit) => (explicit, false),
+        None => (probe_viewer_refresh_hz().unwrap_or(protocol::DEFAULT_FPS), true),
+    };
+
     let request = StreamRequest {
         profile: true,
         selection: provisional_selection,
-        fps: fps.or(view_cfg.fps).unwrap_or(60),
+        fps: effective_fps,
+        auto_fps,
         bitrate: effective_bitrate,
         adaptive_bitrate: effective_adaptive,
         fec: fec.or(view_cfg.fec).unwrap_or(0),

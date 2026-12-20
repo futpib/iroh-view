@@ -2346,6 +2346,7 @@ mod tests {
                 height: 2160,
                 parent: None,
                 primary: true,
+                refresh_hz: Some(60),
             },
             Source {
                 id: 2,
@@ -2358,6 +2359,7 @@ mod tests {
                 height: 2160,
                 parent: None,
                 primary: false,
+                refresh_hz: Some(60),
             },
         ];
         let apps = vec!["chromium".to_string(), "konsole".to_string()];

@@ -1180,8 +1180,10 @@ struct LiveHostLoad {
     frame_kb_p95: f64,
     producer_drops: u64,
     supports_intra_refresh: bool,
+    supports_live_bitrate: bool,
     initial_tier: Option<EncodeQuality>,
     effective_fps: u32,
+    max_bitrate_ceiling: u32,
 }
 
 fn input(
@@ -1358,11 +1360,31 @@ fn capture(
     ));
     let auto_quality = EncodeQuality::is_auto(&request.quality);
     let adapt_bitrate = request.qp.is_none() && (request.adaptive_bitrate || auto_quality);
-    let mut bitrate = request.bitrate;
+    let auto_bitrate = request.auto_bitrate && adapt_bitrate;
     let initial_host_hz = pending_update
         .as_ref()
         .and_then(|(s, _, _, _)| s.iter().filter_map(|src| src.refresh_hz).max());
     let mut effective_fps = negotiate_fps(request.fps, request.auto_fps, initial_host_hz);
+    let compute_ceiling = |srcs: &[Source], fps: u32| -> u32 {
+        if !auto_bitrate {
+            return request.bitrate;
+        }
+        srcs.iter()
+            .map(|s| {
+                crate::rate::resolution_bitrate_ceiling(s.width, s.height, fps, request.yuv444)
+            })
+            .max()
+            .unwrap_or(request.bitrate)
+    };
+    let initial_ceiling = pending_update
+        .as_ref()
+        .map(|(s, _, _, _)| compute_ceiling(s, effective_fps))
+        .unwrap_or(request.bitrate);
+    let mut bitrate = if auto_bitrate {
+        request.bitrate.min(initial_ceiling)
+    } else {
+        request.bitrate
+    };
     let mut current_quality = if auto_quality {
         pending_update
             .as_ref()
@@ -1379,6 +1401,7 @@ fn capture(
         let mut s = load.lock().unwrap();
         s.initial_tier = Some(current_quality);
         s.effective_fps = effective_fps;
+        s.max_bitrate_ceiling = initial_ceiling;
     }
     let mirror_guard = crate::mirror_guard::is_enabled(request.mirror_guard);
     let idle_skip_enabled = std::env::var("IROH_VIEW_IDLE_SKIP").as_deref() != Ok("0");
@@ -1523,6 +1546,12 @@ fn capture(
                     tx.blocking_send(Output::Control(ServerMessage::Sources(selected.clone())))?;
                 }
                 sources = selected;
+                {
+                    let mut s = load.lock().unwrap();
+                    s.max_bitrate_ceiling = compute_ceiling(&sources, effective_fps);
+                    s.supports_live_bitrate =
+                        !tracks.is_empty() && tracks.values().all(|t| t.supports_live_bitrate);
+                }
                 if let Some(c) = &mut cursor {
                     c.reset();
                 } else {
@@ -1690,11 +1719,18 @@ fn capture(
                 continue;
             }
             if !damage.dirty && refine_rem > 0 {
-                let _ = track.refine_remaining.try_update(
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                    |v| Some(v.saturating_sub(1)),
-                );
+                let mut cur = track.refine_remaining.load(Ordering::Acquire);
+                while cur > 0 {
+                    match track.refine_remaining.compare_exchange_weak(
+                        cur,
+                        cur - 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
                 track.refine_frames = track.refine_frames.saturating_add(1);
             }
             let previous_capture = track.capture.name();
@@ -1878,13 +1914,16 @@ fn capture(
             &mut pending_cursor_shape,
             &sources,
         );
-        if auto_quality && load_measured.elapsed() >= Duration::from_millis(500) {
+        if (auto_quality || adapt_bitrate) && load_measured.elapsed() >= Duration::from_millis(500)
+        {
             let window = (effective_fps as usize).max(15);
             let mut max_p95_ms = 0.0f64;
             let mut max_qp_p95 = 0.0f64;
             let mut max_kb_p95 = 0.0f64;
             let mut active_drops = 0u64;
             let mut supports_ir = false;
+            let supports_live =
+                !tracks.is_empty() && tracks.values().all(|t| t.supports_live_bitrate);
             for t in tracks.values() {
                 let m = t.metrics.lock().unwrap();
                 max_p95_ms = max_p95_ms.max(m.encode_time.recent_p95_ms(window));
@@ -1901,6 +1940,8 @@ fn capture(
             snapshot.frame_kb_p95 = max_kb_p95;
             snapshot.producer_drops = cumulative_producer_drops.saturating_add(active_drops);
             snapshot.supports_intra_refresh = supports_ir;
+            snapshot.supports_live_bitrate = supports_live;
+            snapshot.max_bitrate_ceiling = compute_ceiling(&sources, effective_fps);
             load_measured = Instant::now();
         }
         if request.profile && measured.elapsed() >= Duration::from_secs(1) {
@@ -2203,8 +2244,10 @@ async fn serve(
                     frame_kb_p95,
                     producer_drops,
                     supports_intra_refresh,
+                    supports_live_bitrate,
                     initial_tier,
                     live_fps,
+                    live_ceiling,
                 ) = {
                     let s = host_load.lock().unwrap();
                     (
@@ -2213,11 +2256,18 @@ async fn serve(
                         s.frame_kb_p95,
                         s.producer_drops,
                         s.supports_intra_refresh,
+                        s.supports_live_bitrate,
                         s.initial_tier,
                         s.effective_fps,
+                        s.max_bitrate_ceiling,
                     )
                 };
                 let effective_fps = if live_fps > 0 { live_fps } else { request_fps };
+                let bitrate_ceiling = if live_ceiling > 0 {
+                    live_ceiling
+                } else {
+                    requested_bitrate
+                };
                 let drops_delta = producer_drops.saturating_sub(prev_producer_drops);
                 prev_producer_drops = producer_drops;
                 let total_expired: u64 = delivery.values().map(|d| d.expired).sum();
@@ -2227,11 +2277,12 @@ async fn serve(
                 let backpressure = timeout_count > previous_timeouts;
                 if let Some(path) = conn.paths().iter().find(|p| p.is_selected()) {
                     let control = controller.get_or_insert_with(|| {
-                        crate::rate::AutoQuality::new(
+                        crate::rate::AutoQuality::new_with_ceiling(
                             auto_quality,
                             adapt_bitrate,
                             initial_tier.unwrap_or(EncodeQuality::Balanced),
-                            requested_bitrate,
+                            requested_bitrate.min(bitrate_ceiling),
+                            bitrate_ceiling,
                             min_fec,
                             explicit_intra_refresh,
                             path.rtt(),
@@ -2249,17 +2300,21 @@ async fn serve(
                         recovery_requests,
                         encode_p95_ms,
                         frame_budget_ms,
+                        qp_p95,
                         producer_drops: drops_delta,
                         expired_frames: expired_delta,
                         tracks: active_tracks,
                         audio: audio_requested,
                         supports_intra_refresh,
+                        supports_live_bitrate,
+                        max_bitrate_kbps: Some(bitrate_ceiling),
                     }) {
                         fec = update.state.fec;
                         eprintln!(
-                            "auto-quality: tier={} bitrate={}k fec={}% intra_refresh={} (enc_p95={:.1}ms/{:.1}ms qp_p95={:.1} frame_p95={:.0}KB rtt={:.1}ms sent={}k backpressure={} loss_req={})",
+                            "auto-quality: tier={} bitrate={}k/{}k fec={}% intra_refresh={} (enc_p95={:.1}ms/{:.1}ms qp_p95={:.1} frame_p95={:.0}KB rtt={:.1}ms sent={}k backpressure={} loss_req={})",
                             update.state.tier.as_str(),
                             update.state.bitrate_kbps,
+                            bitrate_ceiling,
                             update.state.fec,
                             update.state.intra_refresh,
                             encode_p95_ms,

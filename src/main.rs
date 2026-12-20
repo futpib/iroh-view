@@ -147,7 +147,7 @@ struct ViewArgs {
     /// Target frame rate (1..240; default: auto, negotiated from viewer and host display refresh rates).
     #[arg(long)]
     fps: Option<u32>,
-    /// Target kbit/s per active video track (default: 12000).
+    /// Target / maximum kbit/s per active video track (default: auto ceiling scaling with resolution & FPS, starting at 12000).
     #[arg(long)]
     bitrate: Option<u32>,
     /// Reduce bitrate during congestion and recover up to the requested target.
@@ -511,31 +511,34 @@ fn resolve_view_plan(
         config::ConfiguredSelection::Layout => Selection::Layout,
     };
 
-    let (effective_bitrate, effective_adaptive, effective_qp) = if qp.is_some() {
-        (12000, false, qp)
-    } else if bitrate.is_some() || adaptive_bitrate {
-        (
-            bitrate.or(view_cfg.bitrate).unwrap_or(12000),
-            bool_override(
-                adaptive_bitrate,
-                no_adaptive_bitrate,
-                view_cfg.adaptive_bitrate,
-                false,
-            ),
-            None,
-        )
-    } else {
-        (
-            view_cfg.bitrate.unwrap_or(12000),
-            bool_override(
-                adaptive_bitrate,
-                no_adaptive_bitrate,
-                view_cfg.adaptive_bitrate,
-                false,
-            ),
-            view_cfg.qp,
-        )
-    };
+    let (effective_bitrate, effective_auto_bitrate, effective_adaptive, effective_qp) =
+        if qp.is_some() {
+            (12000, false, false, qp)
+        } else if bitrate.is_some() || adaptive_bitrate {
+            (
+                bitrate.or(view_cfg.bitrate).unwrap_or(12000),
+                bitrate.is_none() && view_cfg.bitrate.is_none(),
+                bool_override(
+                    adaptive_bitrate,
+                    no_adaptive_bitrate,
+                    view_cfg.adaptive_bitrate,
+                    false,
+                ),
+                None,
+            )
+        } else {
+            (
+                view_cfg.bitrate.unwrap_or(12000),
+                view_cfg.bitrate.is_none() && view_cfg.qp.is_none(),
+                bool_override(
+                    adaptive_bitrate,
+                    no_adaptive_bitrate,
+                    view_cfg.adaptive_bitrate,
+                    false,
+                ),
+                view_cfg.qp,
+            )
+        };
 
     let (effective_bit10, effective_hdr, effective_yuv444) = if yuv444 {
         (false, false, true)
@@ -575,6 +578,7 @@ fn resolve_view_plan(
         fps: effective_fps,
         auto_fps,
         bitrate: effective_bitrate,
+        auto_bitrate: effective_auto_bitrate,
         adaptive_bitrate: effective_adaptive,
         fec: fec.or(view_cfg.fec).unwrap_or(0),
         qp: effective_qp,

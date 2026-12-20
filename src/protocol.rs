@@ -43,6 +43,7 @@ pub mod cap {
     pub const MIC: &str = "mic";
     pub const PAUSE_VIDEO: &str = "pause_video";
     pub const AUTO_FPS: &str = "auto_fps";
+    pub const AUTO_BITRATE: &str = "auto_bitrate";
 }
 
 /// Capabilities advertised by this build of `iroh-view`.
@@ -69,6 +70,7 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     cap::MIC,
     cap::PAUSE_VIDEO,
     cap::AUTO_FPS,
+    cap::AUTO_BITRATE,
 ];
 
 pub fn local_capabilities() -> Vec<String> {
@@ -329,6 +331,8 @@ pub struct StreamRequest {
     #[serde(default)]
     pub auto_fps: bool,
     pub bitrate: u32,
+    #[serde(default)]
+    pub auto_bitrate: bool,
     #[serde(default)]
     pub adaptive_bitrate: bool,
     #[serde(default)]
@@ -1280,6 +1284,7 @@ mod tests {
                 fps: 60,
                 auto_fps: false,
                 bitrate: 50_000,
+                auto_bitrate: false,
                 adaptive_bitrate: false,
                 fec: 20,
                 qp: None,
@@ -1419,6 +1424,7 @@ mod tests {
             fps: 60,
             auto_fps: true,
             bitrate: 25_000,
+            auto_bitrate: false,
             encoder: "auto".into(),
             capture: "auto".into(),
             qp: None,
@@ -1517,6 +1523,7 @@ mod tests {
             fps: 60,
             auto_fps: true,
             bitrate: 25_000,
+            auto_bitrate: false,
             encoder: "hevc_vaapi".into(),
             capture: "future_backend".into(),
             qp: Some(24),
@@ -1588,6 +1595,7 @@ mod tests {
         )
         .unwrap();
         assert!(!legacy_req.auto_fps);
+        assert!(!legacy_req.auto_bitrate);
         let legacy_src: Source = serde_json::from_str(
             r#"{"id":1,"title":"DP-0","app":"","kind":"screen","x":0,"y":0,"width":3840,"height":2160,"parent":null}"#,
         )

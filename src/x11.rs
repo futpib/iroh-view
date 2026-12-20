@@ -2855,43 +2855,49 @@ impl Xi2TouchState {
                 (self.xi2.XIFreeDeviceInfo)(devs);
             }
 
-            // Always listen for hierarchy changes on XIAllDevices so hotplugged touchscreens work.
+            // Always listen for hierarchy changes on the root window (XIAllDevices) so
+            // hotplugged touchscreens trigger XI_HierarchyChanged reliably.
             let mut hier_mask = [0u8; 4];
             let hb = xinput2::XI_HierarchyChanged as usize;
             hier_mask[hb >> 3] |= 1 << (hb & 7);
-            let mut masks: Vec<xinput2::XIEventMask> = Vec::with_capacity(self.direct_devices.len() + 1);
-            masks.push(xinput2::XIEventMask {
+            let mut root_mask = xinput2::XIEventMask {
                 deviceid: xinput2::XIAllDevices,
                 mask_len: hier_mask.len() as i32,
                 mask: hier_mask.as_mut_ptr(),
-            });
+            };
+            let _ = (self.xi2.XISelectEvents)(display.raw, display.root(), &mut root_mask, 1);
 
-            // Select touch events ONLY on direct touchscreen slave devices so touchpads and mice
-            // remain strictly on normal pointer events.
+            // Select touch events on XIAllMasterDevices (like Chromium, GTK, and Qt) whenever at
+            // least one XIDirectTouch touchscreen exists: Xorg delivers attached-slave touch
+            // streams through the master pointer and automatically suppresses legacy pointer
+            // emulation (ButtonPress/MotionNotify) on this window, while `dev.sourceid` still lets
+            // us filter strictly to `self.direct_devices`. When no touchscreen is present, select
+            // an empty mask so non-touch systems incur zero XI2 touch overhead.
             let mut touch_mask = [0u8; 4];
-            for ev_type in [
-                xinput2::XI_TouchBegin,
-                xinput2::XI_TouchUpdate,
-                xinput2::XI_TouchEnd,
-            ] {
-                let b = ev_type as usize;
-                touch_mask[b >> 3] |= 1 << (b & 7);
+            if !self.direct_devices.is_empty() {
+                for ev_type in [
+                    xinput2::XI_TouchBegin,
+                    xinput2::XI_TouchUpdate,
+                    xinput2::XI_TouchEnd,
+                ] {
+                    let b = ev_type as usize;
+                    touch_mask[b >> 3] |= 1 << (b & 7);
+                }
             }
-            let dev_ids: Vec<i32> = self.direct_devices.keys().copied().collect();
-            for dev_id in dev_ids {
-                masks.push(xinput2::XIEventMask {
-                    deviceid: dev_id,
-                    mask_len: touch_mask.len() as i32,
-                    mask: touch_mask.as_mut_ptr(),
-                });
-            }
-            let _ = (self.xi2.XISelectEvents)(
-                display.raw,
-                window,
-                masks.as_mut_ptr(),
-                masks.len() as i32,
-            );
+            let mut win_mask = xinput2::XIEventMask {
+                deviceid: xinput2::XIAllMasterDevices,
+                mask_len: touch_mask.len() as i32,
+                mask: touch_mask.as_mut_ptr(),
+            };
+            let _ = (self.xi2.XISelectEvents)(display.raw, window, &mut win_mask, 1);
             (display.x.XFlush)(display.raw);
+            if std::env::var_os("IROH_VIEW_TRACE").is_some() {
+                eprintln!(
+                    "XI2 touch: selected {} direct touchscreen device(s) via XIAllMasterDevices: {:?}",
+                    self.direct_devices.len(),
+                    self.direct_devices.keys().copied().collect::<Vec<_>>()
+                );
+            }
         }
     }
 

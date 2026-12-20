@@ -255,12 +255,13 @@ fn create_touchscreen() -> Result<File> {
     ioctl_int(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT as i32)?;
     ioctl_int(fd, UI_SET_KEYBIT, BTN_TOUCH as i32)?;
 
-    setup_abs_axis(fd, ABS_X, 0, ABS_MAX, 10)?;
-    setup_abs_axis(fd, ABS_Y, 0, ABS_MAX, 10)?;
+    // 100 units/mm on 0..65535 reports a realistic ~655 mm (~26") touchscreen size to udev/libinput.
+    setup_abs_axis(fd, ABS_X, 0, ABS_MAX, 100)?;
+    setup_abs_axis(fd, ABS_Y, 0, ABS_MAX, 100)?;
     setup_abs_axis(fd, ABS_MT_SLOT, 0, (MAX_TOUCH_SLOTS - 1) as i32, 0)?;
     setup_abs_axis(fd, ABS_MT_TRACKING_ID, 0, 65_535, 0)?;
-    setup_abs_axis(fd, ABS_MT_POSITION_X, 0, ABS_MAX, 10)?;
-    setup_abs_axis(fd, ABS_MT_POSITION_Y, 0, ABS_MAX, 10)?;
+    setup_abs_axis(fd, ABS_MT_POSITION_X, 0, ABS_MAX, 100)?;
+    setup_abs_axis(fd, ABS_MT_POSITION_Y, 0, ABS_MAX, 100)?;
     setup_abs_axis(fd, ABS_MT_TOUCH_MAJOR, 0, ABS_MAX, 0)?;
     setup_abs_axis(fd, ABS_MT_TOUCH_MINOR, 0, ABS_MAX, 0)?;
     setup_abs_axis(fd, ABS_MT_ORIENTATION, -900, 900, 0)?;
@@ -493,6 +494,9 @@ impl UinputSink {
         match create_touchscreen() {
             Ok(ts) => {
                 self.touchscreen = Some(ts);
+                // Give udev + Xorg/Wayland libinput a one-time settle window to attach the new
+                // virtual touchscreen so the very first tap/swipe is not dropped.
+                std::thread::sleep(std::time::Duration::from_millis(200));
                 true
             }
             Err(e) => {

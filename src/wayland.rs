@@ -6107,6 +6107,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an active Wayland/KWin session with a visible cursor"]
     fn live_kwin_pipewire_cursor_metadata_smoke() {
         let Ok(display) = WaylandDisplay::open() else {
             eprintln!("No Wayland display; skipping live KWin cursor metadata test");

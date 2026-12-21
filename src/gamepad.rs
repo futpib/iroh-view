@@ -1773,18 +1773,18 @@ mod tests {
         let viewer_mgr = ViewerGamepadManager::start(cmd_tx, true).unwrap();
         let mut host_mgr = HostGamepadManager::default();
 
-        // 1. Wait for ViewerGamepadManager to discover our simulated physical gamepad.
+        // 1. Wait for ViewerGamepadManager to discover our simulated physical gamepad
+        // (ignoring any real physical controllers already plugged into the test machine).
         let mut sim_slot = None;
         let wait_connect = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while std::time::Instant::now() < wait_connect && sim_slot.is_none() {
             while let Ok(msg) = cmd_rx.try_recv() {
-                if let ClientMessage::Input(ref inp) = msg {
+                if let ClientMessage::Input(ref inp) = msg
+                    && let Input::GamepadConnect { slot, name } = inp
+                    && name == &sim_name
+                {
                     host_mgr.handle_input(inp);
-                    if let Input::GamepadConnect { slot, name } = inp
-                        && name == &sim_name
-                    {
-                        sim_slot = Some(*slot);
-                    }
+                    sim_slot = Some(*slot);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
@@ -1809,20 +1809,18 @@ mod tests {
         let wait_state = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < wait_state && !saw_state {
             while let Ok(msg) = cmd_rx.try_recv() {
-                if let ClientMessage::Input(ref inp) = msg {
-                    host_mgr.handle_input(inp);
-                    if let Input::GamepadState {
+                if let ClientMessage::Input(ref inp) = msg
+                    && let Input::GamepadState {
                         slot: s,
                         buttons,
                         lx,
                         rt,
                         ..
                     } = *inp
-                        && s == slot
-                        && (buttons & btn::A) != 0
-                        && lx == 20_000
-                        && rt == 220
-                    {
+                    && s == slot
+                {
+                    host_mgr.handle_input(inp);
+                    if (buttons & btn::A) != 0 && lx == 20_000 && rt == 220 {
                         saw_state = true;
                     }
                 }
@@ -1885,11 +1883,11 @@ mod tests {
         let wait_disc = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while std::time::Instant::now() < wait_disc && !saw_disconnect {
             while let Ok(msg) = cmd_rx.try_recv() {
-                if let ClientMessage::Input(ref inp) = msg {
+                if let ClientMessage::Input(ref inp) = msg
+                    && matches!(inp, Input::GamepadDisconnect { slot: s } if *s == slot)
+                {
                     host_mgr.handle_input(inp);
-                    if matches!(inp, Input::GamepadDisconnect { slot: s } if *s == slot) {
-                        saw_disconnect = true;
-                    }
+                    saw_disconnect = true;
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(25));

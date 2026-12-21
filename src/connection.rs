@@ -431,7 +431,7 @@ fn build_bootstrap_command(
         let mut command = Command::new("ssh");
         command.args(["-T", "-a", "-o", "ClearAllForwardings=yes"]);
         if iroh {
-            command.args(["-o", "ProxyCommand=iroh-ssh proxy %h:%p"]);
+            command.args(["-o", "ProxyCommand=iroh-ssh proxy %h"]);
         }
         for option in &target.ssh_option {
             command.arg("-o").arg(option);
@@ -674,7 +674,7 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(args.contains(&"ProxyCommand=iroh-ssh proxy %h:%p".to_owned()));
+        assert!(args.contains(&"ProxyCommand=iroh-ssh proxy %h".to_owned()));
         assert_eq!(
             args.last().unwrap(),
             "'iroh-view' bootstrap --session 'desk'"

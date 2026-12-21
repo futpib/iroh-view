@@ -4852,4 +4852,89 @@ mod tests {
             (display.x.XDestroyWindow)(display.raw, window);
         }
     }
+
+    /// Real libX11 + Xvfb regression test proving `XNextEvent` + `XGetEventData` inline preserves
+    /// EVERY `XGenericEventCookie` in a multi-event batch (the exact bug that broke 2-finger
+    /// pinch-to-zoom when `events()` batched `XNextEvent` calls before `XGetEventData`).
+    #[test]
+    fn e2e_x11_batched_generic_event_cookies_all_survive_inline_drain_on_xvfb() {
+        init().unwrap();
+        let Some(xvfb) = spawn_xvfb() else {
+            eprintln!("Xvfb not available; skipping GenericEvent cookie batch test");
+            return;
+        };
+        let display = Display::open_named(Some(&xvfb.display)).unwrap();
+        let xi2 = xinput2::XInput2::open().unwrap();
+        let mut opcode = 0;
+        let mut ev_base = 0;
+        let mut err_base = 0;
+        let mut major = 2;
+        let mut minor = 2;
+        unsafe {
+            assert_ne!(
+                (display.x.XQueryExtension)(
+                    display.raw,
+                    c"XInputExtension".as_ptr(),
+                    &mut opcode,
+                    &mut ev_base,
+                    &mut err_base,
+                ),
+                0
+            );
+            let _xext = lock_xext();
+            assert_eq!((xi2.XIQueryVersion)(display.raw, &mut major, &mut minor), 0);
+            let win = (display.x.XCreateSimpleWindow)(
+                display.raw,
+                display.root(),
+                0,
+                0,
+                400,
+                300,
+                0,
+                0,
+                0,
+            );
+            (display.x.XMapWindow)(display.raw, win);
+            let mut mask_bits = [0u8; 4];
+            let mbit = xinput2::XI_Motion as usize;
+            mask_bits[mbit >> 3] |= 1 << (mbit & 7);
+            let mut mask = xinput2::XIEventMask {
+                deviceid: xinput2::XIAllMasterDevices,
+                mask_len: mask_bits.len() as i32,
+                mask: mask_bits.as_mut_ptr(),
+            };
+            (xi2.XISelectEvents)(display.raw, win, &mut mask, 1);
+            (display.x.XSync)(display.raw, 0);
+
+            // Inject 4 consecutive XI_Motion events so 4 GenericEvent cookies sit in the queue at once.
+            let xt = xtest::Xf86vmode::open().unwrap();
+            for step in 0..4 {
+                (xt.XTestFakeMotionEvent)(display.raw, display.screen, 50 + step * 30, 60 + step * 20, 0);
+            }
+            (display.x.XSync)(display.raw, 0);
+
+            // Inline XNextEvent -> XGetEventData -> XFreeEventData (GlWindow::window_events pattern).
+            let mut decoded = 0usize;
+            while (display.x.XPending)(display.raw) > 0 {
+                let mut e: xlib::XEvent = std::mem::zeroed();
+                (display.x.XNextEvent)(display.raw, &mut e);
+                if e.get_type() == xlib::GenericEvent {
+                    let mut cookie = e.generic_event_cookie;
+                    if cookie.extension == opcode
+                        && (display.x.XGetEventData)(display.raw, &mut cookie) != 0
+                    {
+                        if cookie.evtype == xinput2::XI_Motion && !cookie.data.is_null() {
+                            decoded += 1;
+                        }
+                        (display.x.XFreeEventData)(display.raw, &mut cookie);
+                    }
+                }
+            }
+            (display.x.XDestroyWindow)(display.raw, win);
+            assert!(
+                decoded >= 4,
+                "inline XNextEvent+XGetEventData must preserve all 4 batched XI2 GenericEvent cookies, got {decoded}"
+            );
+        }
+    }
 }

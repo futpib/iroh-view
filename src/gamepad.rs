@@ -1662,4 +1662,243 @@ mod tests {
         mgr.handle_input(&Input::GamepadDisconnect { slot: 0 });
         assert!(!mgr.has_active());
     }
+
+    /// Real kernel-to-kernel end-to-end test: creates a simulated physical Xbox 360 gamepad via
+    /// `/dev/uinput`, verifies `ViewerGamepadManager` hotplugs it via `inotify` + `evdev`,
+    /// forwards real button/stick/trigger input to `HostGamepadManager`, delivers `FF_RUMBLE`
+    /// feedback back to the simulated physical device, and detects kernel unplug cleanly.
+    #[test]
+    fn e2e_kernel_uinput_hotplug_input_and_rumble_round_trip() {
+        let Ok(sim_file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(UINPUT_PATH)
+        else {
+            eprintln!("/dev/uinput not writable; skipping live gamepad e2e test");
+            return;
+        };
+        let sim_fd = sim_file.as_raw_fd();
+        let sim_name = format!("SimE2EPad-{}", std::process::id());
+
+        // Create simulated physical controller (does NOT start with "IrohView ").
+        ioctl_ok(sim_fd, UI_SET_EVBIT, EV_KEY as libc::c_ulong).unwrap();
+        ioctl_ok(sim_fd, UI_SET_EVBIT, EV_ABS as libc::c_ulong).unwrap();
+        ioctl_ok(sim_fd, UI_SET_EVBIT, EV_FF as libc::c_ulong).unwrap();
+        ioctl_ok(sim_fd, UI_SET_FFBIT, FF_RUMBLE as libc::c_ulong).unwrap();
+        for key in [
+            BTN_SOUTH,
+            BTN_EAST,
+            BTN_WEST,
+            BTN_NORTH,
+            BTN_TL,
+            BTN_TR,
+            BTN_SELECT,
+            BTN_START,
+            BTN_MODE,
+            BTN_THUMBL,
+            BTN_THUMBR,
+        ] {
+            ioctl_ok(sim_fd, UI_SET_KEYBIT, key as libc::c_ulong).unwrap();
+        }
+        setup_abs(sim_fd, ABS_X, -32768, 32767, 0, 0).unwrap();
+        setup_abs(sim_fd, ABS_Y, -32768, 32767, 0, 0).unwrap();
+        setup_abs(sim_fd, ABS_RX, -32768, 32767, 0, 0).unwrap();
+        setup_abs(sim_fd, ABS_RY, -32768, 32767, 0, 0).unwrap();
+        setup_abs(sim_fd, ABS_Z, 0, 255, 0, 0).unwrap();
+        setup_abs(sim_fd, ABS_RZ, 0, 255, 0, 0).unwrap();
+        setup_abs(sim_fd, ABS_HAT0X, -1, 1, 0, 0).unwrap();
+        setup_abs(sim_fd, ABS_HAT0Y, -1, 1, 0, 0).unwrap();
+
+        let mut name_buf = [0 as libc::c_char; UINPUT_MAX_NAME_SIZE];
+        for (dst, &b) in name_buf.iter_mut().zip(sim_name.as_bytes()) {
+            *dst = b as libc::c_char;
+        }
+        let setup = UinputSetup {
+            id: libc::input_id {
+                bustype: BUS_USB,
+                vendor: XBOX360_VENDOR,
+                product: XBOX360_PRODUCT,
+                version: XBOX360_VERSION,
+            },
+            name: name_buf,
+            ff_effects_max: 16,
+        };
+        assert!(unsafe { libc::ioctl(sim_fd, UI_DEV_SETUP, &setup) } >= 0);
+        ioctl_ok(sim_fd, UI_DEV_CREATE, 0).unwrap();
+
+        struct DestroySim(File);
+        impl Drop for DestroySim {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::ioctl(self.0.as_raw_fd(), UI_DEV_DESTROY);
+                }
+            }
+        }
+        let sim_dev = Some(DestroySim(sim_file));
+
+        // Wait briefly for udev to apply uaccess ACL on /dev/input/eventN.
+        let mut dev_readable = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Ok(entries) = std::fs::read_dir("/sys/class/input") {
+                for e in entries.flatten() {
+                    let fname = e.file_name();
+                    let Some(fname) = fname.to_str() else { continue };
+                    if !fname.starts_with("event") {
+                        continue;
+                    }
+                    if std::fs::read_to_string(e.path().join("device/name"))
+                        .is_ok_and(|n| n.trim() == sim_name)
+                    {
+                        let dev_path = format!("/dev/input/{fname}");
+                        if OpenOptions::new().read(true).write(true).open(&dev_path).is_ok() {
+                            dev_readable = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if dev_readable {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !dev_readable {
+            eprintln!("udev did not grant R/W ACL on simulated joystick; skipping evdev e2e test");
+            return;
+        }
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<ClientMessage>(64);
+        let viewer_mgr = ViewerGamepadManager::start(cmd_tx, true).unwrap();
+        let mut host_mgr = HostGamepadManager::default();
+
+        // 1. Wait for ViewerGamepadManager to discover our simulated physical gamepad.
+        let mut sim_slot = None;
+        let wait_connect = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < wait_connect && sim_slot.is_none() {
+            while let Ok(msg) = cmd_rx.try_recv() {
+                if let ClientMessage::Input(ref inp) = msg {
+                    host_mgr.handle_input(inp);
+                    if let Input::GamepadConnect { slot, name } = inp
+                        && name == &sim_name
+                    {
+                        sim_slot = Some(*slot);
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let slot = sim_slot.expect("ViewerGamepadManager did not detect simulated gamepad");
+        assert!(host_mgr.has_active());
+
+        // 2. Inject real physical button + stick + trigger events into kernel evdev.
+        let f = &sim_dev.as_ref().unwrap().0;
+        write_events(
+            f,
+            &[
+                ev(EV_KEY, BTN_SOUTH, 1),
+                ev(EV_ABS, ABS_X, 20_000),
+                ev(EV_ABS, ABS_RZ, 220),
+                ev(EV_SYN, SYN_REPORT, 0),
+            ],
+        )
+        .unwrap();
+
+        let mut saw_state = false;
+        let wait_state = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < wait_state && !saw_state {
+            while let Ok(msg) = cmd_rx.try_recv() {
+                if let ClientMessage::Input(ref inp) = msg {
+                    host_mgr.handle_input(inp);
+                    if let Input::GamepadState {
+                        slot: s,
+                        buttons,
+                        lx,
+                        rt,
+                        ..
+                    } = *inp
+                        && s == slot
+                        && (buttons & btn::A) != 0
+                        && lx == 20_000
+                        && rt == 220
+                    {
+                        saw_state = true;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(saw_state, "ViewerGamepadManager did not forward evdev state");
+
+        // 3. Send host -> viewer FF_RUMBLE and verify it arrives on the simulated device's uinput fd!
+        viewer_mgr.rumble(slot, 40_000, 10_000);
+        let mut sim_rumble = RumbleTable::default();
+        let mut saw_rumble = None;
+        let wait_rumble = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let fd = sim_dev.as_ref().unwrap().0.as_raw_fd();
+        let mut raw: libc::input_event = unsafe { std::mem::zeroed() };
+        while std::time::Instant::now() < wait_rumble && saw_rumble.is_none() {
+            let n = unsafe {
+                libc::read(
+                    fd,
+                    (&mut raw as *mut libc::input_event).cast(),
+                    std::mem::size_of::<libc::input_event>(),
+                )
+            };
+            if n == std::mem::size_of::<libc::input_event>() as isize {
+                match raw.type_ {
+                    EV_UINPUT if raw.code == UI_FF_UPLOAD => {
+                        let mut up: UinputFfUpload = unsafe { std::mem::zeroed() };
+                        up.request_id = raw.value as u32;
+                        if unsafe { libc::ioctl(fd, UI_BEGIN_FF_UPLOAD, &mut up) } >= 0 {
+                            if up.effect.effect_type == FF_RUMBLE {
+                                let r = unsafe { up.effect.u.rumble };
+                                sim_rumble.upload(up.effect.id, r.strong_magnitude, r.weak_magnitude);
+                            }
+                            up.retval = 0;
+                            let _ = unsafe { libc::ioctl(fd, UI_END_FF_UPLOAD, &up) };
+                        }
+                    }
+                    EV_FF => {
+                        if let Some(mags) = sim_rumble.play(raw.code as i16, raw.value)
+                            && mags == (40_000, 10_000)
+                        {
+                            saw_rumble = Some(mags);
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        assert_eq!(
+            saw_rumble,
+            Some((40_000, 10_000)),
+            "FF_RUMBLE did not round-trip to simulated physical gamepad"
+        );
+
+        // 4. Unplug simulated physical gamepad -> verify GamepadDisconnect emitted & host tears down.
+        drop(sim_dev);
+        let mut saw_disconnect = false;
+        let wait_disc = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < wait_disc && !saw_disconnect {
+            while let Ok(msg) = cmd_rx.try_recv() {
+                if let ClientMessage::Input(ref inp) = msg {
+                    host_mgr.handle_input(inp);
+                    if matches!(inp, Input::GamepadDisconnect { slot: s } if *s == slot) {
+                        saw_disconnect = true;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            saw_disconnect,
+            "ViewerGamepadManager did not emit GamepadDisconnect on unplug"
+        );
+        drop(viewer_mgr);
+        assert!(!host_mgr.has_active());
+    }
 }

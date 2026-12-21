@@ -1,0 +1,760 @@
+//! Real end-to-end integration tests exercising external boundaries without mocks:
+//! - Real OpenSSH (`sshd` + `ssh`) and `iroh-ssh` (`server` + `proxy`) bootstrap
+//! - Real X11 `iroh-view view` GUI viewer against `Xvfb` + animated fixture
+//! - Real Wayland `iroh-view view` native EGL viewer + Wayland host inside isolated `kwin_wayland --virtual`
+//! - Real PipeWire/PulseAudio desktop audio + opt-in `--mic` virtual microphone lifecycle
+//! - Real hardware GPU encoder (`auto`) smoke check when a GPU is present
+
+use serde_json::Value;
+use std::{
+    fs,
+    net::TcpListener,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
+};
+
+struct ChildGuard(Child);
+
+impl ChildGuard {
+    fn kill_and_wait(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+struct XvfbGuard {
+    child: Child,
+    display: String,
+}
+
+impl Drop for XvfbGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static NEXT_XVFB_OFFSET: AtomicU32 = AtomicU32::new(0);
+
+fn spawn_xvfb() -> Option<XvfbGuard> {
+    let base = 300 + (std::process::id() % 30) * 4;
+    for _ in 0..40 {
+        let num = base + NEXT_XVFB_OFFSET.fetch_add(1, Ordering::Relaxed);
+        let display = format!(":{num}");
+        let sock = format!("/tmp/.X11-unix/X{num}");
+        let lock = format!("/tmp/.X{num}-lock");
+        if Path::new(&sock).exists() || Path::new(&lock).exists() {
+            continue;
+        }
+        let Ok(mut child) = Command::new("Xvfb")
+            .args([
+                &display,
+                "-screen",
+                "0",
+                "1280x720x24",
+                "-nolisten",
+                "tcp",
+                "-ac",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return None;
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if Path::new(&sock).exists() {
+                return Some(XvfbGuard { child, display });
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    None
+}
+
+struct HeadlessKwin {
+    child: Child,
+    runtime_dir: tempfile::TempDir,
+    wayland_display: String,
+}
+
+impl HeadlessKwin {
+    fn spawn() -> Option<Self> {
+        let runtime_dir = tempfile::tempdir().ok()?;
+        fs::set_permissions(runtime_dir.path(), fs::Permissions::from_mode(0o700)).ok()?;
+        let wayland_display = format!("iroh-e2e-wl-{}", std::process::id());
+        let orig_rt = std::env::var("XDG_RUNTIME_DIR")
+            .unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
+        for sock in ["pipewire-0", "pipewire-0-manager", "bus"] {
+            let src = Path::new(&orig_rt).join(sock);
+            if src.exists() {
+                let _ = std::os::unix::fs::symlink(&src, runtime_dir.path().join(sock));
+            }
+        }
+        let mut child = Command::new("kwin_wayland")
+            .args([
+                "--virtual",
+                "--socket",
+                &wayland_display,
+                "--no-lockscreen",
+                "--no-global-shortcuts",
+                "--no-kactivities",
+            ])
+            .env("XDG_RUNTIME_DIR", runtime_dir.path())
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("KWIN_DRM_DEVICES", "")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+
+        let sock_path = runtime_dir.path().join(&wayland_display);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if sock_path.exists() {
+                return Some(Self {
+                    child,
+                    runtime_dir,
+                    wayland_display,
+                });
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    }
+}
+
+impl Drop for HeadlessKwin {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn private_runtime_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn find_sshd_binary() -> Option<PathBuf> {
+    for candidate in ["/usr/bin/sshd", "/usr/sbin/sshd"] {
+        let p = Path::new(candidate);
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+fn has_command(name: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", &format!("command -v {name} >/dev/null 2>&1")])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn pick_free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn wait_tcp_port(port: u16, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+fn current_username() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| {
+            String::from_utf8_lossy(
+                &Command::new("id")
+                    .arg("-un")
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_owned()
+        })
+}
+
+/// Real end-to-end test of BOTH `ssh:user@host` and `iroh-ssh:user@ENDPOINT_ID` bootstrap paths
+/// against an isolated user-mode `sshd` and real `iroh-ssh server` + `iroh-ssh proxy`.
+#[test]
+fn e2e_ssh_and_iroh_ssh_bootstrap_with_real_sshd_and_iroh_ssh_server() {
+    let Some(sshd_bin) = find_sshd_binary() else {
+        eprintln!("sshd not installed; skipping real ssh/iroh-ssh e2e test");
+        return;
+    };
+    if !has_command("ssh") || !has_command("ssh-keygen") {
+        eprintln!("ssh/ssh-keygen not installed; skipping real ssh/iroh-ssh e2e test");
+        return;
+    }
+    let Some(xvfb) = spawn_xvfb() else {
+        eprintln!("Xvfb not installed; skipping real ssh/iroh-ssh e2e test");
+        return;
+    };
+
+    let work = tempfile::tempdir().unwrap();
+    let runtime = private_runtime_dir();
+
+    // Generate ephemeral ed25519 host + client keys.
+    let host_key = work.path().join("host_ed25519");
+    let client_key = work.path().join("client_ed25519");
+    for key in [&host_key, &client_key] {
+        let status = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(key)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ssh-keygen failed for {}", key.display());
+    }
+    let auth_keys = work.path().join("authorized_keys");
+    let pub_key = fs::read_to_string(client_key.with_extension("pub")).unwrap();
+    fs::write(&auth_keys, pub_key).unwrap();
+    fs::set_permissions(&auth_keys, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let port = pick_free_port();
+    let pid_file = work.path().join("sshd.pid");
+    let sshd_conf = work.path().join("sshd_config");
+    fs::write(
+        &sshd_conf,
+        format!(
+            "Port {port}\n\
+             ListenAddress 127.0.0.1\n\
+             HostKey {}\n\
+             AuthorizedKeysFile {}\n\
+             PidFile {}\n\
+             PasswordAuthentication no\n\
+             KbdInteractiveAuthentication no\n\
+             PubkeyAuthentication yes\n\
+             UsePAM no\n\
+             StrictModes no\n\
+             Subsystem sftp internal-sftp\n",
+            host_key.display(),
+            auth_keys.display(),
+            pid_file.display(),
+        ),
+    )
+    .unwrap();
+
+    let _sshd = ChildGuard(
+        Command::new(&sshd_bin)
+            .args(["-D", "-e", "-f"])
+            .arg(&sshd_conf)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn user-mode sshd"),
+    );
+    assert!(
+        wait_tcp_port(port, Duration::from_secs(5)),
+        "user-mode sshd did not listen on 127.0.0.1:{port}"
+    );
+
+    // Start a persistent host on Xvfb so both ssh: and iroh-ssh: bootstrap authorize against it.
+    let mut host_child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(["host", "--session", "e2e-ssh", "--no-relay"])
+            .env("DISPLAY", &xvfb.display)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("XDG_SESSION_TYPE", "x11")
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let sock_path = runtime.path().join("iroh-view/e2e-ssh.sock");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !sock_path.exists() {
+        assert!(
+            host_child.0.try_wait().unwrap().is_none(),
+            "persistent host exited early"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(sock_path.exists(), "host socket was not created");
+
+    // Wrapper executable invoked on the "remote" side via --remote-binary so sshd's clean env
+    // still points to our isolated XDG_RUNTIME_DIR and Xvfb DISPLAY.
+    let wrapper = work.path().join("remote-iroh-view.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport XDG_RUNTIME_DIR='{}'\nexport DISPLAY='{}'\nunset XAUTHORITY WAYLAND_DISPLAY\nexec '{}' \"$@\"\n",
+            runtime.path().display(),
+            xvfb.display,
+            env!("CARGO_BIN_EXE_iroh-view"),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let user = current_username();
+    let base_ssh_opts = [
+        format!("IdentityFile={}", client_key.display()),
+        "IdentitiesOnly=yes".into(),
+        "BatchMode=yes".into(),
+        "StrictHostKeyChecking=no".into(),
+        "UserKnownHostsFile=/dev/null".into(),
+    ];
+
+    // 1. Plain `ssh:user@127.0.0.1` bootstrap -> real Iroh QUIC sources query.
+    let mut ssh_cmd = Command::new(env!("CARGO_BIN_EXE_iroh-view"));
+    ssh_cmd
+        .args([
+            "sources",
+            &format!("ssh:{user}@127.0.0.1"),
+            "--session",
+            "e2e-ssh",
+            "--no-relay",
+            "--remote-binary",
+        ])
+        .arg(&wrapper)
+        .args(["--ssh-option", &format!("Port={port}")]);
+    for opt in &base_ssh_opts {
+        ssh_cmd.args(["--ssh-option", opt]);
+    }
+    let out = ssh_cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "ssh: sources failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        parsed["Sources"].as_array().is_some_and(|a| !a.is_empty()),
+        "expected Sources from ssh: bootstrap, got {parsed}"
+    );
+
+    // 2. Real `iroh-ssh:user@ENDPOINT_ID` bootstrap through `iroh-ssh server` + `iroh-ssh proxy %h`.
+    if !has_command("iroh-ssh") {
+        eprintln!("iroh-ssh not installed; skipping iroh-ssh half of e2e test");
+        return;
+    }
+    let iroh_ssh_keys = work.path().join("iroh-ssh-keys");
+    fs::create_dir(&iroh_ssh_keys).unwrap();
+    let _iroh_ssh_srv = ChildGuard(
+        Command::new("iroh-ssh")
+            .args(["server", "--persist", "--ssh-port", &port.to_string(), "--key-dir"])
+            .arg(&iroh_ssh_keys)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn iroh-ssh server"),
+    );
+
+    let mut endpoint_id = None;
+    let id_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < id_deadline {
+        let info = Command::new("iroh-ssh")
+            .args(["info", "--key-dir"])
+            .arg(&iroh_ssh_keys)
+            .output()
+            .unwrap();
+        if info.status.success() {
+            let text = String::from_utf8_lossy(&info.stdout);
+            for token in text.split_whitespace() {
+                if let Some((_, id)) = token.split_once('@')
+                    && id.len() == 64
+                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    endpoint_id = Some(id.to_owned());
+                    break;
+                }
+            }
+            if endpoint_id.is_some() {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let endpoint_id = endpoint_id.expect("could not read endpoint ID from iroh-ssh info");
+    // Give iroh-ssh server a brief moment to finish binding its endpoint.
+    std::thread::sleep(Duration::from_millis(400));
+
+    let mut iroh_cmd = Command::new(env!("CARGO_BIN_EXE_iroh-view"));
+    iroh_cmd
+        .args([
+            "sources",
+            &format!("iroh-ssh:{user}@{endpoint_id}"),
+            "--session",
+            "e2e-ssh",
+            "--no-relay",
+            "--remote-binary",
+        ])
+        .arg(&wrapper);
+    for opt in &base_ssh_opts {
+        iroh_cmd.args(["--ssh-option", opt]);
+    }
+    let out = iroh_cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "iroh-ssh: sources failed (endpoint={endpoint_id}): stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        parsed["Sources"].as_array().is_some_and(|a| !a.is_empty()),
+        "expected Sources from iroh-ssh: bootstrap, got {parsed}"
+    );
+}
+
+/// Real X11 `iroh-view view` GUI binary streaming an animated fixture on isolated `Xvfb`,
+/// verifying end-to-end capture, encode, QUIC transport, decode, GL render, and QP/VBV stats.
+#[test]
+fn e2e_x11_viewer_binary_renders_animated_fixture_and_records_full_stats() {
+    let Some(xvfb) = spawn_xvfb() else {
+        eprintln!("Xvfb not installed; skipping X11 viewer e2e test");
+        return;
+    };
+    let runtime = private_runtime_dir();
+    let stats_dir = tempfile::tempdir().unwrap();
+    let stats_path = stats_dir.path().join("x11_stats.json");
+
+    let _fixture = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(["fixture", "--stress"])
+            .env("DISPLAY", &xvfb.display)
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+        .args([
+            "view",
+            "local",
+            "--layout",
+            "--duration",
+            "2",
+            "--no-audio",
+            "--no-input",
+            "--encoder",
+            "libx264",
+            "--stats",
+        ])
+        .arg(&stats_path)
+        .env("DISPLAY", &xvfb.display)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("XDG_SESSION_TYPE", "x11")
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "X11 viewer failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
+    assert!(stats["frames"].as_u64().unwrap_or(0) > 0, "no frames decoded: {stats}");
+    assert!(stats["rendered"].as_u64().unwrap_or(0) > 0, "no frames rendered: {stats}");
+    assert_eq!(stats["selected_path"].as_str(), Some("direct"));
+    let host_timing = &stats["host_timing"][0];
+    assert!(host_timing["fps"].as_u64().unwrap_or(0) > 0, "missing fps: {host_timing}");
+    assert!(host_timing["vbv_kbytes"].as_u64().unwrap_or(0) > 0, "missing vbv_kbytes: {host_timing}");
+    assert!(
+        host_timing["frame_bytes"]["count"].as_u64().unwrap_or(0) > 0,
+        "missing frame_bytes: {host_timing}"
+    );
+    assert!(
+        host_timing["encoded_qp"]["count"].as_u64().unwrap_or(0) > 0,
+        "missing encoded_qp: {host_timing}"
+    );
+}
+
+/// Real Wayland `iroh-view view` native EGL viewer + real Wayland host inside isolated headless
+/// `kwin_wayland --virtual` (never touches the user's running desktop session).
+#[test]
+fn e2e_wayland_viewer_and_host_binaries_render_live_on_isolated_kwin() {
+    let Some(kwin) = HeadlessKwin::spawn() else {
+        eprintln!("kwin_wayland --virtual unavailable; skipping Wayland viewer e2e test");
+        return;
+    };
+    let stats_dir = tempfile::tempdir().unwrap();
+    let stats_path = stats_dir.path().join("wl_stats.json");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+        .args([
+            "view",
+            "local",
+            "--layout",
+            "--duration",
+            "2",
+            "--no-audio",
+            "--no-input",
+            "--encoder",
+            "libx264",
+            "--stats",
+        ])
+        .arg(&stats_path)
+        .env("XDG_RUNTIME_DIR", kwin.runtime_dir.path())
+        .env("WAYLAND_DISPLAY", &kwin.wayland_display)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env_remove("DISPLAY")
+        .env_remove("XAUTHORITY")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "Wayland viewer+host failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
+    assert!(
+        stats["frames"].as_u64().unwrap_or(0) > 0,
+        "Wayland viewer decoded 0 frames: {stats}"
+    );
+    assert!(
+        stats["rendered"].as_u64().unwrap_or(0) > 0,
+        "Wayland viewer rendered 0 frames: {stats}"
+    );
+    assert_eq!(stats["selected_path"].as_str(), Some("direct"));
+}
+
+struct PactlModule(u32);
+
+impl PactlModule {
+    fn load_null_sink(name: &str) -> Option<Self> {
+        let out = Command::new("pactl")
+            .args([
+                "load-module",
+                "module-null-sink",
+                &format!("sink_name={name}"),
+                "rate=48000",
+                "channels=2",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let id = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+        Some(Self(id))
+    }
+}
+
+impl Drop for PactlModule {
+    fn drop(&mut self) {
+        let _ = Command::new("pactl")
+            .args(["unload-module", &self.0.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Real PipeWire/PulseAudio end-to-end test for BOTH desktop audio (host -> viewer) and opt-in
+/// viewer microphone (`--mic` -> host virtual `"IrohView Microphone"`), using private silent null
+/// sinks so nothing plays on speakers or reads a physical mic.
+#[test]
+fn e2e_audio_and_optin_mic_virtual_source_over_pipewire_pulse() {
+    if !has_command("pactl") || !has_command("ffmpeg") {
+        eprintln!("pactl or ffmpeg missing; skipping live audio/mic e2e test");
+        return;
+    }
+    let Some(xvfb) = spawn_xvfb() else {
+        eprintln!("Xvfb not installed; skipping live audio/mic e2e test");
+        return;
+    };
+    let pid = std::process::id();
+    let src_sink_name = format!("iroh_e2e_src_{pid}");
+    let dst_sink_name = format!("iroh_e2e_dst_{pid}");
+    let Some(_src_sink) = PactlModule::load_null_sink(&src_sink_name) else {
+        eprintln!("PulseAudio/PipeWire server unavailable; skipping live audio/mic e2e test");
+        return;
+    };
+    let Some(_dst_sink) = PactlModule::load_null_sink(&dst_sink_name) else {
+        return;
+    };
+
+    // Drive a real audible 440 Hz tone into our private null sink (so silence suppression wakes
+    // cleanly on both host desktop audio and viewer --mic capture).
+    let _tone = ChildGuard(
+        Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=8",
+                "-ac",
+                "2",
+                "-f",
+                "pulse",
+                &src_sink_name,
+            ])
+            .env("PULSE_SINK", &src_sink_name)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+
+    let runtime = private_runtime_dir();
+    let orig_rt = std::env::var("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
+    let orig_pulse = Path::new(&orig_rt).join("pulse");
+    if orig_pulse.exists() {
+        let _ = std::os::unix::fs::symlink(&orig_pulse, runtime.path().join("pulse"));
+    }
+    let pulse_server = std::env::var("PULSE_SERVER")
+        .unwrap_or_else(|_| format!("unix:{}/native", orig_pulse.display()));
+    let stats_dir = tempfile::tempdir().unwrap();
+    let stats_path = stats_dir.path().join("audio_mic_stats.json");
+    let monitor = format!("{src_sink_name}.monitor");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+        .args([
+            "view",
+            "local",
+            "--layout",
+            "--duration",
+            "3",
+            "--input",
+            "--audio",
+            "--mic",
+            "--no-gamepad",
+            "--encoder",
+            "libx264",
+            "--stats",
+        ])
+        .arg(&stats_path)
+        .env("DISPLAY", &xvfb.display)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("XDG_SESSION_TYPE", "x11")
+        .env("PULSE_SERVER", &pulse_server)
+        .env("IROH_VIEW_AUDIO_SOURCE", &monitor)
+        .env("IROH_VIEW_MIC_SOURCE", &monitor)
+        .env("PULSE_SINK", &dst_sink_name)
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "audio+mic viewer failed: {stderr}");
+
+    let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
+    assert!(
+        stats["audio_packets"].as_u64().unwrap_or(0) > 10,
+        "expected >10 desktop audio packets over Iroh, got {stats}; stderr={stderr}"
+    );
+    assert!(
+        stats["mic_packets_sent"].as_u64().unwrap_or(0) > 10,
+        "expected >10 viewer mic packets over Iroh, got {stats}; stderr={stderr}"
+    );
+
+    // Virtual host microphone must be cleanly torn down after viewer disconnects.
+    std::thread::sleep(Duration::from_millis(300));
+    let sources_out = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .output()
+        .unwrap();
+    let sources_text = String::from_utf8_lossy(&sources_out.stdout);
+    assert!(
+        !sources_text.contains("iroh_view_mic"),
+        "virtual microphone leaked after disconnect:\n{sources_text}"
+    );
+}
+
+/// Real hardware encoder (`--encoder auto`) end-to-end smoke check when a hardware GPU exists.
+#[test]
+fn e2e_hardware_encoder_auto_runs_when_gpu_present() {
+    let has_gpu = Path::new("/dev/nvidia0").exists() || Path::new("/dev/dri/renderD128").exists();
+    if !has_gpu {
+        eprintln!("no GPU device node found; skipping hardware encoder e2e smoke test");
+        return;
+    }
+    let Some(xvfb) = spawn_xvfb() else {
+        eprintln!("Xvfb not installed; skipping hardware encoder e2e smoke test");
+        return;
+    };
+    let runtime = private_runtime_dir();
+    let stats_dir = tempfile::tempdir().unwrap();
+    let stats_path = stats_dir.path().join("hw_stats.json");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+        .args([
+            "view",
+            "local",
+            "--layout",
+            "--duration",
+            "2",
+            "--no-audio",
+            "--no-input",
+            "--encoder",
+            "auto",
+            "--stats",
+        ])
+        .arg(&stats_path)
+        .env("DISPLAY", &xvfb.display)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("XDG_SESSION_TYPE", "x11")
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "hw auto viewer failed: {stderr}");
+    let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
+    assert!(stats["frames"].as_u64().unwrap_or(0) > 0, "no frames decoded: {stats}");
+    let encoders = stats["encoders"].as_object().expect("missing encoders map");
+    let used_hw = encoders.values().any(|v| {
+        v.as_str()
+            .is_some_and(|n| n.contains("nvenc") || n.contains("vaapi") || n.contains("qsv"))
+    });
+    assert!(
+        used_hw,
+        "expected a hardware encoder on GPU host, got encoders={encoders:?}; stderr={stderr}"
+    );
+}

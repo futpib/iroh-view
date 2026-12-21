@@ -4937,4 +4937,70 @@ mod tests {
             );
         }
     }
+
+    /// Real X11 (`Xvfb`) end-to-end test verifying `hotkeys::synthetic_key_sequence` (used by the
+    /// Send Reserved Key submenu) delivers reserved chords (`Ctrl+Alt+Shift+/` and
+    /// `Ctrl+Alt+Shift+F5`) to the focused remote X11 window with exact modifiers and leaves no
+    /// stuck keys afterwards.
+    #[test]
+    fn e2e_send_reserved_key_sequence_delivers_chord_with_modifiers_on_xvfb() {
+        init().unwrap();
+        let Some(xvfb) = spawn_xvfb() else {
+            eprintln!("Xvfb not available; skipping send-reserved-key X11 e2e test");
+            return;
+        };
+        let target_disp = Display::open_named(Some(&xvfb.display)).unwrap();
+        let win = create_test_window(&target_disp, 20, 20, 400, 300, "reserved-key-target");
+        unsafe {
+            (target_disp.x.XSetInputFocus)(
+                target_disp.raw,
+                win,
+                xlib::RevertToPointerRoot,
+                xlib::CurrentTime,
+            );
+            (target_disp.x.XSync)(target_disp.raw, 0);
+            while (target_disp.x.XPending)(target_disp.raw) > 0 {
+                let mut e: xlib::XEvent = std::mem::zeroed();
+                (target_disp.x.XNextEvent)(target_disp.raw, &mut e);
+            }
+        }
+
+        let sources = target_disp.select(&Selection::Layout).unwrap();
+        let source_id = sources[0].id;
+        let mut sink = InputSink::new_on_display(Some(&xvfb.display), false, false).unwrap();
+
+        let cfg = crate::hotkeys::HotkeyConfig::default();
+        let slash = &cfg.filtered_reserved_key_bindings("slash")[0];
+        let f5 = &cfg.filtered_reserved_key_bindings("f5")[0];
+        for binding in [slash, f5] {
+            for ev in crate::hotkeys::synthetic_key_sequence(source_id, &binding.keysyms) {
+                sink.apply(&ev, &sources);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+
+        let want_mods = xlib::ControlMask | xlib::Mod1Mask | xlib::ShiftMask;
+        let mut seen = Vec::new();
+        unsafe {
+            (target_disp.x.XSync)(target_disp.raw, 0);
+            while (target_disp.x.XPending)(target_disp.raw) > 0 {
+                let mut e: xlib::XEvent = std::mem::zeroed();
+                (target_disp.x.XNextEvent)(target_disp.raw, &mut e);
+                if e.get_type() == xlib::KeyPress {
+                    let sym = (target_disp.x.XLookupKeysym)(&mut e.key, 0);
+                    seen.push((sym, e.key.state & want_mods));
+                }
+            }
+        }
+        assert!(
+            seen.contains(&(0x2f, want_mods)),
+            "expected Ctrl+Alt+Shift+/ KeyPress on remote X11 window, got {seen:?}"
+        );
+        assert!(
+            seen.contains(&(0xffc2, want_mods)),
+            "expected Ctrl+Alt+Shift+F5 KeyPress on remote X11 window, got {seen:?}"
+        );
+        // Verify no modifier or key remains stuck down in InputSink.
+        assert!(sink.keys.is_empty(), "stuck keys remained after synthetic chord: {:?}", sink.keys);
+    }
 }

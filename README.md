@@ -102,7 +102,7 @@ Shortcuts default to **Moonlight/Sunshine style** (`Ctrl+Alt+Shift+...`). You ca
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+Alt+Shift+/` or `H` | Open searchable hotkey cheatsheet (type to filter, `Enter` to run) |
+| `Ctrl+Alt+Shift+/` or `H` | Open searchable hotkey cheatsheet (run actions or open **Send Reserved Key** submenu to forward any intercepted binding to remote) |
 | `Ctrl+Alt+Shift+M` | Open interactive spatial Display Switcher |
 | `Ctrl+Alt+Shift+1..9` / `F1..F12` | Switch remote monitor live |
 | `Ctrl+Alt+Shift+0` / `A` | Switch to full multi-monitor layout |

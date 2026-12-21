@@ -182,6 +182,7 @@ enum ModalOverlay {
     None,
     Switcher { selected: usize },
     Cheatsheet { query: String, selected: usize },
+    SendKeys { query: String, selected: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +202,11 @@ enum OverlaySpec {
     Cheatsheet {
         config: HotkeyConfig,
         hold_mode: bool,
+        query: String,
+        selected: usize,
+    },
+    SendKeys {
+        config: HotkeyConfig,
         query: String,
         selected: usize,
     },
@@ -230,6 +236,7 @@ impl OverlaySpec {
             self,
             Self::Switcher { .. }
                 | Self::Cheatsheet { .. }
+                | Self::SendKeys { .. }
                 | Self::Card {
                     transparent: false,
                     ..
@@ -1602,6 +1609,20 @@ void main() {
                             oh,
                             config,
                             *hold_mode,
+                            query,
+                            *selected,
+                            hovered,
+                            pressed,
+                            self.dpi_scale,
+                        ),
+                        OverlaySpec::SendKeys {
+                            config,
+                            query,
+                            selected,
+                        } => crate::overlay::render_send_keys_rgba(
+                            ow,
+                            oh,
+                            config,
                             query,
                             *selected,
                             hovered,
@@ -3202,7 +3223,29 @@ fn ui(
                     hotkey_state.reset();
                 }
 
-                // 2a. Interactive overlay pointer events (status buttons, switcher tiles, cheatsheet).
+                // 2a. Interactive overlay pointer events (status buttons, switcher tiles, cheatsheet, send-keys).
+                if let ModalOverlay::SendKeys { query, selected } = &mut modal
+                    && let WindowEvent::Button {
+                        button: button @ (4 | 5),
+                        down: true,
+                        ..
+                    } = event
+                {
+                    let len = hotkey_state
+                        .config
+                        .filtered_reserved_key_bindings(query)
+                        .len();
+                    if len > 0 {
+                        let cur = (*selected).min(len - 1);
+                        *selected = if button == 4 {
+                            cur.saturating_sub(3)
+                        } else {
+                            (cur + 3).min(len - 1)
+                        };
+                        canvas.dirty = true;
+                    }
+                    continue;
+                }
                 let (consumed, action) = canvas.handle_overlay_pointer(&event);
                 if let Some(action) = action {
                     pending_actions.push_back(action);
@@ -3211,7 +3254,7 @@ fn ui(
                     continue;
                 }
 
-                // 2b. Modal overlay keyboard navigation (cheatsheet live filter, switcher arrows, Esc, Enter).
+                // 2b. Modal overlay keyboard navigation (cheatsheet/send-keys live filter, switcher arrows, Esc, Enter).
                 if !matches!(modal, ModalOverlay::None)
                     && let WindowEvent::Key {
                         keysym,
@@ -3221,6 +3264,124 @@ fn ui(
                         ..
                     } = event
                 {
+                    if let ModalOverlay::SendKeys { query, selected } = &mut modal {
+                        let (hk_consumed, hk_action) =
+                            hotkey_state.handle_key(keysym, keycode, state, down);
+                        if let Some(hk) = hk_action {
+                            pending_actions.push_back(CardAction::RunHotkey(hk));
+                            continue;
+                        }
+                        if hk_consumed {
+                            continue;
+                        }
+                        if down {
+                            let ctrl = (state & xlib::ControlMask) != 0;
+                            let alt = (state & xlib::Mod1Mask) != 0;
+                            let super_key = (state & xlib::Mod4Mask) != 0;
+                            let filtered = hotkey_state
+                                .config
+                                .filtered_reserved_key_bindings(query);
+                            match keysym {
+                                0xff1b => {
+                                    // Esc clears active filter first; second Esc closes submenu.
+                                    if !query.is_empty() {
+                                        query.clear();
+                                        *selected = 0;
+                                        canvas.dirty = true;
+                                    } else {
+                                        hotkey_state.swallow_keycode(keycode);
+                                        pending_actions.push_back(CardAction::CloseOverlay);
+                                    }
+                                }
+                                0xff08 => {
+                                    if query.pop().is_some() {
+                                        *selected = 0;
+                                        canvas.dirty = true;
+                                    }
+                                }
+                                0x75 | 0x55 | 0x77 | 0x57 if ctrl && !alt && !super_key => {
+                                    if !query.is_empty() {
+                                        query.clear();
+                                        *selected = 0;
+                                        canvas.dirty = true;
+                                    }
+                                }
+                                0xff52 | 0xfe20 => {
+                                    if !filtered.is_empty() {
+                                        let len = filtered.len();
+                                        *selected = (*selected % len + len - 1) % len;
+                                        canvas.dirty = true;
+                                    }
+                                }
+                                0xff54 | 0xff09 => {
+                                    if !filtered.is_empty() {
+                                        let len = filtered.len();
+                                        let back =
+                                            keysym == 0xff09 && (state & xlib::ShiftMask) != 0;
+                                        *selected = if back {
+                                            (*selected % len + len - 1) % len
+                                        } else {
+                                            (*selected + 1) % len
+                                        };
+                                        canvas.dirty = true;
+                                    }
+                                }
+                                0xff55 => {
+                                    // PageUp
+                                    if !filtered.is_empty() {
+                                        let cur = (*selected).min(filtered.len() - 1);
+                                        *selected = cur.saturating_sub(8);
+                                        canvas.dirty = true;
+                                    }
+                                }
+                                0xff56 => {
+                                    // PageDown
+                                    if !filtered.is_empty() {
+                                        let cur = (*selected).min(filtered.len() - 1);
+                                        *selected = (cur + 8).min(filtered.len() - 1);
+                                        canvas.dirty = true;
+                                    }
+                                }
+                                0xff50 => {
+                                    // Home
+                                    if !filtered.is_empty() {
+                                        *selected = 0;
+                                        canvas.dirty = true;
+                                    }
+                                }
+                                0xff57 => {
+                                    // End
+                                    if !filtered.is_empty() {
+                                        *selected = filtered.len() - 1;
+                                        canvas.dirty = true;
+                                    }
+                                }
+                                0xff0d | 0xff8d => {
+                                    hotkey_state.swallow_keycode(keycode);
+                                    if let Some(entry) = filtered
+                                        .get((*selected).min(filtered.len().saturating_sub(1)))
+                                    {
+                                        pending_actions.push_back(CardAction::SendRemoteKeys {
+                                            label: entry.label.clone(),
+                                            keysyms: entry.keysyms.clone(),
+                                        });
+                                    } else {
+                                        pending_actions.push_back(CardAction::CloseOverlay);
+                                    }
+                                }
+                                0x20..=0x7e if !ctrl && !alt && !super_key => {
+                                    if query.chars().count() < MAX_CHEATSHEET_QUERY_LEN {
+                                        let ch = (keysym as u8 as char).to_ascii_lowercase();
+                                        query.push(ch);
+                                        *selected = 0;
+                                        canvas.dirty = true;
+                                    }
+                                }
+                                _ => (),
+                            }
+                        }
+                        continue;
+                    }
                     if let ModalOverlay::Cheatsheet { query, selected } = &mut modal {
                         // Allow global chord hotkeys (e.g. Ctrl+Alt+Shift+H or Ctrl+Alt+Shift+/)
                         // to toggle the cheatsheet closed cleanly.
@@ -3288,6 +3449,7 @@ fn ui(
                                 }
                                 0xff0d | 0xff8d => {
                                     // Enter runs the highlighted matching shortcut, or closes if none.
+                                    hotkey_state.swallow_keycode(keycode);
                                     if let Some(entry) =
                                         filtered.get((*selected).min(filtered.len().saturating_sub(1)))
                                     {
@@ -3799,6 +3961,59 @@ fn ui(
                         };
                     }
                 }
+                CardAction::ToggleSendKeys => {
+                    if matches!(modal, ModalOverlay::SendKeys { .. }) {
+                        modal = ModalOverlay::None;
+                    } else {
+                        if input_active {
+                            let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
+                        }
+                        modal = ModalOverlay::SendKeys {
+                            query: String::new(),
+                            selected: 0,
+                        };
+                    }
+                }
+                CardAction::SendRemoteKeys { label, keysyms } => {
+                    modal = ModalOverlay::None;
+                    if !input_allowed {
+                        toast = Some((
+                            "INPUT DISABLED".into(),
+                            "Read-only session (--no-input) blocks sending keys".into(),
+                            Accent::Amber,
+                            Instant::now(),
+                        ));
+                    } else if !input_active {
+                        toast = Some((
+                            "INPUT PAUSED".into(),
+                            "Resume input forwarding before sending keys to remote".into(),
+                            Accent::Amber,
+                            Instant::now(),
+                        ));
+                    } else if let Some(target_source) = focused
+                        .filter(|id| sources.iter().any(|s| s.id == *id))
+                        .or_else(|| sources.first().map(|s| s.id))
+                    {
+                        for input_ev in
+                            crate::hotkeys::synthetic_key_sequence(target_source, &keysyms)
+                        {
+                            let _ = commands.try_send(ClientMessage::Input(input_ev));
+                        }
+                        toast = Some((
+                            "SENT TO REMOTE".into(),
+                            label,
+                            Accent::Blue,
+                            Instant::now(),
+                        ));
+                    } else {
+                        toast = Some((
+                            "NO REMOTE SOURCE".into(),
+                            "Wait for remote video before sending keys".into(),
+                            Accent::Amber,
+                            Instant::now(),
+                        ));
+                    }
+                }
                 CardAction::ToggleFullscreen => {
                     if input_active {
                         let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
@@ -4283,6 +4498,11 @@ fn ui(
                     query: query.clone(),
                     selected: *selected,
                 }),
+                ModalOverlay::SendKeys { query, selected } => Some(OverlaySpec::SendKeys {
+                    config: hotkey_state.config.clone(),
+                    query: query.clone(),
+                    selected: *selected,
+                }),
             }
         };
         let top_banner = if let Some((ref title, ref sub, accent, _)) = toast {
@@ -4489,6 +4709,7 @@ fn hotkey_to_card_action(
         }
         HotkeyAction::ToggleSwitcher => Some(CardAction::ToggleSwitcher),
         HotkeyAction::ToggleCheatsheet => Some(CardAction::ToggleCheatsheet),
+        HotkeyAction::OpenSendKeys => Some(CardAction::ToggleSendKeys),
         HotkeyAction::ToggleFullscreen => Some(CardAction::ToggleFullscreen),
         HotkeyAction::ToggleGrab => Some(CardAction::ToggleGrab),
         HotkeyAction::ToggleInput => Some(CardAction::ToggleInput),

@@ -121,6 +121,24 @@ impl ChordMods {
         }
         parts.join("+")
     }
+
+    /// Ordered X11 keysyms (`Control_L`, `Alt_L`, `Shift_L`, `Super_L`) for synthesizing this chord.
+    pub fn modifier_keysyms(self) -> Vec<u64> {
+        let mut syms = Vec::with_capacity(4);
+        if self.ctrl {
+            syms.push(0xffe3); // XK_Control_L
+        }
+        if self.alt {
+            syms.push(0xffe9); // XK_Alt_L
+        }
+        if self.shift {
+            syms.push(0xffe1); // XK_Shift_L
+        }
+        if self.super_key {
+            syms.push(0xffeb); // XK_Super_L
+        }
+        syms
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +232,79 @@ pub struct CheatsheetEntry {
     pub label: String,
     pub shortcut: String,
     pub action: Option<HotkeyAction>,
+}
+
+/// A single locally reserved keybinding that can be synthesized and sent to the remote host
+/// from the viewer's Send Reserved Key submenu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservedKeyBinding {
+    pub label: String,
+    pub reserved_by: String,
+    pub keysyms: Vec<u64>,
+}
+
+/// Canonical list of every unshifted key intercepted when combined with `HotkeyConfig::chord`.
+/// Must stay in lockstep with `map_action_keysym` (enforced by unit test).
+const CHORD_RESERVED_KEYS: &[(&str, u64, &str)] = &[
+    ("F1", 0xffbe, "Switch Monitor 1"),
+    ("F2", 0xffbf, "Switch Monitor 2"),
+    ("F3", 0xffc0, "Switch Monitor 3"),
+    ("F4", 0xffc1, "Switch Monitor 4"),
+    ("F5", 0xffc2, "Switch Monitor 5"),
+    ("F6", 0xffc3, "Switch Monitor 6"),
+    ("F7", 0xffc4, "Switch Monitor 7"),
+    ("F8", 0xffc5, "Switch Monitor 8"),
+    ("F9", 0xffc6, "Switch Monitor 9"),
+    ("F10", 0xffc7, "Switch Monitor 10"),
+    ("F11", 0xffc8, "Switch Monitor 11"),
+    ("F12", 0xffc9, "Switch Monitor 12"),
+    ("1", 0x31, "Switch Monitor 1"),
+    ("2", 0x32, "Switch Monitor 2"),
+    ("3", 0x33, "Switch Monitor 3"),
+    ("4", 0x34, "Switch Monitor 4"),
+    ("5", 0x35, "Switch Monitor 5"),
+    ("6", 0x36, "Switch Monitor 6"),
+    ("7", 0x37, "Switch Monitor 7"),
+    ("8", 0x38, "Switch Monitor 8"),
+    ("9", 0x39, "Switch Monitor 9"),
+    ("0", 0x30, "Full Layout (All)"),
+    ("A", 0x61, "Full Layout (All)"),
+    ("Tab", 0xff09, "Cycle Monitor"),
+    ("[", 0x5b, "Previous Monitor"),
+    ("]", 0x5d, "Next Monitor"),
+    ("M", 0x6d, "Display Switcher"),
+    ("X", 0x78, "Fullscreen Toggle"),
+    ("F", 0x66, "Fullscreen Toggle"),
+    ("Z", 0x7a, "Grab Input (Sys Keys)"),
+    ("G", 0x67, "Grab Input (Sys Keys)"),
+    ("I", 0x69, "Pause/Resume Input"),
+    ("V", 0x76, "Send Clipboard Once"),
+    ("C", 0x63, "Toggle Local->Remote Clip"),
+    ("U", 0x75, "Toggle Mic -> Remote"),
+    ("H", 0x68, "Hotkey Cheatsheet"),
+    ("/", 0x2f, "Hotkey Cheatsheet"),
+    ("Q", 0x71, "Quit Viewer"),
+];
+
+/// Build the ordered remote `Input::Key` press-then-reverse-release sequence for a synthetic
+/// chord or bare key (e.g. `[Ctrl down, Alt down, Shift down, F5 down, F5 up, Shift up, Alt up, Ctrl up]`).
+pub fn synthetic_key_sequence(source: u64, keysyms: &[u64]) -> Vec<crate::protocol::Input> {
+    let mut seq = Vec::with_capacity(keysyms.len() * 2);
+    for &keysym in keysyms {
+        seq.push(crate::protocol::Input::Key {
+            source,
+            keysym,
+            down: true,
+        });
+    }
+    for &keysym in keysyms.iter().rev() {
+        seq.push(crate::protocol::Input::Key {
+            source,
+            keysym,
+            down: false,
+        });
+    }
+    seq
 }
 
 impl HotkeyConfig {
@@ -391,9 +482,11 @@ impl HotkeyConfig {
             Some(HotkeyAction::ToggleFullscreen),
         );
         let grab_bind = match (self.chord, self.escape_key) {
-            (Some(c), Some(e)) => format!("{}+Z  |  Tap {} / {}+Z", c.display(), e.label, e.label),
-            (Some(c), None) => format!("{}+Z", c.display()),
-            (None, Some(e)) => format!("Tap {} / {}+Z", e.label, e.label),
+            (Some(c), Some(e)) => {
+                format!("{}+Z / G  |  Tap {} / {}+Z", c.display(), e.label, e.label)
+            }
+            (Some(c), None) => format!("{}+Z / G", c.display()),
+            (None, Some(e)) => format!("Tap {} / {}+Z / G", e.label, e.label),
             (None, None) => "Disabled".into(),
         };
         push("Grab Input (Sys Keys)", grab_bind, Some(HotkeyAction::ToggleGrab));
@@ -430,6 +523,13 @@ impl HotkeyConfig {
             help_bind,
             Some(HotkeyAction::ToggleCheatsheet),
         );
+        if self.is_enabled() {
+            push(
+                "Send Reserved Key -> Remote",
+                "Submenu [Enter]".into(),
+                Some(HotkeyAction::OpenSendKeys),
+            );
+        }
         if let Some(c) = self.chord {
             push(
                 "Zoom Screen (Layout)",
@@ -439,6 +539,65 @@ impl HotkeyConfig {
         }
         push("Quit Viewer", fmt("Q", "Q"), Some(HotkeyAction::Quit));
         rows
+    }
+
+    /// Return every individual keybinding reserved by this configuration so the user can send any
+    /// intercepted shortcut to the remote host from the Send Reserved Key submenu.
+    pub fn reserved_key_bindings(&self) -> Vec<ReservedKeyBinding> {
+        let mut out = Vec::new();
+        if let Some(esc) = self.escape_key {
+            out.push(ReservedKeyBinding {
+                label: esc.label.to_owned(),
+                reserved_by: "Escape Key (Tap Grab / Hold Help)".into(),
+                keysyms: vec![esc.keysym],
+            });
+        }
+        if let Some(chord) = self.chord {
+            let prefix = chord.display();
+            let mod_syms = chord.modifier_keysyms();
+            for &(key_label, keysym, reserved_by) in CHORD_RESERVED_KEYS {
+                let mut keysyms = Vec::with_capacity(mod_syms.len() + 1);
+                keysyms.extend_from_slice(&mod_syms);
+                keysyms.push(keysym);
+                out.push(ReservedKeyBinding {
+                    label: format!("{prefix}+{key_label}"),
+                    reserved_by: reserved_by.to_owned(),
+                    keysyms,
+                });
+            }
+        }
+        out
+    }
+
+    /// Filter reserved keybindings by case-insensitive whitespace-separated tokens matching the
+    /// shortcut label, reserved-by description, or common punctuation aliases (`slash`, `bracket`).
+    pub fn filtered_reserved_key_bindings(&self, query: &str) -> Vec<ReservedKeyBinding> {
+        let entries = self.reserved_key_bindings();
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return entries;
+        }
+        entries
+            .into_iter()
+            .filter(|entry| {
+                let label = entry.label.to_ascii_lowercase();
+                let reserved = entry.reserved_by.to_ascii_lowercase();
+                let alias = if label.ends_with("+/") {
+                    "slash ?"
+                } else if label.ends_with("+[") || label.ends_with("+]") {
+                    "bracket"
+                } else {
+                    ""
+                };
+                tokens
+                    .iter()
+                    .all(|tok| label.contains(tok) || reserved.contains(tok) || alias.contains(tok))
+            })
+            .collect()
     }
 
     /// Filter cheatsheet entries by case-insensitive whitespace-separated tokens matching either
@@ -509,6 +668,7 @@ pub enum HotkeyAction {
     CycleMonitor(i32),
     ToggleSwitcher,
     ToggleCheatsheet,
+    OpenSendKeys,
     ToggleFullscreen,
     ToggleGrab,
     ToggleInput,
@@ -540,6 +700,14 @@ impl HotkeyState {
         self.escape_down_since = None;
         self.escape_combo_used = false;
         self.swallowed_keycodes.clear();
+    }
+
+    /// Record a keycode whose upcoming `KeyRelease` should be swallowed (e.g. `Enter` closing a
+    /// modal overlay) so it never leaks to the remote host.
+    pub fn swallow_keycode(&mut self, keycode: u32) {
+        if keycode != 0 {
+            self.swallowed_keycodes.insert(keycode);
+        }
     }
 
     /// True when the Looking Glass escape key has been held long enough to show the cheatsheet.
@@ -880,5 +1048,93 @@ mod tests {
         assert!(by_key[0].label.contains("Switch Monitor"));
 
         assert!(cfg.filtered_cheatsheet_entries("nonexistent-xyz").is_empty());
+    }
+
+    #[test]
+    fn reserved_key_bindings_cover_every_intercepted_key_and_map_to_evdev() {
+        let cfg = HotkeyConfig::default();
+        let bindings = cfg.reserved_key_bindings();
+        assert_eq!(bindings.len(), CHORD_RESERVED_KEYS.len());
+
+        // Every listed reserved key must actually be intercepted by map_action_keysym and
+        // translatable to evdev for Wayland/uinput hosts.
+        for &(_, keysym, _) in CHORD_RESERVED_KEYS {
+            assert!(
+                map_action_keysym(keysym, false).is_some(),
+                "CHORD_RESERVED_KEYS contains unreserved keysym 0x{keysym:x}"
+            );
+            assert!(
+                crate::uinput::keysym_to_evdev(keysym).is_some(),
+                "reserved keysym 0x{keysym:x} missing from uinput::keysym_to_evdev"
+            );
+        }
+        for sym in ChordMods::default().modifier_keysyms() {
+            assert!(crate::uinput::keysym_to_evdev(sym).is_some());
+        }
+
+        // Reverse check: every canonical keysym accepted by map_action_keysym must appear in
+        // CHORD_RESERVED_KEYS so new hotkeys can never be omitted from the send submenu.
+        let listed: HashSet<u64> = CHORD_RESERVED_KEYS.iter().map(|&(_, sym, _)| sym).collect();
+        let canonical = |sym: u64| -> u64 {
+            match sym {
+                0x41..=0x5a => sym + 32, // uppercase -> lowercase
+                0xfe20 => 0xff09,        // ISO_Left_Tab -> Tab
+                0x7b => 0x5b,            // { -> [
+                0x7d => 0x5d,            // } -> ]
+                0x3f => 0x2f,            // ? -> /
+                other => other,
+            }
+        };
+        for sym in (0x20u64..=0x7e)
+            .chain(0xffbe..=0xffc9)
+            .chain([0xff09, 0xfe20])
+        {
+            if map_action_keysym(sym, false).is_some() {
+                let canon = canonical(sym);
+                assert!(
+                    listed.contains(&canon),
+                    "intercepted keysym 0x{sym:x} (canonical 0x{canon:x}) missing from CHORD_RESERVED_KEYS"
+                );
+            }
+        }
+
+        // Both mode includes the bare Looking Glass escape key plus all chord bindings.
+        let both = HotkeyConfig::resolve(Some("both"), None, Some("F12")).unwrap();
+        let both_bindings = both.reserved_key_bindings();
+        assert_eq!(both_bindings.len(), CHORD_RESERVED_KEYS.len() + 1);
+        assert_eq!(both_bindings[0].label, "F12");
+        assert_eq!(both_bindings[0].keysyms, vec![0xffc9]);
+
+        // Filter supports key names, action words, and slash alias.
+        assert_eq!(cfg.filtered_reserved_key_bindings("f5").len(), 1);
+        assert_eq!(cfg.filtered_reserved_key_bindings("slash")[0].label, "Ctrl+Alt+Shift+/");
+        assert_eq!(cfg.filtered_reserved_key_bindings("fullscreen").len(), 2);
+
+        // Synthetic sequence presses modifiers+target in order, then releases in reverse order.
+        let f5 = &cfg.filtered_reserved_key_bindings("f5")[0];
+        let seq: Vec<(u64, u64, bool)> = synthetic_key_sequence(42, &f5.keysyms)
+            .into_iter()
+            .map(|ev| match ev {
+                crate::protocol::Input::Key {
+                    source,
+                    keysym,
+                    down,
+                } => (source, keysym, down),
+                other => panic!("unexpected input event: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            seq,
+            vec![
+                (42, 0xffe3, true),
+                (42, 0xffe9, true),
+                (42, 0xffe1, true),
+                (42, 0xffc2, true),
+                (42, 0xffc2, false),
+                (42, 0xffe1, false),
+                (42, 0xffe9, false),
+                (42, 0xffe3, false),
+            ]
+        );
     }
 }

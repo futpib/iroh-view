@@ -54,6 +54,11 @@ pub enum CardAction {
     RunHotkey(HotkeyAction),
     ToggleSwitcher,
     ToggleCheatsheet,
+    ToggleSendKeys,
+    SendRemoteKeys {
+        label: String,
+        keysyms: Vec<u64>,
+    },
     CloseOverlay,
 }
 
@@ -1262,11 +1267,368 @@ pub fn render_cheatsheet_rgba(
     }
 
     if show_buttons {
+        let mut buttons = vec![CardButton {
+            label: "DISPLAY SWITCHER".into(),
+            action: CardAction::ToggleSwitcher,
+            primary: true,
+        }];
+        if !config.reserved_key_bindings().is_empty() {
+            buttons.push(CardButton {
+                label: "SEND RESERVED KEY".into(),
+                action: CardAction::ToggleSendKeys,
+                primary: false,
+            });
+        }
+        buttons.push(CardButton {
+            label: "CLOSE (ESC)".into(),
+            action: CardAction::CloseOverlay,
+            primary: false,
+        });
+        let btn_y = panel_y + panel_h - btn_h - px(14.0);
+        draw_button_row(
+            &mut canvas,
+            &buttons,
+            panel_x,
+            panel_w,
+            btn_y,
+            btn_h,
+            text_scale,
+            px(16.0),
+            px(12.0),
+            px(1.5),
+            accent,
+            hovered,
+            pressed,
+            &mut hits,
+        );
+    }
+    (canvas.data, hits)
+}
+
+/// Render the interactive DPI-aware "Send Reserved Key to Remote" submenu modal (launched from the
+/// hotkey cheatsheet), listing every individual locally reserved binding with live filtering and
+/// smooth scrolling so any intercepted shortcut can be sent directly to the remote host.
+#[allow(clippy::too_many_arguments)]
+pub fn render_send_keys_rgba(
+    width: u32,
+    height: u32,
+    config: &HotkeyConfig,
+    query: &str,
+    selected: usize,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+    dpi_scale: f32,
+) -> (Vec<u8>, Vec<ButtonHit>) {
+    let mut canvas = PixelBuf::new(width as usize, height as usize, false);
+    canvas.fill_rect(0, 0, width as i32, height as i32, [0x09, 0x0a, 0x0f, 0xaa]);
+    let cw = width as i32;
+    let ch = height as i32;
+    if cw < 160 || ch < 120 {
+        return (canvas.data, Vec::new());
+    }
+
+    let scale = effective_card_scale(width, height, dpi_scale);
+    let fit_limit = ((cw as f32 / 660.0).min(ch as f32 / 480.0)).max(0.5);
+    let s = scale.min(fit_limit).clamp(1.0, 3.0);
+    let px = |base: f32| -> i32 { (base * s).round().max(1.0) as i32 };
+    let title_scale = (1.5 * s).round().clamp(1.0, 4.0) as i32;
+    let text_scale = s.round().clamp(1.0, 3.0) as i32;
+
+    let all_rows = config.reserved_key_bindings();
+    let filtered_rows = config.filtered_reserved_key_bindings(query);
+    let pad_x = px(26.0);
+    let row_h = 8 * text_scale + px(10.0);
+    let border_t = px(2.0);
+    let accent_h = px(4.0);
+    let accent = Accent::Blue.rgba();
+
+    let max_left = all_rows
+        .iter()
+        .map(|e| text_width(&e.label, text_scale))
+        .max()
+        .unwrap_or(px(180.0));
+    let max_right = all_rows
+        .iter()
+        .map(|e| text_width(&e.reserved_by, text_scale))
+        .max()
+        .unwrap_or(px(180.0));
+    let col_gap = px(28.0);
+    let scrollbar_reserve = px(14.0);
+    let max_panel_w = (cw - px(32.0)).clamp(200.min(cw - 8), px(760.0));
+    let panel_w = (max_left + col_gap + max_right + scrollbar_reserve + pad_x * 2)
+        .clamp(px(420.0).min(max_panel_w), max_panel_w);
+
+    let show_search = ch >= px(200.0);
+    let search_h = if show_search {
+        8 * text_scale + px(14.0)
+    } else {
+        0
+    };
+    let btn_h = 8 * text_scale + px(14.0);
+    let show_buttons = ch >= px(240.0);
+    let desired_rows = all_rows.len().clamp(1, 12) as i32;
+    let mut panel_h = px(22.0) + 8 * title_scale + px(8.0) + 8 * text_scale + px(16.0);
+    if show_search {
+        panel_h += search_h + px(10.0);
+    }
+    panel_h += desired_rows * row_h + px(10.0);
+    if show_buttons {
+        panel_h += btn_h + px(18.0);
+    } else {
+        panel_h += px(14.0);
+    }
+    panel_h = panel_h.min(ch - px(20.0)).max(100);
+
+    let panel_x = (cw - panel_w) / 2;
+    let panel_y = (ch - panel_h) / 2;
+
+    canvas.fill_rect(
+        panel_x + px(4.0),
+        panel_y + px(4.0),
+        panel_w,
+        panel_h,
+        [0x00, 0x00, 0x00, 0x99],
+    );
+    canvas.fill_rect(panel_x, panel_y, panel_w, panel_h, CARD_BG);
+    canvas.stroke_rect(panel_x, panel_y, panel_w, panel_h, border_t, CARD_BORDER);
+    canvas.fill_rect(
+        panel_x + border_t,
+        panel_y + border_t,
+        panel_w - border_t * 2,
+        accent_h,
+        accent,
+    );
+
+    let mut y = panel_y + px(18.0);
+    draw_text(
+        &mut canvas,
+        panel_x + pad_x,
+        y,
+        "SEND RESERVED KEY",
+        title_scale,
+        TEXT_PRIMARY,
+    );
+    let mode_badge = format!("MODE: {}", config.style.label());
+    let badge_w = text_width(&mode_badge, text_scale);
+    if panel_w > pad_x * 2 + text_width("SEND RESERVED KEY", title_scale) + badge_w + px(16.0) {
+        draw_text(
+            &mut canvas,
+            panel_x + panel_w - pad_x - badge_w,
+            y + (8 * title_scale - 8 * text_scale).max(0) / 2,
+            &mode_badge,
+            text_scale,
+            accent,
+        );
+    }
+    y += 8 * title_scale + px(8.0);
+    draw_text(
+        &mut canvas,
+        panel_x + pad_x,
+        y,
+        "Type to filter  |  Up/Down + Enter or Click to send to remote  |  Esc closes",
+        text_scale,
+        TEXT_MUTED,
+    );
+    y += 8 * text_scale + px(10.0);
+
+    let bottom_limit = if show_buttons {
+        panel_y + panel_h - btn_h - px(18.0)
+    } else {
+        panel_y + panel_h - px(10.0)
+    };
+    let list_y_start = if show_search {
+        y + search_h + px(10.0)
+    } else {
+        y + px(10.0)
+    };
+    let visible_rows = ((bottom_limit - list_y_start) / row_h).max(1) as usize;
+    let clamped_selected = if filtered_rows.is_empty() {
+        0
+    } else {
+        selected.min(filtered_rows.len() - 1)
+    };
+    let scroll_top = if filtered_rows.len() <= visible_rows {
+        0
+    } else {
+        let half = visible_rows / 2;
+        clamped_selected
+            .saturating_sub(half)
+            .min(filtered_rows.len() - visible_rows)
+    };
+    let scroll_end = (scroll_top + visible_rows).min(filtered_rows.len());
+
+    if show_search {
+        let box_x = panel_x + pad_x - px(4.0);
+        let box_w = panel_w - pad_x * 2 + px(8.0);
+        let box_border = if query.is_empty() {
+            CARD_BORDER
+        } else {
+            accent
+        };
+        canvas.fill_rect(box_x, y, box_w, search_h, [0x14, 0x16, 0x1f, 0xff]);
+        canvas.stroke_rect(box_x, y, box_w, search_h, px(1.5), box_border);
+        let sy = y + (search_h - 8 * text_scale) / 2;
+        let count_text = if filtered_rows.len() > visible_rows {
+            format!("{}-{}/{}", scroll_top + 1, scroll_end, filtered_rows.len())
+        } else {
+            format!("{}/{}", filtered_rows.len(), all_rows.len())
+        };
+        let count_w = text_width(&count_text, text_scale);
+        let count_color = if filtered_rows.is_empty() {
+            Accent::Amber.rgba()
+        } else {
+            TEXT_MUTED
+        };
+        draw_text(
+            &mut canvas,
+            box_x + box_w - px(10.0) - count_w,
+            sy,
+            &count_text,
+            text_scale,
+            count_color,
+        );
+        let max_q_px = (box_w - px(24.0) - count_w).max(40);
+        let max_q_chars = (max_q_px / (8 * text_scale)).max(6) as usize;
+        if query.is_empty() {
+            let placeholder: String = "/ Filter reserved keys (e.g. f5, q, /, tab, grab)..."
+                .chars()
+                .take(max_q_chars)
+                .collect();
+            draw_text(
+                &mut canvas,
+                box_x + px(10.0),
+                sy,
+                &placeholder,
+                text_scale,
+                TEXT_MUTED,
+            );
+        } else {
+            let shown = format!("/ {query}_");
+            let clipped = if shown.chars().count() > max_q_chars {
+                let tail: String = shown
+                    .chars()
+                    .rev()
+                    .take(max_q_chars.saturating_sub(2))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!("..{tail}")
+            } else {
+                shown
+            };
+            draw_text(
+                &mut canvas,
+                box_x + px(10.0),
+                sy,
+                &clipped,
+                text_scale,
+                TEXT_PRIMARY,
+            );
+        }
+        y += search_h + px(10.0);
+    } else {
+        canvas.fill_rect(panel_x + pad_x, y, panel_w - pad_x * 2, px(1.0), CARD_BORDER);
+        y += px(10.0);
+    }
+
+    let mut hits = Vec::new();
+    let has_scrollbar = filtered_rows.len() > visible_rows;
+    let right_gutter = if has_scrollbar { scrollbar_reserve } else { 0 };
+    if filtered_rows.is_empty() {
+        if y + row_h <= bottom_limit {
+            draw_text(
+                &mut canvas,
+                panel_x + pad_x,
+                y + px(6.0),
+                "No reserved keys match filter  (press Esc or Backspace to clear)",
+                text_scale,
+                TEXT_MUTED,
+            );
+        }
+    } else {
+        let list_top_y = y;
+        for (abs_idx, entry) in filtered_rows[scroll_top..scroll_end]
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (scroll_top + i, e))
+        {
+            if y + row_h > bottom_limit {
+                break;
+            }
+            let row_x = panel_x + pad_x - px(6.0);
+            let row_w = panel_w - pad_x * 2 + px(12.0) - right_gutter;
+            let hit_idx = hits.len();
+            let is_hovered = hovered == Some(hit_idx);
+            let is_pressed = pressed == Some(hit_idx);
+            let is_selected = abs_idx == clamped_selected;
+            let bg = if is_pressed {
+                blend_rgb(CARD_BG, accent, 42, 100)
+            } else if is_hovered {
+                blend_rgb(CARD_BG, accent, 34, 100)
+            } else if is_selected {
+                blend_rgb(CARD_BG, accent, 24, 100)
+            } else if abs_idx % 2 == 0 {
+                [0x26, 0x29, 0x36, 0xc8]
+            } else {
+                [0, 0, 0, 0]
+            };
+            if bg[3] != 0 {
+                canvas.fill_rect(row_x, y - px(2.0), row_w, row_h - px(2.0), bg);
+            }
+            if is_selected {
+                canvas.fill_rect(row_x, y - px(2.0), px(3.0), row_h - px(2.0), accent);
+            }
+            let ty = y + (row_h - 8 * text_scale) / 2 - px(1.0);
+            draw_text(
+                &mut canvas,
+                panel_x + pad_x,
+                ty,
+                &entry.label,
+                text_scale,
+                TEXT_PRIMARY,
+            );
+            let rw = text_width(&entry.reserved_by, text_scale);
+            let rx = (panel_x + panel_w - pad_x - right_gutter - rw)
+                .max(panel_x + pad_x + max_left + px(12.0));
+            let rfg = if is_selected || is_hovered {
+                TEXT_SECONDARY
+            } else {
+                TEXT_MUTED
+            };
+            draw_text(&mut canvas, rx, ty, &entry.reserved_by, text_scale, rfg);
+            hits.push(ButtonHit {
+                x: row_x,
+                y: y - px(2.0),
+                width: row_w,
+                height: row_h - px(2.0),
+                action: CardAction::SendRemoteKeys {
+                    label: entry.label.clone(),
+                    keysyms: entry.keysyms.clone(),
+                },
+            });
+            y += row_h;
+        }
+        if has_scrollbar {
+            let track_h = (y - list_top_y - px(2.0)).max(px(16.0));
+            let track_x = panel_x + panel_w - pad_x - px(4.0);
+            let track_w = px(4.0);
+            canvas.fill_rect(track_x, list_top_y - px(2.0), track_w, track_h, [0x14, 0x16, 0x1f, 0xff]);
+            let thumb_h = ((track_h as usize * visible_rows) / filtered_rows.len())
+                .max(px(14.0) as usize) as i32;
+            let max_scroll = (filtered_rows.len() - visible_rows).max(1);
+            let thumb_y = list_top_y - px(2.0)
+                + ((track_h - thumb_h) as usize * scroll_top / max_scroll) as i32;
+            canvas.fill_rect(track_x, thumb_y, track_w, thumb_h, accent);
+        }
+    }
+
+    if show_buttons {
         let buttons = [
             CardButton {
-                label: "DISPLAY SWITCHER".into(),
-                action: CardAction::ToggleSwitcher,
-                primary: true,
+                label: "HOTKEYS".into(),
+                action: CardAction::ToggleCheatsheet,
+                primary: false,
             },
             CardButton {
                 label: "CLOSE (ESC)".into(),
@@ -2435,6 +2797,7 @@ mod tests {
         assert!(cs_rgba.chunks_exact(4).any(|p| p == TEXT_PRIMARY));
         assert!(
             cs_hits.iter().any(|h| h.action == CardAction::ToggleSwitcher)
+                && cs_hits.iter().any(|h| h.action == CardAction::ToggleSendKeys)
                 && cs_hits.iter().any(|h| h.action == CardAction::CloseOverlay)
         );
         let (_, filtered_hits) =
@@ -2447,6 +2810,22 @@ mod tests {
                 .count(),
             1
         );
+
+        let (sk_rgba, sk_hits) =
+            render_send_keys_rgba(1920, 1080, &cfg, "", 0, None, None, 2.0);
+        assert!(sk_rgba.chunks_exact(4).any(|p| p == TEXT_PRIMARY));
+        assert!(
+            sk_hits.iter().any(|h| matches!(h.action, CardAction::SendRemoteKeys { .. }))
+                && sk_hits.iter().any(|h| h.action == CardAction::ToggleCheatsheet)
+                && sk_hits.iter().any(|h| h.action == CardAction::CloseOverlay)
+        );
+        let (_, sk_f5_hits) =
+            render_send_keys_rgba(1920, 1080, &cfg, "f5", 0, None, None, 2.0);
+        assert!(sk_f5_hits.iter().any(|h| matches!(
+            &h.action,
+            CardAction::SendRemoteKeys { label, keysyms }
+                if label == "Ctrl+Alt+Shift+F5" && keysyms == &[0xffe3, 0xffe9, 0xffe1, 0xffc2]
+        )));
 
         let banner = render_top_banner_rgba(
             1920,

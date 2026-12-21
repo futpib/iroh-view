@@ -20,9 +20,20 @@ SSH is used only to authenticate and authorize a fresh one-time [Iroh](https://i
 - **Full input & peripherals** — keyboard, pointer, system-hotkey grab, lock-screen unlock (`/dev/uinput`), multitouch, and automatic hotplug Xbox 360 gamepad forwarding with rumble
 - **Privacy-first defaults** — remote → local clipboard only by default (local → remote is opt-in per session), microphone always off by default, and automatic hall-of-mirrors masking
 
+## Installation
+
+### Arch / Manjaro (AUR)
+
+```sh
+paru -S iroh-view-git
+# or: yay -S iroh-view-git
+```
+
+For other distributions, see [Building from Source](#building-from-source).
+
 ## Quick Start
 
-Install `iroh-view` on both machines (see [Building from Source](#building-from-source)), then connect:
+Install `iroh-view` on both machines, then connect:
 
 ```sh
 # Stream a remote machine (auto-starts a one-shot host over SSH and auto-picks the best monitor)

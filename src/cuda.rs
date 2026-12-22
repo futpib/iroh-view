@@ -25,58 +25,7 @@ const CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY: c_uint = 1;
 const CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD: c_uint = 2;
 const GL_TEXTURE_2D: c_uint = 0x0DE1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SurfaceFormat {
-    Nv12,
-    P010,
-    Yuv444p,
-}
-
-impl SurfaceFormat {
-    pub fn sw_pixel(self) -> ff::format::Pixel {
-        match self {
-            Self::Nv12 => ff::format::Pixel::NV12,
-            Self::P010 => ff::format::Pixel::P010LE,
-            Self::Yuv444p => ff::format::Pixel::YUV444P,
-        }
-    }
-
-    pub fn from_sw_pixel(pixel: ff::format::Pixel) -> Self {
-        match pixel {
-            ff::format::Pixel::P010LE | ff::format::Pixel::P010BE => Self::P010,
-            ff::format::Pixel::YUV444P => Self::Yuv444p,
-            _ => Self::Nv12,
-        }
-    }
-
-    pub fn plane_count(self) -> usize {
-        match self {
-            Self::Nv12 | Self::P010 => 2,
-            Self::Yuv444p => 3,
-        }
-    }
-
-    pub fn plane_dims(self, width: u32, height: u32, plane: usize) -> (u32, u32, usize) {
-        match self {
-            Self::Nv12 => {
-                if plane == 0 {
-                    (width, height, width as usize)
-                } else {
-                    (width.div_ceil(2), height.div_ceil(2), width as usize)
-                }
-            }
-            Self::P010 => {
-                // P010LE: 16-bit per sample (upper 10 bits); UV plane is interleaved 16-bit U,V pairs.
-                if plane == 0 {
-                    (width, height, width as usize * 2)
-                } else {
-                    (width.div_ceil(2), height.div_ceil(2), width as usize * 2)
-                }
-            }
-            Self::Yuv444p => (width, height, width as usize),
-        }
-    }
-}
+pub use crate::capture_types::SurfaceFormat;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

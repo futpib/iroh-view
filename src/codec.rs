@@ -1,6 +1,8 @@
+use crate::capture_types::SurfaceFormat;
+#[cfg(unix)]
 use crate::{
     capture_gpu::{GpuFrame, GpuFrameData, SlotLease},
-    cuda::{self, CudaGlConverter, SurfaceFormat},
+    cuda::{self, CudaGlConverter},
     vaapi::{self, Vendor as VaapiVendor},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -11,11 +13,21 @@ use ff::{
     software::scaling::{context::Context as Scaler, flag::Flags},
 };
 use ffmpeg_next as ff;
-use std::{
-    collections::{HashMap, VecDeque},
-    ffi::CString,
-    ptr,
-};
+#[cfg(unix)]
+use std::{collections::HashMap, ffi::CString};
+use std::{collections::VecDeque, ptr};
+
+#[cfg(windows)]
+pub struct SlotLease;
+
+#[cfg(windows)]
+const AV_CUDA_USE_PRIMARY_CONTEXT: i32 = 1;
+#[cfg(unix)]
+const AV_CUDA_USE_PRIMARY_CONTEXT: i32 = cuda::AV_CUDA_USE_PRIMARY_CONTEXT;
+
+fn is_eagain(err: &ff::Error) -> bool {
+    matches!(err, ff::Error::Other { errno } if *errno == ff::ffi::EAGAIN as i32)
+}
 
 fn av_result(code: i32) -> Result<()> {
     if code < 0 {
@@ -115,6 +127,7 @@ pub enum DecodePreference {
     Auto,
     Vaapi,
     Cuda,
+    D3d11va,
     Software,
 }
 
@@ -124,12 +137,27 @@ impl DecodePreference {
             match explicit.to_ascii_lowercase().as_str() {
                 "vaapi" => return Self::Vaapi,
                 "cuda" | "nvdec" => return Self::Cuda,
+                "d3d11" | "d3d11va" | "dxva2" => return Self::D3d11va,
                 "software" | "sw" | "cpu" => return Self::Software,
                 _ => (),
             }
         }
         let lower = renderer.to_ascii_lowercase();
-        if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("quadro") || lower.contains("rtx") {
+        if cfg!(windows) {
+            if lower.contains("nvidia")
+                || lower.contains("geforce")
+                || lower.contains("quadro")
+                || lower.contains("rtx")
+            {
+                Self::Cuda
+            } else {
+                Self::D3d11va
+            }
+        } else if lower.contains("nvidia")
+            || lower.contains("geforce")
+            || lower.contains("quadro")
+            || lower.contains("rtx")
+        {
             Self::Cuda
         } else {
             Self::Vaapi
@@ -192,6 +220,7 @@ impl Drop for FramePool {
     }
 }
 
+#[cfg(unix)]
 struct VaapiConverter {
     graph: ff::filter::Graph,
     input: FramePool,
@@ -201,8 +230,10 @@ struct VaapiConverter {
 
 // SAFETY: VaapiConverter is owned exclusively by one thread at a time (either the capture thread
 // or the encoder thread) and uses its own AVFilterGraph + VAContextID.
+#[cfg(unix)]
 unsafe impl Send for VaapiConverter {}
 
+#[cfg(unix)]
 impl VaapiConverter {
     unsafe fn new(
         device: *mut ff::ffi::AVBufferRef,
@@ -319,6 +350,7 @@ impl VaapiConverter {
     }
 }
 
+#[cfg(unix)]
 enum GpuConverter {
     Vaapi(VaapiConverter),
     Cuda {
@@ -326,6 +358,9 @@ enum GpuConverter {
         nv12_pool: FramePool,
     },
 }
+
+#[cfg(windows)]
+enum GpuConverter {}
 
 fn is_vaapi_encoder(name: &str) -> bool {
     name.ends_with("_vaapi")
@@ -339,6 +374,15 @@ fn is_nvenc_encoder(name: &str) -> bool {
     name.ends_with("_nvenc")
 }
 
+fn is_amf_encoder(name: &str) -> bool {
+    name.ends_with("_amf")
+}
+
+fn is_mf_encoder(name: &str) -> bool {
+    name.ends_with("_mf")
+}
+
+#[cfg(unix)]
 fn vaapi_attempts(
     vendor: VaapiVendor,
     codec: VideoCodec,
@@ -428,12 +472,20 @@ impl Preparer {
     }
 
     pub fn prefers_x11_glx_pixmap(&self) -> bool {
-        matches!(
-            self.converter,
-            Some(GpuConverter::Cuda { ref converter, .. }) if converter.supports_x11_pixmap()
-        )
+        #[cfg(unix)]
+        {
+            matches!(
+                self.converter,
+                Some(GpuConverter::Cuda { ref converter, .. }) if converter.supports_x11_pixmap()
+            )
+        }
+        #[cfg(windows)]
+        {
+            false
+        }
     }
 
+    #[cfg(unix)]
     fn map_vaapi_to_qsv(&self, input: &frame::Video) -> Result<frame::Video> {
         let qsv_pool = self
             .qsv_frames_pool
@@ -462,6 +514,7 @@ impl Preparer {
         Ok(mapped)
     }
 
+    #[cfg(unix)]
     pub fn prepare_gpu(&mut self, input: GpuFrame) -> Result<PreparedFrame> {
         let GpuFrame {
             data,
@@ -540,6 +593,7 @@ impl Preparer {
         let mut upload_dur = None;
 
         let is_hw = matches!(input.format(), Pixel::VAAPI | Pixel::CUDA);
+        #[cfg(unix)]
         if !is_hw {
             match self.converter.as_mut() {
                 Some(GpuConverter::Vaapi(vpp)) => {
@@ -597,6 +651,8 @@ impl Preparer {
                 None => (),
             }
         }
+        #[cfg(windows)]
+        let _ = (is_hw, pts, self.hdr, &self.vaapi_upload_pool, &self.qsv_frames_pool);
         let is_hw = matches!(input.format(), Pixel::VAAPI | Pixel::CUDA | Pixel::QSV);
         if !is_hw
             && let Some(scaler) = &mut self.scaler
@@ -610,6 +666,7 @@ impl Preparer {
             convert_dur = Some(t0.elapsed());
         }
         let mut import_dur = None;
+        #[cfg(unix)]
         if (is_vaapi_encoder(&self.name) || is_qsv_encoder(&self.name))
             && !matches!(input.format(), Pixel::VAAPI | Pixel::QSV)
         {
@@ -627,11 +684,24 @@ impl Preparer {
             input = pool.upload(&input)?;
             upload_dur = Some(t0.elapsed());
         }
+        #[cfg(windows)]
+        if is_nvenc_encoder(&self.name)
+            && self.encoder_format == Pixel::CUDA
+            && input.format() != Pixel::CUDA
+            && let Some(pool) = &self.cuda_pool
+        {
+            let t0 = std::time::Instant::now();
+            input = pool.upload(&input)?;
+            upload_dur = Some(t0.elapsed());
+        }
+        #[cfg(unix)]
         if is_qsv_encoder(&self.name) && input.format() != Pixel::QSV {
             let t0 = std::time::Instant::now();
             input = self.map_vaapi_to_qsv(&input)?;
             import_dur = Some(t0.elapsed());
         }
+        #[cfg(windows)]
+        let _ = &mut import_dur;
         Ok(PreparedFrame {
             frame: input,
             lease: None,
@@ -709,6 +779,46 @@ fn x264_vbv_bits(bps: i64, fps: u32) -> i32 {
         .clamp(16_384, i32::MAX as i64) as i32
 }
 
+#[cfg(windows)]
+fn windows_primary_gpu_vendor() -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let adapter = factory.EnumAdapters1(0).ok()?;
+        let desc = adapter.GetDesc1().ok()?;
+        Some(desc.VendorId)
+    }
+}
+
+#[cfg(windows)]
+fn auto_candidates_windows(width: u32, height: u32, opts: EncodeOptions) -> Vec<&'static str> {
+    let w = width & !1;
+    let h = height & !1;
+    let vendor = windows_primary_gpu_vendor();
+    let mut order: Vec<&'static str> = Vec::new();
+    let use_hevc_first = opts.bit10 || opts.hdr || opts.yuv444 || w > 4096 || h > 4096;
+    if use_hevc_first {
+        match vendor {
+            Some(0x10de) => order.extend(["hevc_nvenc", "av1_nvenc", "hevc_amf", "hevc_qsv", "hevc_mf"]),
+            Some(0x1002) => order.extend(["hevc_amf", "av1_amf", "hevc_nvenc", "hevc_qsv", "hevc_mf"]),
+            Some(0x8086) => order.extend(["hevc_qsv", "av1_qsv", "hevc_nvenc", "hevc_amf", "hevc_mf"]),
+            _ => order.extend(["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_mf"]),
+        }
+        if !(opts.bit10 || opts.hdr) {
+            order.push("libx264");
+        }
+    } else {
+        match vendor {
+            Some(0x10de) => order.extend(["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf", "libx264"]),
+            Some(0x1002) => order.extend(["h264_amf", "h264_nvenc", "h264_qsv", "h264_mf", "libx264"]),
+            Some(0x8086) => order.extend(["h264_qsv", "h264_nvenc", "h264_amf", "h264_mf", "libx264"]),
+            _ => order.extend(["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf", "libx264"]),
+        }
+    }
+    order
+}
+
+#[allow(dead_code)]
 fn auto_candidates(
     width: u32,
     height: u32,
@@ -782,8 +892,10 @@ impl Encoder {
         opts: EncodeOptions,
         prefer_x11_glx: bool,
     ) -> Result<Self> {
+        #[cfg(unix)]
         let prefer_nvenc = std::env::var("IROH_VIEW_PREFER_NVENC").as_deref() == Ok("1")
             || crate::capture_gpu::x11_drm_vendor() == Some(0x10de);
+        #[cfg(unix)]
         let candidates: Vec<&str> = match choice {
             "auto" => auto_candidates(width, height, prefer_nvenc, opts),
             "hevc" => {
@@ -802,6 +914,13 @@ impl Encoder {
             }
             other => vec![other],
         };
+        #[cfg(windows)]
+        let candidates: Vec<&str> = match choice {
+            "auto" => auto_candidates_windows(width, height, opts),
+            "hevc" => vec!["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_mf"],
+            "av1" => vec!["av1_nvenc", "av1_amf", "av1_qsv"],
+            other => vec![other],
+        };
         eprintln!(
             "Encoder setup: {}x{} at {fps} fps requested; encoder={choice}",
             width & !1,
@@ -817,10 +936,15 @@ impl Encoder {
             || format!("target {bitrate} kbit/s"),
             |qp| format!("QP {qp}, uncapped bitrate"),
         );
+        #[cfg(unix)]
+        type VaapiCfg<'a> = Option<(Option<&'a str>, VaapiVendor, &'a str, u32)>;
+        #[cfg(windows)]
+        type VaapiCfg<'a> = Option<(&'a str,)>;
+
         let mut try_open = |name: &str,
                             candidate: String,
                             low_power: bool,
-                            vaapi_cfg: Option<(Option<&str>, VaapiVendor, &str, u32)>|
+                            vaapi_cfg: VaapiCfg<'_>|
          -> Option<Self> {
             eprintln!("Encoder probe: {candidate}");
             match Self::open(
@@ -861,81 +985,88 @@ impl Encoder {
             }
         };
         for name in candidates {
-            let vcodec = VideoCodec::from_encoder_name(name);
-            let qsv_equiv = match vcodec {
-                VideoCodec::H264 => "h264_qsv",
-                VideoCodec::Hevc => "hevc_qsv",
-                VideoCodec::Av1 => "av1_qsv",
-            };
-            if is_vaapi_encoder(name) {
-                let devices = vaapi::discover_devices();
-                if devices.is_empty() {
-                    let modes: &[bool] = if qp.is_some() { &[true, false] } else { &[false] };
-                    let rc = if qp.is_some() { "CQP" } else { "CBR" };
-                    for &low_power in modes {
-                        if let Some(encoder) = try_open(
-                            name,
-                            format!("{name} low_power={low_power}"),
-                            low_power,
-                            Some((None, VaapiVendor::Other, rc, 1)),
-                        ) {
-                            return Ok(encoder);
-                        }
-                    }
-                    continue;
-                }
-                for dev in devices {
-                    let caps = vaapi::probe_encode_caps(
-                        &dev.path,
-                        vcodec,
-                        opts.bit10 || opts.hdr,
-                        opts.yuv444,
-                    );
-                    let mut tried_qsv = false;
-                    for (low_power, rc_mode) in vaapi_attempts(dev.vendor, vcodec, caps, qp) {
-                        // On Intel without low-power bitrate control (e.g. HuC disabled), QSV
-                        // software ExtBRC avoids slower normal-engine VAAPI rate control.
-                        if matches!(choice, "auto" | "hevc" | "av1")
-                            && dev.vendor == VaapiVendor::Intel
-                            && !low_power
-                            && qp.is_none()
-                            && !tried_qsv
-                        {
-                            tried_qsv = true;
+            #[cfg(unix)]
+            {
+                let vcodec = VideoCodec::from_encoder_name(name);
+                let qsv_equiv = match vcodec {
+                    VideoCodec::H264 => "h264_qsv",
+                    VideoCodec::Hevc => "hevc_qsv",
+                    VideoCodec::Av1 => "av1_qsv",
+                };
+                if is_vaapi_encoder(name) {
+                    let devices = vaapi::discover_devices();
+                    if devices.is_empty() {
+                        let modes: &[bool] = if qp.is_some() { &[true, false] } else { &[false] };
+                        let rc = if qp.is_some() { "CQP" } else { "CBR" };
+                        for &low_power in modes {
                             if let Some(encoder) = try_open(
-                                qsv_equiv,
-                                qsv_equiv.to_owned(),
-                                false,
-                                Some((Some(&dev.path), dev.vendor, "CBR", caps.max_slices)),
+                                name,
+                                format!("{name} low_power={low_power}"),
+                                low_power,
+                                Some((None, VaapiVendor::Other, rc, 1)),
                             ) {
                                 return Ok(encoder);
                             }
                         }
-                        if let Some(encoder) = try_open(
-                            name,
-                            format!("{name} ({}, lp={low_power}, rc={rc_mode})", dev.path),
-                            low_power,
-                            Some((Some(&dev.path), dev.vendor, rc_mode, caps.max_slices)),
-                        ) {
-                            return Ok(encoder);
+                        continue;
+                    }
+                    for dev in devices {
+                        let caps = vaapi::probe_encode_caps(
+                            &dev.path,
+                            vcodec,
+                            opts.bit10 || opts.hdr,
+                            opts.yuv444,
+                        );
+                        let mut tried_qsv = false;
+                        for (low_power, rc_mode) in vaapi_attempts(dev.vendor, vcodec, caps, qp) {
+                            if matches!(choice, "auto" | "hevc" | "av1")
+                                && dev.vendor == VaapiVendor::Intel
+                                && !low_power
+                                && qp.is_none()
+                                && !tried_qsv
+                            {
+                                tried_qsv = true;
+                                if let Some(encoder) = try_open(
+                                    qsv_equiv,
+                                    qsv_equiv.to_owned(),
+                                    false,
+                                    Some((Some(&dev.path), dev.vendor, "CBR", caps.max_slices)),
+                                ) {
+                                    return Ok(encoder);
+                                }
+                            }
+                            if let Some(encoder) = try_open(
+                                name,
+                                format!("{name} ({}, lp={low_power}, rc={rc_mode})", dev.path),
+                                low_power,
+                                Some((Some(&dev.path), dev.vendor, rc_mode, caps.max_slices)),
+                            ) {
+                                return Ok(encoder);
+                            }
                         }
                     }
-                }
-            } else if is_qsv_encoder(name) {
-                let intel_dev = vaapi::discover_devices()
-                    .into_iter()
-                    .find(|d| d.vendor == VaapiVendor::Intel);
-                let path = intel_dev.as_ref().map(|d| d.path.as_str());
-                if let Some(encoder) = try_open(
-                    name,
-                    name.to_owned(),
-                    false,
-                    Some((path, VaapiVendor::Intel, "CBR", 1)),
-                ) {
+                } else if is_qsv_encoder(name) {
+                    let intel_dev = vaapi::discover_devices()
+                        .into_iter()
+                        .find(|d| d.vendor == VaapiVendor::Intel);
+                    let path = intel_dev.as_ref().map(|d| d.path.as_str());
+                    if let Some(encoder) = try_open(
+                        name,
+                        name.to_owned(),
+                        false,
+                        Some((path, VaapiVendor::Intel, "CBR", 1)),
+                    ) {
+                        return Ok(encoder);
+                    }
+                } else if let Some(encoder) = try_open(name, name.to_owned(), false, None) {
                     return Ok(encoder);
                 }
-            } else if let Some(encoder) = try_open(name, name.to_owned(), false, None) {
-                return Ok(encoder);
+            }
+            #[cfg(windows)]
+            {
+                if let Some(encoder) = try_open(name, name.to_owned(), false, None) {
+                    return Ok(encoder);
+                }
             }
         }
         bail!("no usable encoder: {}", errors.join("; "))
@@ -951,7 +1082,8 @@ impl Encoder {
         qp: Option<u8>,
         opts: EncodeOptions,
         low_power: bool,
-        vaapi_cfg: Option<(Option<&str>, VaapiVendor, &str, u32)>,
+        #[cfg(unix)] vaapi_cfg: Option<(Option<&str>, VaapiVendor, &str, u32)>,
+        #[cfg(windows)] _vaapi_cfg: Option<(&str,)>,
         prefer_x11_glx: bool,
     ) -> Result<Self> {
         let width = width & !1;
@@ -990,14 +1122,22 @@ impl Encoder {
         let mut vaapi_upload_pool = None;
         let mut qsv_frames_pool = None;
 
-        let target_sw_pixel =
-            if is_vaapi_encoder(name) || is_qsv_encoder(name) || is_nvenc_encoder(name) {
-                surface_format.sw_pixel()
-            } else if opts.yuv444 {
-                Pixel::YUV444P
+        let target_sw_pixel = if is_vaapi_encoder(name)
+            || is_qsv_encoder(name)
+            || is_nvenc_encoder(name)
+            || is_amf_encoder(name)
+            || is_mf_encoder(name)
+        {
+            if is_mf_encoder(name) {
+                Pixel::NV12
             } else {
-                Pixel::YUV420P
-            };
+                surface_format.sw_pixel()
+            }
+        } else if opts.yuv444 {
+            Pixel::YUV444P
+        } else {
+            Pixel::YUV420P
+        };
 
         unsafe {
             let ctx = encoder.as_mut_ptr();
@@ -1016,7 +1156,8 @@ impl Encoder {
                 (*ctx).color_range = ff::ffi::AVColorRange::AVCOL_RANGE_MPEG;
             }
 
-            if is_vaapi_encoder(name) || is_qsv_encoder(name) {
+            #[cfg(unix)]
+            let handled_unix_vaapi_qsv = if is_vaapi_encoder(name) || is_qsv_encoder(name) {
                 let (dev_path, vendor, rc_mode, _max_slices) = vaapi_cfg.unwrap_or((
                     None,
                     VaapiVendor::Other,
@@ -1046,8 +1187,6 @@ impl Encoder {
                     } else {
                         let bps = i64::from(bitrate) * 1000;
                         (*ctx).rc_max_rate = bps;
-                        // 250 ms VBV window gives ExtBRC headroom for detailed keyframes & scene
-                        // cuts without queuing frames or exceeding 1-second CBR budgets.
                         (*ctx).rc_buffer_size = (bps / 4)
                             .max(bps / i64::from(fps.max(1)) * 2)
                             .clamp(32_768, i32::MAX as i64) as i32;
@@ -1076,14 +1215,11 @@ impl Encoder {
                         let bps = i64::from(bitrate) * 1000;
                         (*ctx).rc_max_rate = bps;
                         if vendor == VaapiVendor::Intel || vcodec == VideoCodec::Av1 {
-                            // 500 ms VBV window (zero frame delay) gives 4K keyframes & scene cuts
-                            // full quality while capping sustained bursts cleanly.
                             let vbv = (bps / 2).max(bps / i64::from(fps.max(1)) * 2)
                                 .clamp(32_768, i32::MAX as i64) as i32;
                             (*ctx).rc_buffer_size = vbv;
                             (*ctx).rc_initial_buffer_occupancy = vbv;
                         } else {
-                            // AMD VCN H.264/HEVC needs a 1-second VBV window for quality and throughput.
                             let vbv = bps.clamp(65_536, i32::MAX as i64) as i32;
                             (*ctx).rc_buffer_size = vbv;
                             (*ctx).rc_initial_buffer_occupancy = vbv;
@@ -1156,6 +1292,61 @@ impl Encoder {
                     ensure!(!upload_ref.is_null(), "cannot reference VAAPI frame pool");
                     vaapi_upload_pool = Some(FramePool(upload_ref));
                 }
+                true
+            } else {
+                false
+            };
+            #[cfg(windows)]
+            let handled_unix_vaapi_qsv = {
+                let _ = (low_power, &mut vaapi_upload_pool, &mut qsv_frames_pool, &mut converter, prefer_x11_glx);
+                if is_vaapi_encoder(name) {
+                    bail!("VAAPI encoder '{name}' is Linux-only");
+                }
+                false
+            };
+
+            if handled_unix_vaapi_qsv {
+                // Already configured above.
+            } else if is_amf_encoder(name) {
+                encoder.set_format(target_sw_pixel);
+                options.set("usage", "ultralowlatency");
+                let amf_q = match opts.quality {
+                    EncodeQuality::Fast => "speed",
+                    EncodeQuality::Balanced => "balanced",
+                    EncodeQuality::High => "quality",
+                };
+                options.set("quality", amf_q);
+                options.set("header_insertion_mode", "idr");
+                if let Some(qp) = qp {
+                    options.set("rc", "cqp");
+                    options.set("qp_i", &qp.to_string());
+                    options.set("qp_p", &qp.to_string());
+                } else {
+                    options.set("rc", "cbr");
+                    let bps = i64::from(bitrate) * 1000;
+                    (*ctx).rc_max_rate = bps;
+                    (*ctx).rc_buffer_size = (bps / 2).clamp(32_768, i32::MAX as i64) as i32;
+                }
+            } else if is_mf_encoder(name) {
+                encoder.set_format(Pixel::NV12);
+                options.set("rate_control", "cbr");
+                options.set("low_latency", "1");
+                options.set("scenario", "live_streaming");
+            } else if is_qsv_encoder(name) {
+                encoder.set_format(target_sw_pixel);
+                options.set("preset", "veryfast");
+                options.set("async_depth", "1");
+                options.set("look_ahead", "0");
+                options.set("forced_idr", "1");
+                options.set("repeat_pps", "1");
+                if let Some(qp) = qp {
+                    (*ctx).flags |= ff::ffi::AV_CODEC_FLAG_QSCALE as i32;
+                    (*ctx).global_quality = i32::from(qp) * ff::ffi::FF_QP2LAMBDA;
+                } else {
+                    let bps = i64::from(bitrate) * 1000;
+                    (*ctx).rc_max_rate = bps;
+                    (*ctx).rc_buffer_size = (bps / 4).clamp(32_768, i32::MAX as i64) as i32;
+                }
             } else if is_nvenc_encoder(name) {
                 let (nv_preset, nv_multipass, nv_aq) = match opts.quality {
                     EncodeQuality::Fast => ("p1", "disabled", "0"),
@@ -1213,7 +1404,7 @@ impl Encoder {
                     ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
                     ptr::null(),
                     ptr::null_mut(),
-                    cuda::AV_CUDA_USE_PRIMARY_CONTEXT,
+                    AV_CUDA_USE_PRIMARY_CONTEXT,
                 ) >= 0
                 {
                     let pool = FramePool::new(
@@ -1228,6 +1419,7 @@ impl Encoder {
                     (*ctx).hw_device_ctx = device;
                     (*ctx).hw_frames_ctx = ff::ffi::av_buffer_ref(pool.0);
                     ensure!(!(*ctx).hw_frames_ctx.is_null(), "cannot ref CUDA frame pool");
+                    #[cfg(unix)]
                     if std::env::var("IROH_VIEW_GPU_CONVERT").as_deref() != Ok("0") {
                         match CudaGlConverter::new(
                             device,
@@ -1249,6 +1441,10 @@ impl Encoder {
                             }
                         }
                     } else {
+                        cuda_pool = Some(pool);
+                    }
+                    #[cfg(windows)]
+                    {
                         cuda_pool = Some(pool);
                     }
                 } else {
@@ -1283,6 +1479,8 @@ impl Encoder {
         }
         if let Some(qp) = qp
             && !is_qsv_encoder(name)
+            && !is_amf_encoder(name)
+            && !is_mf_encoder(name)
         {
             options.set("qp", &qp.to_string());
         }
@@ -1468,7 +1666,7 @@ impl Encoder {
                         }
                     }
                 }
-                Err(ff::Error::Other { errno }) if errno == libc::EAGAIN => break,
+                Err(ref e) if is_eagain(e) => break,
                 Err(e) => {
                     self.capture_leases.clear();
                     return Err(e.into());
@@ -1514,6 +1712,9 @@ unsafe extern "C" fn decode_format(
                 ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI => {
                     Some(ff::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI)
                 }
+                ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA => {
+                    Some(ff::ffi::AVPixelFormat::AV_PIX_FMT_D3D11)
+                }
                 _ => None,
             }
         } else {
@@ -1547,12 +1748,15 @@ fn static_decoder_name(codec: VideoCodec, format: Pixel) -> &'static str {
     match (codec, format) {
         (VideoCodec::H264, Pixel::VAAPI) => "H264 VAAPI",
         (VideoCodec::H264, Pixel::CUDA) => "H264 CUDA",
+        (VideoCodec::H264, Pixel::D3D11) => "H264 D3D11VA",
         (VideoCodec::H264, _) => "H264 software",
         (VideoCodec::Hevc, Pixel::VAAPI) => "HEVC VAAPI",
         (VideoCodec::Hevc, Pixel::CUDA) => "HEVC CUDA",
+        (VideoCodec::Hevc, Pixel::D3D11) => "HEVC D3D11VA",
         (VideoCodec::Hevc, _) => "HEVC software",
         (VideoCodec::Av1, Pixel::VAAPI) => "AV1 VAAPI",
         (VideoCodec::Av1, Pixel::CUDA) => "AV1 CUDA",
+        (VideoCodec::Av1, Pixel::D3D11) => "AV1 D3D11VA",
         (VideoCodec::Av1, _) => "AV1 software",
     }
 }
@@ -1593,7 +1797,7 @@ impl Decoder {
                     ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
                     ptr::null(),
                     ptr::null_mut(),
-                    cuda::AV_CUDA_USE_PRIMARY_CONTEXT,
+                    AV_CUDA_USE_PRIMARY_CONTEXT,
                 ) >= 0
                 {
                     (*ctx).hw_device_ctx = device;
@@ -1606,6 +1810,28 @@ impl Decoder {
                 }
             };
 
+            #[cfg(windows)]
+            let try_d3d11va = |ctx: *mut ff::ffi::AVCodecContext| -> bool {
+                let mut device = ptr::null_mut();
+                if ff::ffi::av_hwdevice_ctx_create(
+                    &mut device,
+                    ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                ) >= 0
+                {
+                    (*ctx).hw_device_ctx = device;
+                    (*ctx).get_format = Some(decode_format);
+                    (*ctx).extra_hw_frames = 5;
+                    (*ctx).thread_count = 1;
+                    true
+                } else {
+                    false
+                }
+            };
+
+            #[cfg(unix)]
             let try_vaapi = |ctx: *mut ff::ffi::AVCodecContext| -> bool {
                 let devices = vaapi::discover_devices();
                 let discovered = !devices.is_empty();
@@ -1620,9 +1846,6 @@ impl Decoder {
                 for path in paths {
                     let c_path = path.as_deref().and_then(|s| CString::new(s).ok());
                     let _xext = if c_path.is_none() {
-                        // FFmpeg's NULL-device VAAPI probe falls back to XOpenDisplay(NULL) +
-                        // libva-x11 + XCloseDisplay; ensure XInitThreads() has completed and
-                        // serialize against libXext/libXi extension teardown.
                         let _ = crate::x11::init();
                         Some(crate::x11::lock_xext())
                     } else {
@@ -1647,12 +1870,24 @@ impl Decoder {
                 false
             };
 
+            #[cfg(unix)]
             match preference {
                 DecodePreference::Cuda => {
                     hw_attached = try_cuda(ctx) || try_vaapi(ctx);
                 }
-                DecodePreference::Vaapi | DecodePreference::Auto => {
+                DecodePreference::Vaapi | DecodePreference::D3d11va | DecodePreference::Auto => {
                     hw_attached = try_vaapi(ctx) || try_cuda(ctx);
+                }
+                DecodePreference::Software => (),
+            }
+
+            #[cfg(windows)]
+            match preference {
+                DecodePreference::Cuda => {
+                    hw_attached = try_cuda(ctx) || try_d3d11va(ctx);
+                }
+                DecodePreference::D3d11va | DecodePreference::Vaapi | DecodePreference::Auto => {
+                    hw_attached = try_d3d11va(ctx) || try_cuda(ctx);
                 }
                 DecodePreference::Software => (),
             }
@@ -1719,7 +1954,7 @@ impl Decoder {
                     );
                     latest = Some(frame);
                 }
-                Err(ff::Error::Other { errno }) if errno == libc::EAGAIN => break,
+                Err(ref e) if is_eagain(e) => break,
                 Err(e) => return Err(e.into()),
             }
         }
@@ -1729,7 +1964,10 @@ impl Decoder {
     #[cfg(test)]
     pub fn rgba(&mut self, input: &frame::Video) -> Result<frame::Video> {
         let mut downloaded = frame::Video::empty();
-        let input = if matches!(input.format(), Pixel::VAAPI | Pixel::CUDA) {
+        let input = if matches!(
+            input.format(),
+            Pixel::VAAPI | Pixel::CUDA | Pixel::D3D11 | Pixel::DXVA2_VLD
+        ) {
             unsafe {
                 av_result(ff::ffi::av_hwframe_transfer_data(
                     downloaded.as_mut_ptr(),
@@ -1788,6 +2026,7 @@ impl Decoder {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn vaapi_rate_control_policy_matches_intel_and_amd_capabilities() {
         // Intel with HuC (LP supports VBR + CBR): prefers LP + VBR first, then LP + CBR.
@@ -1873,15 +2112,23 @@ mod tests {
             DecodePreference::from_renderer("Quadro T1000 with Max-Q Design"),
             DecodePreference::Cuda
         );
+        #[cfg(target_os = "windows")]
+        let expected_non_nv = DecodePreference::D3d11va;
+        #[cfg(not(target_os = "windows"))]
+        let expected_non_nv = DecodePreference::Vaapi;
         assert_eq!(
             DecodePreference::from_renderer("Mesa Intel(R) UHD Graphics (CML GT2)"),
-            DecodePreference::Vaapi
+            expected_non_nv
         );
         assert_eq!(
             DecodePreference::from_renderer("AMD Radeon Graphics (radeonsi, renoir)"),
-            DecodePreference::Vaapi
+            expected_non_nv
         );
         assert_eq!(VideoCodec::from_encoder_name("hevc_nvenc"), VideoCodec::Hevc);
+        assert_eq!(VideoCodec::from_encoder_name("hevc_amf"), VideoCodec::Hevc);
+        assert_eq!(VideoCodec::from_encoder_name("hevc_mf"), VideoCodec::Hevc);
+        assert_eq!(VideoCodec::from_encoder_name("h264_mf"), VideoCodec::H264);
+        assert_eq!(VideoCodec::from_encoder_name("av1_amf"), VideoCodec::Av1);
         assert_eq!(VideoCodec::from_encoder_name("hevc_vaapi"), VideoCodec::Hevc);
         assert_eq!(VideoCodec::from_encoder_name("h264_vaapi"), VideoCodec::H264);
         assert_eq!(VideoCodec::from_encoder_name("av1_vaapi"), VideoCodec::Av1);
@@ -1889,6 +2136,7 @@ mod tests {
         assert_eq!(VideoCodec::from_encoder_name("av1"), VideoCodec::Av1);
     }
 
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires NVIDIA NVENC/NVDEC GPU"]
     fn nvenc_10bit_p010_and_yuv444_round_trip() {
@@ -1953,6 +2201,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires AMD/Intel VAAPI 10-bit HEVC GPU"]
     fn vaapi_10bit_p010_round_trip() {

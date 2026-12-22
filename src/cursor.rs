@@ -1,12 +1,18 @@
 use crate::protocol::Source;
+#[cfg(unix)]
 use anyhow::{Context, Result, ensure};
+#[cfg(windows)]
+use anyhow::Result;
+#[cfg(unix)]
 use std::{
     ffi::{c_char, c_int, c_short, c_ulong, c_ushort, c_void},
     ptr,
     sync::OnceLock,
 };
+#[cfg(unix)]
 use x11_dl::xlib;
 
+#[cfg(unix)]
 #[repr(C)]
 struct XFixesCursorImage {
     x: c_short,
@@ -21,13 +27,18 @@ struct XFixesCursorImage {
     name: *const c_char,
 }
 
+#[cfg(unix)]
 type FnXFixesQueryExtension =
     unsafe extern "C" fn(*mut xlib::Display, *mut c_int, *mut c_int) -> c_int;
+#[cfg(unix)]
 type FnXFixesGetCursorImage = unsafe extern "C" fn(*mut xlib::Display) -> *mut XFixesCursorImage;
+#[cfg(unix)]
 type FnXFixesSelectCursorInput = unsafe extern "C" fn(*mut xlib::Display, c_ulong, c_ulong);
 
+#[cfg(unix)]
 const XFIXES_DISPLAY_CURSOR_NOTIFY_MASK: c_ulong = 1;
 
+#[cfg(unix)]
 struct XFixesApi {
     _lib: *mut c_void,
     query_extension: FnXFixesQueryExtension,
@@ -35,11 +46,15 @@ struct XFixesApi {
     select_cursor_input: Option<FnXFixesSelectCursorInput>,
 }
 
+#[cfg(unix)]
 unsafe impl Send for XFixesApi {}
+#[cfg(unix)]
 unsafe impl Sync for XFixesApi {}
 
+#[cfg(unix)]
 static XFIXES: OnceLock<Result<XFixesApi, String>> = OnceLock::new();
 
+#[cfg(unix)]
 fn api() -> Result<&'static XFixesApi> {
     let res = XFIXES.get_or_init(|| unsafe {
         let lib = libc::dlopen(
@@ -74,7 +89,7 @@ fn api() -> Result<&'static XFixesApi> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 pub fn is_available() -> bool {
     api().is_ok()
 }
@@ -145,6 +160,7 @@ pub struct CursorPoll {
 
 /// Polls the X11 hardware cursor via XFixes (`XFixesGetCursorImage`), emitting shape updates only
 /// when the cursor serial changes and position updates only when the pointer moves.
+#[cfg(unix)]
 pub struct CursorTracker {
     x: xlib::Xlib,
     display: *mut xlib::Display,
@@ -152,8 +168,10 @@ pub struct CursorTracker {
     last_pos: Option<(i32, i32, bool)>,
 }
 
+#[cfg(unix)]
 unsafe impl Send for CursorTracker {}
 
+#[cfg(unix)]
 impl CursorTracker {
     pub fn open() -> Result<Self> {
         Self::open_named(None)
@@ -268,6 +286,7 @@ impl CursorTracker {
     }
 }
 
+#[cfg(unix)]
 impl Drop for CursorTracker {
     fn drop(&mut self) {
         let _xext = crate::x11::lock_xext();
@@ -279,6 +298,7 @@ impl Drop for CursorTracker {
 
 /// Convert XFixes premultiplied ARGB (`unsigned long` per pixel) into packed premultiplied RGBA
 /// bytes, downsampling cleanly if the cursor exceeds 128x128 so control messages stay compact.
+#[cfg(unix)]
 unsafe fn convert_xfixes_pixels(img: &XFixesCursorImage) -> CursorShapeData {
     let src_w = img.width as usize;
     let src_h = img.height as usize;
@@ -308,8 +328,264 @@ unsafe fn convert_xfixes_pixels(img: &XFixesCursorImage) -> CursorShapeData {
     }
 }
 
+#[cfg(windows)]
+pub struct CursorTracker {
+    last_handle: usize,
+    last_visible: bool,
+    last_pos: Option<(i32, i32, bool)>,
+}
+
+#[cfg(windows)]
+unsafe impl Send for CursorTracker {}
+
+#[cfg(windows)]
+impl CursorTracker {
+    pub fn open() -> Result<Self> {
+        Ok(Self {
+            last_handle: 0,
+            last_visible: false,
+            last_pos: None,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.last_handle = 0;
+        self.last_visible = false;
+        self.last_pos = None;
+    }
+
+    pub fn poll(&mut self, sources: &[Source]) -> Result<CursorPoll> {
+        use windows::Win32::{
+            Graphics::Gdi::{
+                BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS,
+                DeleteDC, DeleteObject, GetDIBits, GetObjectW, HGDIOBJ,
+            },
+            UI::WindowsAndMessaging::{
+                CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HCURSOR, ICONINFO,
+            },
+        };
+
+        unsafe {
+            let mut ci: CURSORINFO = std::mem::zeroed();
+            ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+            if GetCursorInfo(&mut ci).is_err() {
+                return Ok(CursorPoll::default());
+            }
+            let cx = ci.ptScreenPos.x;
+            let cy = ci.ptScreenPos.y;
+            let showing = (ci.flags.0 & CURSOR_SHOWING.0) != 0;
+            let in_source = !sources.is_empty()
+                && sources.iter().any(|s| {
+                    cx >= s.x
+                        && cy >= s.y
+                        && cx < s.x + s.width as i32
+                        && cy < s.y + s.height as i32
+                });
+            let visible = showing && in_source;
+            let handle_id = ci.hCursor.0 as usize;
+
+            let shape = if !showing {
+                if self.last_visible || self.last_handle != 0 {
+                    self.last_visible = false;
+                    self.last_handle = 0;
+                    Some(CursorShapeData::hidden())
+                } else {
+                    None
+                }
+            } else if handle_id != self.last_handle || !self.last_visible {
+                self.last_handle = handle_id;
+                self.last_visible = true;
+                extract_hcursor_shape(ci.hCursor).or_else(|| Some(CursorShapeData::hidden()))
+            } else {
+                None
+            };
+
+            let next_pos = (cx, cy, visible);
+            let pos = if self.last_pos != Some(next_pos) || shape.is_some() {
+                self.last_pos = Some(next_pos);
+                Some(next_pos)
+            } else {
+                None
+            };
+
+            // Helper inside poll scope to keep Win32 imports local.
+            unsafe fn extract_hcursor_shape(hcursor: HCURSOR) -> Option<CursorShapeData> {
+                if hcursor.is_invalid() {
+                    return None;
+                }
+                let mut info: ICONINFO = unsafe { std::mem::zeroed() };
+                if unsafe { GetIconInfo(hcursor.into(), &mut info) }.is_err() {
+                    return None;
+                }
+                struct IconGuard(ICONINFO);
+                impl Drop for IconGuard {
+                    fn drop(&mut self) {
+                        unsafe {
+                            if !self.0.hbmColor.is_invalid() {
+                                let _ = DeleteObject(HGDIOBJ(self.0.hbmColor.0));
+                            }
+                            if !self.0.hbmMask.is_invalid() {
+                                let _ = DeleteObject(HGDIOBJ(self.0.hbmMask.0));
+                            }
+                        }
+                    }
+                }
+                let _guard = IconGuard(info);
+                let xhot = info.xHotspot as i32;
+                let yhot = info.yHotspot as i32;
+
+                let hdc = unsafe { CreateCompatibleDC(None) };
+                if hdc.is_invalid() {
+                    return None;
+                }
+                struct DcGuard(windows::Win32::Graphics::Gdi::HDC);
+                impl Drop for DcGuard {
+                    fn drop(&mut self) {
+                        unsafe {
+                            let _ = DeleteDC(self.0);
+                        }
+                    }
+                }
+                let _dc_guard = DcGuard(hdc);
+
+                if !info.hbmColor.is_invalid() {
+                    let mut bm: BITMAP = unsafe { std::mem::zeroed() };
+                    if unsafe {
+                        GetObjectW(
+                            HGDIOBJ(info.hbmColor.0),
+                            std::mem::size_of::<BITMAP>() as i32,
+                            Some((&mut bm as *mut BITMAP).cast()),
+                        )
+                    } == 0
+                    {
+                        return None;
+                    }
+                    let w = bm.bmWidth.max(0) as usize;
+                    let h = bm.bmHeight.abs() as usize;
+                    if w == 0 || h == 0 {
+                        return None;
+                    }
+                    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+                    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                    bmi.bmiHeader.biWidth = w as i32;
+                    bmi.bmiHeader.biHeight = -(h as i32); // top-down
+                    bmi.bmiHeader.biPlanes = 1;
+                    bmi.bmiHeader.biBitCount = 32;
+                    bmi.bmiHeader.biCompression = BI_RGB.0;
+                    let mut color_buf = vec![0u8; w * h * 4];
+                    if unsafe {
+                        GetDIBits(
+                            hdc,
+                            info.hbmColor,
+                            0,
+                            h as u32,
+                            Some(color_buf.as_mut_ptr().cast()),
+                            &mut bmi,
+                            DIB_RGB_COLORS,
+                        )
+                    } == 0
+                    {
+                        return None;
+                    }
+                    let has_alpha = color_buf.chunks_exact(4).any(|p| p[3] != 0);
+                    let mut mask_buf = vec![0u8; w * h * 4];
+                    let have_mask = !has_alpha
+                        && !info.hbmMask.is_invalid()
+                        && unsafe {
+                            GetDIBits(
+                                hdc,
+                                info.hbmMask,
+                                0,
+                                h as u32,
+                                Some(mask_buf.as_mut_ptr().cast()),
+                                &mut bmi,
+                                DIB_RGB_COLORS,
+                            )
+                        } != 0;
+
+                    return Some(CursorShapeData::from_pixels(w, h, xhot, yhot, |x, y| {
+                        let idx = (y * w + x) * 4;
+                        let b = color_buf[idx];
+                        let g = color_buf[idx + 1];
+                        let r = color_buf[idx + 2];
+                        let a = if has_alpha {
+                            color_buf[idx + 3]
+                        } else if have_mask && mask_buf[idx] != 0 {
+                            0
+                        } else {
+                            255
+                        };
+                        // Premultiply for protocol CursorShapeData (non-premultiplied alpha in GDI).
+                        let pr = ((u16::from(r) * u16::from(a) + 127) / 255) as u8;
+                        let pg = ((u16::from(g) * u16::from(a) + 127) / 255) as u8;
+                        let pb = ((u16::from(b) * u16::from(a) + 127) / 255) as u8;
+                        [pr, pg, pb, a]
+                    }));
+                }
+
+                // Monochrome cursor (AND mask on top half, XOR mask on bottom half of hbmMask).
+                if !info.hbmMask.is_invalid() {
+                    let mut bm: BITMAP = unsafe { std::mem::zeroed() };
+                    if unsafe {
+                        GetObjectW(
+                            HGDIOBJ(info.hbmMask.0),
+                            std::mem::size_of::<BITMAP>() as i32,
+                            Some((&mut bm as *mut BITMAP).cast()),
+                        )
+                    } == 0
+                    {
+                        return None;
+                    }
+                    let w = bm.bmWidth.max(0) as usize;
+                    let total_h = bm.bmHeight.abs() as usize;
+                    let h = total_h / 2;
+                    if w == 0 || h == 0 {
+                        return None;
+                    }
+                    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+                    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                    bmi.bmiHeader.biWidth = w as i32;
+                    bmi.bmiHeader.biHeight = -(total_h as i32);
+                    bmi.bmiHeader.biPlanes = 1;
+                    bmi.bmiHeader.biBitCount = 32;
+                    bmi.bmiHeader.biCompression = BI_RGB.0;
+                    let mut buf = vec![0u8; w * total_h * 4];
+                    if unsafe {
+                        GetDIBits(
+                            hdc,
+                            info.hbmMask,
+                            0,
+                            total_h as u32,
+                            Some(buf.as_mut_ptr().cast()),
+                            &mut bmi,
+                            DIB_RGB_COLORS,
+                        )
+                    } == 0
+                    {
+                        return None;
+                    }
+                    return Some(CursorShapeData::from_pixels(w, h, xhot, yhot, |x, y| {
+                        let and_bit = buf[(y * w + x) * 4] != 0;
+                        let xor_bit = buf[((y + h) * w + x) * 4] != 0;
+                        match (and_bit, xor_bit) {
+                            (false, false) => [0, 0, 0, 255],       // opaque black
+                            (false, true) => [255, 255, 255, 255],  // opaque white
+                            (true, false) => [0, 0, 0, 0],          // transparent
+                            (true, true) => [255, 255, 255, 255],   // inverted -> white fallback
+                        }
+                    }));
+                }
+                None
+            }
+
+            Ok(CursorPoll { shape, pos })
+        }
+    }
+}
+
 /// Convert premultiplied RGBA bytes (from `ServerMessage::CursorShape`) into host-endian
 /// premultiplied ARGB32 pixels expected by `XcursorImage.pixels`.
+#[cfg(unix)]
 pub fn rgba_to_xcursor_argb(rgba: &[u8]) -> Vec<u32> {
     rgba.chunks_exact(4)
         .map(|p| {
@@ -321,7 +597,7 @@ pub fn rgba_to_xcursor_argb(rgba: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 mod tests {
     use super::*;
 

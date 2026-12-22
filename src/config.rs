@@ -506,21 +506,43 @@ impl Config {
     }
 }
 
-/// Default config path following the XDG Base Directory Specification:
-/// `$XDG_CONFIG_HOME/iroh-view/config.toml` or `$HOME/.config/iroh-view/config.toml`.
+/// Default config path:
+/// - `$XDG_CONFIG_HOME/iroh-view/config.toml` if `XDG_CONFIG_HOME` is set
+/// - On Windows: `%APPDATA%\iroh-view\config.toml`, falling back to `%USERPROFILE%\.config\iroh-view\config.toml`
+/// - On Unix: `$HOME/.config/iroh-view/config.toml`
 pub fn default_path() -> Result<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
         return Ok(PathBuf::from(xdg).join("iroh-view").join("config.toml"));
     }
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .context("neither XDG_CONFIG_HOME nor HOME is set; pass --config <PATH>")?;
-    Ok(PathBuf::from(home)
-        .join(".config")
-        .join("iroh-view")
-        .join("config.toml"))
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA")
+            && !appdata.is_empty()
+        {
+            return Ok(PathBuf::from(appdata).join("iroh-view").join("config.toml"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            && !profile.is_empty()
+        {
+            return Ok(PathBuf::from(profile)
+                .join(".config")
+                .join("iroh-view")
+                .join("config.toml"));
+        }
+        anyhow::bail!("neither XDG_CONFIG_HOME, APPDATA, nor USERPROFILE is set; pass --config <PATH>");
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .context("neither XDG_CONFIG_HOME nor HOME is set; pass --config <PATH>")?;
+        Ok(PathBuf::from(home)
+            .join(".config")
+            .join("iroh-view")
+            .join("config.toml"))
+    }
 }
 
 fn env_is_truthy(name: &str) -> bool {

@@ -1,0 +1,5 @@
+# On Windows GNU (MSYS2 / MinGW-w64), upstream iroh-1.6.0 declares `crate-type = ["lib", "cdylib"]`.
+# Without `--exclude-all-symbols`, GNU ld and ld.lld auto-export every internal Rust symbol into
+# `iroh.dll`, exceeding the PE/COFF 65,535 export-ordinal limit.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--exclude-all-symbols"]

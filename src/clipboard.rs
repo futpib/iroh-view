@@ -22,26 +22,14 @@
 //! logged.
 
 use crate::protocol::{ClientMessage, ClipboardText, MAX_CLIPBOARD_BYTES};
-use anyhow::{Context, Result, bail, ensure};
-use std::{
-    collections::{HashMap, VecDeque},
-    ffi::{CString, c_int, c_uchar, c_ulong, c_void},
-    io::{Read, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::net::UnixStream,
-    },
-    path::PathBuf,
-    ptr,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
-    },
-    thread,
-    time::{Duration, Instant},
-};
-use x11_dl::xlib;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+pub use crate::win32_clipboard::ClipboardWorker;
+#[cfg(unix)]
+pub use unix_clipboard::ClipboardWorker;
 
 /// Supported MIME types for UTF-8 plain text (in preference order).
 const TEXT_MIME_PREFERENCE: &[&str] = &[
@@ -376,6 +364,25 @@ pub fn select_text_mime(offered: &[String]) -> Option<&'static str> {
     None
 }
 
+#[cfg(unix)]
+mod unix_clipboard {
+    use super::*;
+    use anyhow::{Context, Result, bail, ensure};
+    use std::{
+        collections::{HashMap, VecDeque},
+        ffi::{CString, c_int, c_uchar, c_ulong, c_void},
+        io::{Read, Write},
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+            unix::net::UnixStream,
+        },
+        path::PathBuf,
+        ptr,
+        sync::{Arc, OnceLock, mpsc},
+        thread,
+    };
+    use x11_dl::xlib;
+
 // ============================================================================
 // Worker thread interface (shared by host and viewer)
 // ============================================================================
@@ -437,7 +444,7 @@ impl ClipboardWorker {
         Self::spawn_with_x11_display(prefer_wayland, initial_watch_local, None, on_change)
     }
 
-    fn spawn_with_x11_display<F>(
+    pub(super) fn spawn_with_x11_display<F>(
         prefer_wayland: bool,
         initial_watch_local: bool,
         x11_display: Option<String>,
@@ -1998,6 +2005,7 @@ fn write_fd_async(fd: OwnedFd, data: Vec<u8>) {
             let _ = file.write_all(&data);
         });
 }
+} // mod unix_clipboard
 
 // ============================================================================
 // Unit & Live Xvfb Tests
@@ -2176,8 +2184,10 @@ mod tests {
         assert_eq!(next.as_str(), "fresh-guest-copy");
     }
 
+    #[cfg(unix)]
     #[test]
     fn live_xvfb_x11_clipboard_respects_watch_flag_and_syncs_utf8_text() {
+        use std::{os::fd::FromRawFd, sync::mpsc, thread};
         use std::io::{BufRead, BufReader};
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};

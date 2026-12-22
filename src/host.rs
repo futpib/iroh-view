@@ -1,16 +1,21 @@
+#[cfg(unix)]
+use crate::x11;
 use crate::{
     audio,
+    capture_types::{CaptureMode, CapturedFrame, DamagePoll},
     codec::{EncodeOptions, EncodeQuality, Encoder, PreparedFrame, Preparer},
     connection,
     protocol::*,
-    x11,
 };
 use anyhow::{Context, Result, ensure};
 use iroh::{EndpointId, endpoint::Connection};
+#[cfg(unix)]
 use std::{
-    collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
     os::{fd::AsRawFd, unix::fs::PermissionsExt},
+};
+use std::{
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -18,10 +23,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{
-    net::UnixListener,
-    sync::{Semaphore, mpsc},
-};
+#[cfg(unix)]
+use tokio::net::UnixListener;
+use tokio::sync::{Semaphore, mpsc};
 
 const IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(900);
 /// Post-scene-change refinement burst target (~0.5 s at live FPS, clamped to 12..=30 frames)
@@ -113,14 +117,27 @@ struct PeerGrant {
     capabilities: Vec<String>,
 }
 type Grants = Arc<Mutex<HashMap<EndpointId, PeerGrant>>>;
+#[cfg(unix)]
 struct Published {
     socket: PathBuf,
     info: PathBuf,
     _lock: File,
 }
+#[cfg(unix)]
 impl Drop for Published {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_file(&self.info);
+    }
+}
+#[cfg(windows)]
+struct Published {
+    info: PathBuf,
+    _lock: crate::win32_desktop::SessionLock,
+}
+#[cfg(windows)]
+impl Drop for Published {
+    fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.info);
     }
 }
@@ -203,41 +220,82 @@ impl Drop for ReaderGuard {
 }
 
 enum HostSession {
+    #[cfg(unix)]
     X11(x11::Display),
+    #[cfg(unix)]
     Wayland(crate::wayland::WaylandDisplay),
+    #[cfg(windows)]
+    Windows(crate::win32_host::Win32Display),
 }
 
 impl HostSession {
     fn open() -> Result<Self> {
-        if crate::desktop::is_wayland_host() {
-            Ok(Self::Wayland(crate::wayland::WaylandDisplay::open()?))
-        } else {
-            Ok(Self::X11(x11::Display::open()?))
+        #[cfg(unix)]
+        {
+            if crate::desktop::is_wayland_host() {
+                Ok(Self::Wayland(crate::wayland::WaylandDisplay::open()?))
+            } else {
+                Ok(Self::X11(x11::Display::open()?))
+            }
+        }
+        #[cfg(windows)]
+        {
+            Ok(Self::Windows(crate::win32_host::Win32Display::open()?))
         }
     }
 
     fn name(&self) -> String {
         match self {
+            #[cfg(unix)]
             Self::X11(d) => d.name(),
+            #[cfg(unix)]
             Self::Wayland(d) => d.name(),
+            #[cfg(windows)]
+            Self::Windows(d) => d.name(),
         }
     }
 
     fn root(&self) -> u64 {
         match self {
+            #[cfg(unix)]
             Self::X11(d) => d.root(),
+            #[cfg(unix)]
             Self::Wayland(_) => 0,
+            #[cfg(windows)]
+            Self::Windows(d) => d.root(),
         }
     }
 
     fn is_wayland(&self) -> bool {
-        matches!(self, Self::Wayland(_))
+        #[cfg(unix)]
+        {
+            matches!(self, Self::Wayland(_))
+        }
+        #[cfg(windows)]
+        {
+            false
+        }
+    }
+
+    fn display_kind_label(&self) -> &'static str {
+        match self {
+            #[cfg(unix)]
+            Self::X11(_) => "X11 display",
+            #[cfg(unix)]
+            Self::Wayland(_) => "Wayland display",
+            #[cfg(windows)]
+            Self::Windows(_) => "Windows desktop",
+        }
     }
 
     fn sources(&self) -> Result<Vec<Source>> {
         match self {
+            #[cfg(unix)]
             Self::X11(d) => d.sources(),
+            #[cfg(unix)]
             Self::Wayland(d) => d.sources(),
+            #[cfg(windows)]
+            Self::Windows(d) => d.sources(),
         }
     }
 
@@ -246,58 +304,91 @@ impl HostSession {
         selection: &Selection,
     ) -> Result<(Vec<Source>, Vec<Source>, StreamStatus)> {
         match self {
+            #[cfg(unix)]
             Self::X11(d) => d.resolve_selection(selection),
+            #[cfg(unix)]
             Self::Wayland(d) => d.resolve_selection(selection),
+            #[cfg(windows)]
+            Self::Windows(d) => d.resolve_selection(selection),
         }
     }
 
     fn is_screen_locked(&self) -> bool {
         match self {
+            #[cfg(unix)]
             Self::X11(d) => d.is_screen_locked(),
+            #[cfg(unix)]
             Self::Wayland(d) => d.is_screen_locked(),
+            #[cfg(windows)]
+            Self::Windows(d) => d.is_screen_locked(),
         }
     }
 
     fn wake_display(&self) -> Result<()> {
         match self {
+            #[cfg(unix)]
             Self::X11(d) => d.wake_display(),
+            #[cfg(unix)]
             Self::Wayland(d) => d.wake_display(),
+            #[cfg(windows)]
+            Self::Windows(d) => d.wake_display(),
         }
     }
 
     fn restore_window(&self, id: u64, maximize: bool) -> Result<()> {
         match self {
+            #[cfg(unix)]
             Self::X11(d) => d.restore_window(id, maximize),
+            #[cfg(unix)]
             Self::Wayland(d) => d.restore_window(id, maximize),
+            #[cfg(windows)]
+            Self::Windows(d) => d.restore_window(id, maximize),
         }
     }
 
     fn restore_app(&self, app: &str, maximize: bool) -> Result<usize> {
         match self {
+            #[cfg(unix)]
             Self::X11(d) => d.restore_app(app, maximize),
+            #[cfg(unix)]
             Self::Wayland(d) => d.restore_app(app, maximize),
+            #[cfg(windows)]
+            Self::Windows(d) => d.restore_app(app, maximize),
         }
     }
 }
 
 enum HostInputSink {
+    #[cfg(unix)]
     X11(x11::InputSink),
+    #[cfg(unix)]
     Wayland(crate::wayland::WaylandInputSink),
+    #[cfg(windows)]
+    Windows(crate::win32_host::Win32InputSink),
 }
 
 impl HostInputSink {
     fn open(isolated: bool, prefer_uinput: bool) -> Result<Self> {
-        if crate::desktop::is_wayland_host() {
-            Ok(Self::Wayland(crate::wayland::WaylandInputSink::open()?))
-        } else {
-            Ok(Self::X11(x11::InputSink::new_with_options(
-                isolated,
-                prefer_uinput,
-            )?))
+        #[cfg(unix)]
+        {
+            if crate::desktop::is_wayland_host() {
+                Ok(Self::Wayland(crate::wayland::WaylandInputSink::open()?))
+            } else {
+                Ok(Self::X11(x11::InputSink::new_with_options(
+                    isolated,
+                    prefer_uinput,
+                )?))
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = (isolated, prefer_uinput);
+            Ok(Self::Windows(crate::win32_host::Win32InputSink::open()?))
         }
     }
 
     fn on_sources_changed(&mut self) {
+        #[cfg(unix)]
         if let Self::Wayland(w) = self {
             w.refresh_coordinates();
         }
@@ -305,19 +396,68 @@ impl HostInputSink {
 
     fn set_stream_status(&mut self, status: &StreamStatus) {
         match self {
+            #[cfg(unix)]
             Self::X11(x) => x.set_stream_status(status),
+            #[cfg(unix)]
             Self::Wayland(w) => w.set_stream_status(status),
+            #[cfg(windows)]
+            Self::Windows(w) => w.set_stream_status(status),
         }
     }
 
     fn apply(&mut self, input: &Input, sources: &[Source]) {
         match self {
+            #[cfg(unix)]
             Self::X11(x) => x.apply(input, sources),
+            #[cfg(unix)]
             Self::Wayland(w) => w.apply(input, sources),
+            #[cfg(windows)]
+            Self::Windows(w) => w.apply(input, sources),
         }
     }
 }
 
+#[cfg(unix)]
+async fn shutdown_signal() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = async {
+            if let Some(ref mut s) = term {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+    }
+}
+
+#[cfg(windows)]
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(unix)]
+async fn oneshot_shutdown_signal() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = async {
+            if let Some(ref mut s) = term { s.recv().await; } else { std::future::pending::<()>().await; }
+        } => {}
+        _ = async {
+            if let Some(ref mut s) = hup { s.recv().await; } else { std::future::pending::<()>().await; }
+        } => {}
+    }
+}
+
+#[cfg(windows)]
+async fn oneshot_shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(unix)]
 pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
     let display = HostSession::open()?;
     let name = session.unwrap_or(connection::session_name()?);
@@ -353,11 +493,7 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
         _lock: lock,
     };
     let display_name = display.name();
-    let display_kind = if display.is_wayland() {
-        "Wayland display"
-    } else {
-        "X11 display"
-    };
+    let display_kind = display.display_kind_label();
     drop(display);
     let endpoint = connection::endpoint(no_relay).await?;
     if !no_relay {
@@ -370,11 +506,11 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
         endpoint.id()
     );
     eprintln!("Host ready: waiting for an authenticated viewer; video has not started.");
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            _ = terminate.recv() => break,
+            _ = &mut shutdown => break,
             accept = listener.accept() => {
                 let (mut socket, _) = accept?;
                 if socket.peer_cred()?.uid() != unsafe { libc::geteuid() } { continue; }
@@ -419,6 +555,107 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let display = HostSession::open()?;
+    let name = session.unwrap_or(connection::session_name()?);
+    connection::validate_session(&name)?;
+    let dir = connection::runtime_dir()?;
+    let lock = crate::win32_desktop::SessionLock::acquire(&name)?;
+    let pipe = crate::win32_desktop::pipe_name(&name)?;
+    let create_pipe = |first: bool| -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+        let sd = crate::win32_desktop::UserSecurityDescriptor::current_user_only()?;
+        let mut sa = sd.security_attributes();
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(first)
+            .reject_remote_clients(true);
+        let server = unsafe {
+            opts.create_with_security_attributes_raw(
+                &pipe,
+                (&mut sa as *mut windows::Win32::Security::SECURITY_ATTRIBUTES).cast(),
+            )
+        }
+        .with_context(|| format!("failed to create named pipe {pipe}"))?;
+        Ok(server)
+    };
+    let mut server = create_pipe(true)?;
+    let info = dir.join(format!("{name}.json"));
+    std::fs::write(
+        &info,
+        serde_json::to_vec(&connection::SessionInfo {
+            name: name.clone(),
+            display: display.name(),
+            root: display.root(),
+        })?,
+    )?;
+    let _published = Published { info, _lock: lock };
+    let display_name = display.name();
+    let display_kind = display.display_kind_label();
+    drop(display);
+    let endpoint = connection::endpoint(no_relay).await?;
+    if !no_relay {
+        let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.online()).await;
+    }
+    let grants: Grants = Arc::default();
+    let limit = Arc::new(Semaphore::new(8));
+    eprintln!(
+        "Publishing session {name}; {display_kind} {display_name}; version {APP_VERSION}; endpoint {}",
+        endpoint.id()
+    );
+    eprintln!("Host ready: waiting for an authenticated viewer; video has not started.");
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            connected = server.connect() => {
+                connected?;
+                let mut client_pipe = server;
+                server = create_pipe(false)?;
+                let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
+                let grants = grants.clone(); let endpoint = endpoint.clone(); let name = name.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let result: Result<()> = async {
+                        let request: BootstrapRequest = tokio::time::timeout(Duration::from_secs(5), read_message(&mut client_pipe)).await??;
+                        {
+                            let mut grants = grants.lock().unwrap();
+                            grants.retain(|_, g| g.issued.elapsed() < Duration::from_secs(30));
+                            ensure!(grants.len() < 64, "too many pending authorizations");
+                            grants.insert(request.client, PeerGrant {
+                                issued: Instant::now(),
+                                app_version: request.app_version,
+                                capabilities: request.capabilities,
+                            });
+                        }
+                        write_message(&mut client_pipe, &BootstrapReply::new(endpoint.addr(), name)).await
+                    }.await;
+                    if let Err(e) = result { eprintln!("bootstrap: {e:#}"); }
+                });
+            }
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break };
+                let Ok(permit) = limit.clone().try_acquire_owned() else { incoming.refuse(); continue };
+                let grants = grants.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let result: Result<()> = async {
+                        let conn = tokio::time::timeout(Duration::from_secs(10), incoming).await??;
+                        let grant = grants.lock().unwrap().remove(&conn.remote_id()).filter(|g| g.issued.elapsed() < Duration::from_secs(30));
+                        let Some(grant) = grant else { conn.close(1u32.into(), b"SSH or local bootstrap required"); return Ok(()); };
+                        serve(conn, grant.app_version, grant.capabilities).await
+                    }.await;
+                    if let Err(e) = result { eprintln!("client: {e:#}"); }
+                });
+            }
+        }
+    }
+    endpoint.close().await;
+    Ok(())
+}
+
 /// Run an ephemeral, single-client host directly inside `iroh-view bootstrap` when no
 /// persistent host session is published. Authorizes only the authenticated
 /// `authorized_client`, writes `BootstrapReply` to stdout, serves that single connection
@@ -431,11 +668,7 @@ pub async fn run_oneshot(
 ) -> Result<()> {
     let display = HostSession::open()?;
     let display_name = display.name();
-    let display_kind = if display.is_wayland() {
-        "Wayland display"
-    } else {
-        "X11 display"
-    };
+    let display_kind = display.display_kind_label();
     drop(display);
     let endpoint = connection::endpoint(no_relay).await?;
     if !no_relay {
@@ -448,9 +681,8 @@ pub async fn run_oneshot(
         endpoint.id()
     );
 
-    let mut terminate =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let shutdown = oneshot_shutdown_signal();
+    tokio::pin!(shutdown);
 
     let (stdin_eof_tx, mut stdin_eof_rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
@@ -469,9 +701,7 @@ pub async fn run_oneshot(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let authorized_conn = loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break None,
-            _ = terminate.recv() => break None,
-            _ = hangup.recv() => break None,
+            _ = &mut shutdown => break None,
             _ = &mut stdin_eof_rx => break None,
             _ = tokio::time::sleep_until(deadline) => {
                 eprintln!("One-shot host timed out waiting for viewer {authorized_client}");
@@ -499,9 +729,7 @@ pub async fn run_oneshot(
                     eprintln!("client: {e:#}");
                 }
             }
-            _ = tokio::signal::ctrl_c() => (),
-            _ = terminate.recv() => (),
-            _ = hangup.recv() => (),
+            _ = &mut shutdown => (),
         }
     }
     endpoint.close().await;
@@ -634,7 +862,9 @@ struct TrackMetrics {
 }
 
 enum CaptureBackend {
+    #[cfg(unix)]
     X11(x11::Capture),
+    #[cfg(unix)]
     Kms {
         capture: crate::drm_kms::KmsCapture,
         mirror_guard: Option<crate::mirror_guard::X11MirrorGuard>,
@@ -645,7 +875,10 @@ enum CaptureBackend {
         source_id: u64,
         source_kind: String,
     },
+    #[cfg(unix)]
     PipeWire(crate::wayland::WaylandCapture),
+    #[cfg(windows)]
+    Windows(crate::win32_host::Win32Capture),
 }
 
 impl CaptureBackend {
@@ -660,74 +893,105 @@ impl CaptureBackend {
     }
 
     fn wants_pipewire(requested: &str) -> bool {
-        let env_cap = std::env::var("IROH_VIEW_CAPTURE").unwrap_or_default();
-        let mode = Self::resolve_mode(requested, &env_cap);
-        mode == "pipewire" || (mode == "auto" && crate::desktop::is_wayland_host())
+        #[cfg(unix)]
+        {
+            let env_cap = std::env::var("IROH_VIEW_CAPTURE").unwrap_or_default();
+            let mode = Self::resolve_mode(requested, &env_cap);
+            mode == "pipewire" || (mode == "auto" && crate::desktop::is_wayland_host())
+        }
+        #[cfg(windows)]
+        {
+            let _ = requested;
+            false
+        }
     }
 
     fn open(
         source: &Source,
         fps: u32,
-        gpu_mode: Option<crate::capture_gpu::CaptureMode>,
+        gpu_mode: Option<CaptureMode>,
         requested: &str,
         mirror_guard: bool,
         cursor_metadata: bool,
     ) -> Result<Self> {
         let env_cap = std::env::var("IROH_VIEW_CAPTURE").unwrap_or_default();
         let mode = Self::resolve_mode(requested, &env_cap);
-        if mode == "pipewire" || (mode == "auto" && crate::desktop::is_wayland_host()) {
-            let force_pipewire = mode == "pipewire";
-            let wl_cap = if let Ok(wl) = crate::wayland::WaylandDisplay::open() {
-                crate::wayland::WaylandCapture::open_for_source(
-                    &wl,
-                    source,
-                    fps,
-                    gpu_mode.is_some(),
-                    force_pipewire,
-                    cursor_metadata,
-                )?
-            } else {
-                crate::wayland::WaylandCapture::open_portal(fps, cursor_metadata)?
-            };
-            return Ok(Self::PipeWire(wl_cap));
+        #[cfg(windows)]
+        {
+            return Ok(Self::Windows(crate::win32_host::Win32Capture::open(
+                source,
+                fps,
+                gpu_mode,
+                mode,
+                mirror_guard,
+                cursor_metadata,
+            )?));
         }
-        if mode == "kms" {
-            let kms_result = crate::drm_kms::KmsCapture::open(source.width, source.height);
-            let kms = match kms_result {
-                Ok(kms) => Some(kms),
-                Err(e) if requested == "kms" => return Err(e),
-                Err(_) => None,
-            };
-            if let Some(capture) = kms {
-                let dpi_scale = x11::Display::open()
-                    .ok()
-                    .map_or(1.0, |d| {
+        #[cfg(unix)]
+        {
+            if mode == "pipewire" || (mode == "auto" && crate::desktop::is_wayland_host()) {
+                let force_pipewire = mode == "pipewire";
+                let wl_cap = if let Ok(wl) = crate::wayland::WaylandDisplay::open() {
+                    crate::wayland::WaylandCapture::open_for_source(
+                        &wl,
+                        source,
+                        fps,
+                        gpu_mode.is_some(),
+                        force_pipewire,
+                        cursor_metadata,
+                    )?
+                } else {
+                    crate::wayland::WaylandCapture::open_portal(fps, cursor_metadata)?
+                };
+                return Ok(Self::PipeWire(wl_cap));
+            }
+            if mode == "kms" {
+                let kms_result = crate::drm_kms::KmsCapture::open(source.width, source.height);
+                let kms = match kms_result {
+                    Ok(kms) => Some(kms),
+                    Err(e) if requested == "kms" => return Err(e),
+                    Err(_) => None,
+                };
+                if let Some(capture) = kms {
+                    let dpi_scale = x11::Display::open().ok().map_or(1.0, |d| {
                         d.dpi_scale_for_rect(source.x, source.y, source.width, source.height)
                     });
-                let guard = if mirror_guard {
-                    crate::mirror_guard::Rect::new(source.x, source.y, source.width, source.height)
+                    let guard = if mirror_guard {
+                        crate::mirror_guard::Rect::new(
+                            source.x,
+                            source.y,
+                            source.width,
+                            source.height,
+                        )
                         .and_then(|rect| crate::mirror_guard::X11MirrorGuard::open(rect).ok())
-                } else {
-                    None
-                };
-                return Ok(Self::Kms {
-                    capture,
-                    mirror_guard: guard,
-                    placeholder: None,
-                    width: source.width & !1,
-                    height: source.height & !1,
-                    dpi_scale,
-                    source_id: source.id,
-                    source_kind: source.kind.clone(),
-                });
+                    } else {
+                        None
+                    };
+                    return Ok(Self::Kms {
+                        capture,
+                        mirror_guard: guard,
+                        placeholder: None,
+                        width: source.width & !1,
+                        height: source.height & !1,
+                        dpi_scale,
+                        source_id: source.id,
+                        source_kind: source.kind.clone(),
+                    });
+                }
             }
+            Ok(Self::X11(x11::Capture::new(
+                source,
+                gpu_mode,
+                mirror_guard,
+            )?))
         }
-        Ok(Self::X11(x11::Capture::new(source, gpu_mode, mirror_guard)?))
     }
 
-    fn frame(&mut self) -> Result<(x11::CapturedFrame, Option<bool>)> {
+    fn frame(&mut self) -> Result<(CapturedFrame, Option<bool>)> {
         match self {
+            #[cfg(unix)]
             Self::X11(c) => Ok((c.frame()?, None)),
+            #[cfg(unix)]
             Self::Kms {
                 capture,
                 mirror_guard,
@@ -777,66 +1041,107 @@ impl CaptureBackend {
                                 "failed to reference mirror-guard placeholder frame"
                             );
                         }
-                        return Ok((x11::CapturedFrame::Cpu(out), kms_paused_transition));
+                        return Ok((CapturedFrame::Cpu(out), kms_paused_transition));
                     }
                 }
-                Ok((x11::CapturedFrame::Gpu(capture.capture()?), kms_paused_transition))
+                Ok((
+                    CapturedFrame::Gpu(capture.capture()?),
+                    kms_paused_transition,
+                ))
             }
+            #[cfg(unix)]
             Self::PipeWire(pw) => Ok((pw.frame()?, None)),
+            #[cfg(windows)]
+            Self::Windows(w) => Ok((w.frame()?, None)),
         }
     }
 
+    #[allow(dead_code)]
     fn disable_gpu(&mut self, error: &anyhow::Error) {
         match self {
+            #[cfg(unix)]
             Self::X11(c) => c.disable_gpu(error),
+            #[cfg(unix)]
             Self::PipeWire(pw) => pw.disable_gpu(error),
+            #[cfg(unix)]
             Self::Kms { .. } => (),
+            #[cfg(windows)]
+            Self::Windows(_) => {
+                let _ = error;
+            }
         }
     }
 
     fn dimensions(&self) -> Option<(u32, u32)> {
         match self {
+            #[cfg(unix)]
             Self::PipeWire(pw) => pw.dimensions(),
+            #[cfg(unix)]
             Self::X11(_) | Self::Kms { .. } => None,
+            #[cfg(windows)]
+            Self::Windows(w) => w.dimensions(),
         }
     }
 
     fn name(&self) -> &'static str {
         match self {
+            #[cfg(unix)]
             Self::X11(c) => c.name(),
+            #[cfg(unix)]
             Self::Kms { .. } => "DRM KMS DMA-BUF",
+            #[cfg(unix)]
             Self::PipeWire(pw) => pw.name(),
+            #[cfg(windows)]
+            Self::Windows(w) => w.name(),
         }
     }
 
-    fn take_damage(&mut self) -> Option<x11::DamagePoll> {
+    fn take_damage(&mut self) -> Option<DamagePoll> {
         match self {
+            #[cfg(unix)]
             Self::X11(c) => c.take_damage(),
-            Self::PipeWire(pw) => pw.take_damage().map(|dirty| x11::DamagePoll {
+            #[cfg(unix)]
+            Self::PipeWire(pw) => pw.take_damage().map(|dirty| DamagePoll {
                 dirty,
                 settling: false,
             }),
+            #[cfg(unix)]
             Self::Kms { .. } => None,
+            #[cfg(windows)]
+            Self::Windows(w) => w.take_damage(),
         }
     }
 
     fn reset_cursor(&mut self) {
-        if let Self::PipeWire(pw) = self {
-            pw.reset_cursor();
+        match self {
+            #[cfg(unix)]
+            Self::PipeWire(pw) => pw.reset_cursor(),
+            #[cfg(unix)]
+            Self::X11(_) | Self::Kms { .. } => (),
+            #[cfg(windows)]
+            Self::Windows(w) => w.reset_cursor(),
         }
     }
 
     fn current_cursor_shape(&self) -> Option<crate::cursor::CursorShapeData> {
         match self {
+            #[cfg(unix)]
             Self::PipeWire(pw) => pw.current_cursor_shape(),
+            #[cfg(unix)]
             Self::X11(_) | Self::Kms { .. } => None,
+            #[cfg(windows)]
+            Self::Windows(w) => w.current_cursor_shape(),
         }
     }
 
     fn poll_cursor(&mut self, source: &Source) -> Option<crate::cursor::CursorPoll> {
         match self {
+            #[cfg(unix)]
             Self::PipeWire(pw) => pw.poll_cursor(source),
+            #[cfg(unix)]
             Self::X11(_) | Self::Kms { .. } => None,
+            #[cfg(windows)]
+            Self::Windows(w) => w.poll_cursor(source),
         }
     }
 }
@@ -904,7 +1209,7 @@ impl Track {
         };
         let (mut encoder, preparer, capture) = if CaptureBackend::wants_pipewire(capture_choice) {
             let allow_dmabuf = if encoder_choice != "libx264" {
-                Some(crate::capture_gpu::CaptureMode::Dri3)
+                Some(CaptureMode::Dri3)
             } else {
                 None
             };
@@ -946,15 +1251,20 @@ impl Track {
             }
             (encoder, preparer, capture)
         } else {
-            let env_cap = std::env::var("IROH_VIEW_CAPTURE").unwrap_or_default();
-            let effective_capture_mode = CaptureBackend::resolve_mode(capture_choice, &env_cap);
-            let env_gpu_capture = std::env::var("IROH_VIEW_GPU_CAPTURE").ok();
-            let prefer_x11_glx = crate::capture_gpu::x11_glx_tfp_policy(
-                env_gpu_capture.as_deref(),
-                effective_capture_mode,
-                crate::desktop::is_wayland_host(),
-                crate::capture_gpu::x11_drm_vendor(),
-            );
+            #[cfg(unix)]
+            let prefer_x11_glx = {
+                let env_cap = std::env::var("IROH_VIEW_CAPTURE").unwrap_or_default();
+                let effective_capture_mode = CaptureBackend::resolve_mode(capture_choice, &env_cap);
+                let env_gpu_capture = std::env::var("IROH_VIEW_GPU_CAPTURE").ok();
+                crate::capture_gpu::x11_glx_tfp_policy(
+                    env_gpu_capture.as_deref(),
+                    effective_capture_mode,
+                    crate::desktop::is_wayland_host(),
+                    crate::capture_gpu::x11_drm_vendor(),
+                )
+            };
+            #[cfg(windows)]
+            let prefer_x11_glx = false;
             let mut encoder = Encoder::new_with_options_and_glx(
                 source.width,
                 source.height,
@@ -971,9 +1281,9 @@ impl Track {
                 .context("encoder missing frame preparer")
                 .map_err(TrackSpawnError::Fatal)?;
             let gpu_mode = if preparer.prefers_x11_glx_pixmap() {
-                Some(crate::capture_gpu::CaptureMode::X11Pixmap)
+                Some(CaptureMode::X11Pixmap)
             } else if preparer.gpu_conversion() {
-                Some(crate::capture_gpu::CaptureMode::Dri3)
+                Some(CaptureMode::Dri3)
             } else {
                 None
             };
@@ -1835,7 +2145,7 @@ fn capture(
             // immediately re-arms the next frame; skip unchanged static frames except for
             // warmup, requested keyframes, and ~1 Hz keepalive heartbeats (well under the
             // viewer's 2 s stall detector). Defer briefly while a top-level MapNotify settles.
-            let damage = track.capture.take_damage().unwrap_or(x11::DamagePoll {
+            let damage = track.capture.take_damage().unwrap_or(DamagePoll {
                 dirty: true,
                 settling: false,
             });
@@ -1918,17 +2228,18 @@ fn capture(
             track.capture_time.record(capture_start.elapsed());
             let prep_start = Instant::now();
             let prepared = match captured {
-                x11::CapturedFrame::Gpu(gpu) => match track.preparer.prepare_gpu(gpu) {
+                #[cfg(unix)]
+                CapturedFrame::Gpu(gpu) => match track.preparer.prepare_gpu(gpu) {
                     Ok(p) => p,
                     Err(e) => {
                         track.capture.disable_gpu(&e);
                         match track.capture.frame()?.0 {
-                            x11::CapturedFrame::Cpu(cpu) => track.preparer.prepare_cpu(cpu)?,
-                            x11::CapturedFrame::Gpu(g) => track.preparer.prepare_gpu(g)?,
+                            CapturedFrame::Cpu(cpu) => track.preparer.prepare_cpu(cpu)?,
+                            CapturedFrame::Gpu(g) => track.preparer.prepare_gpu(g)?,
                         }
                     }
                 },
-                x11::CapturedFrame::Cpu(cpu) => track.preparer.prepare_cpu(cpu)?,
+                CapturedFrame::Cpu(cpu) => track.preparer.prepare_cpu(cpu)?,
             };
             let prepare_elapsed = prep_start.elapsed();
             if previous_capture != track.capture.name() {
@@ -2292,7 +2603,10 @@ async fn serve(
     let clipboard_worker = if clipboard_requested {
         let filter = host_clipboard_filter.clone();
         let clip_tx = tx.clone();
+        #[cfg(unix)]
         let prefer_wayland = crate::desktop::is_wayland_host();
+        #[cfg(windows)]
+        let prefer_wayland = false;
         match crate::clipboard::ClipboardWorker::spawn(prefer_wayland, true, move |text| {
             let filtered = filter.lock().unwrap().accept_local_change(text);
             if let Some(clip) = filtered {

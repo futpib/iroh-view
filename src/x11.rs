@@ -1642,10 +1642,7 @@ fn detect_x11_session_lock_via_dbus(display_name: &str) -> Option<String> {
     None
 }
 
-pub enum CapturedFrame {
-    Gpu(crate::capture_gpu::GpuFrame),
-    Cpu(ffmpeg_next::frame::Video),
-}
+pub use crate::capture_types::{CapturedFrame, DamagePoll};
 
 /// Brief settle delay after a top-level X11 `MapNotify`/`UnmapNotify` (e.g. tiling WM workspace
 /// switches) so newly mapped windows finish handling `Expose` before `CopyArea(root)` snaps their
@@ -1653,12 +1650,6 @@ pub enum CapturedFrame {
 const MAP_SETTLE_DELAY: Duration = Duration::from_millis(16);
 /// Hard upper bound on how long consecutive map/unmap bursts can defer a pending capture.
 const MAP_SETTLE_MAX_DEFER: Duration = Duration::from_millis(32);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DamagePoll {
-    pub dirty: bool,
-    pub settling: bool,
-}
 
 /// Pure, clock-injected settle gate for X11 root `MapNotify`/`UnmapNotify` transitions.
 #[derive(Debug, Clone, Default)]

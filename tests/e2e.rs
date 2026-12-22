@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Real end-to-end integration tests exercising external boundaries without mocks:
 //! - Real OpenSSH (`sshd` + `ssh`) and `iroh-ssh` (`server` + `proxy`) bootstrap
 //! - Real X11 `iroh-view view` GUI viewer against `Xvfb` + animated fixture
@@ -1069,4 +1070,228 @@ fn e2e_x11_window_starts_cleanly_while_locked_and_minimized_then_recovers() {
         seen.iter().any(|&id| id != target_win),
         "expected viewer to stream lock-screen display source while locked, saw {seen:?}; stderr={stderr}"
     );
+}
+
+/// Real cross-display matrix on Linux:
+/// - X11 host (`Xvfb`) -> Wayland native EGL viewer (`kwin_wayland --virtual`)
+/// - Wayland host (`kwin_wayland --virtual`) -> X11 viewer (`Xvfb`)
+#[test]
+fn e2e_x11_and_wayland_cross_display_matrix() {
+    let Some(sshd_bin) = find_sshd_binary() else {
+        eprintln!("sshd not installed; skipping cross-display matrix e2e test");
+        return;
+    };
+    if !has_command("ssh") || !has_command("ssh-keygen") {
+        eprintln!("ssh/ssh-keygen missing; skipping cross-display matrix e2e test");
+        return;
+    }
+    let Some(xvfb) = spawn_xvfb() else {
+        eprintln!("Xvfb not installed; skipping cross-display matrix e2e test");
+        return;
+    };
+    let Some(kwin) = HeadlessKwin::spawn() else {
+        eprintln!("kwin_wayland --virtual unavailable; skipping cross-display matrix e2e test");
+        return;
+    };
+
+    let work = tempfile::tempdir().unwrap();
+    let x11_runtime = private_runtime_dir();
+
+    let host_key = work.path().join("host_ed25519");
+    let client_key = work.path().join("client_ed25519");
+    for key in [&host_key, &client_key] {
+        assert!(
+            Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(key)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let auth_keys = work.path().join("authorized_keys");
+    fs::write(&auth_keys, fs::read_to_string(client_key.with_extension("pub")).unwrap()).unwrap();
+    fs::set_permissions(&auth_keys, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let port = pick_free_port();
+    let sshd_conf = work.path().join("sshd_config");
+    fs::write(
+        &sshd_conf,
+        format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\nPidFile {}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\nUsePAM no\nStrictModes no\nSubsystem sftp internal-sftp\n",
+            host_key.display(),
+            auth_keys.display(),
+            work.path().join("sshd.pid").display(),
+        ),
+    )
+    .unwrap();
+    let _sshd = ChildGuard(
+        Command::new(&sshd_bin)
+            .args(["-D", "-e", "-f"])
+            .arg(&sshd_conf)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(wait_tcp_port(port, Duration::from_secs(5)));
+
+    let user = current_username();
+    let base_ssh_opts = [
+        format!("Port={port}"),
+        format!("IdentityFile={}", client_key.display()),
+        "IdentitiesOnly=yes".into(),
+        "BatchMode=yes".into(),
+        "StrictHostKeyChecking=no".into(),
+        "UserKnownHostsFile=/dev/null".into(),
+    ];
+
+    // --- 1. X11 Host (Xvfb) -> Wayland Viewer (kwin_wayland) ---
+    let mut x11_host = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(["host", "--session", "x11-cross", "--no-relay"])
+            .env("DISPLAY", &xvfb.display)
+            .env("XDG_RUNTIME_DIR", x11_runtime.path())
+            .env("XDG_SESSION_TYPE", "x11")
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let x11_sock = x11_runtime.path().join("iroh-view/x11-cross.sock");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !x11_sock.exists() {
+        assert!(x11_host.0.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(x11_sock.exists(), "x11-cross host socket missing");
+
+    let x11_wrapper = work.path().join("x11-host-wrapper.sh");
+    fs::write(
+        &x11_wrapper,
+        format!(
+            "#!/bin/sh\nexport XDG_RUNTIME_DIR='{}'\nexport DISPLAY='{}'\nunset XAUTHORITY WAYLAND_DISPLAY\nexec '{}' \"$@\"\n",
+            x11_runtime.path().display(),
+            xvfb.display,
+            env!("CARGO_BIN_EXE_iroh-view"),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&x11_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stats_x2w = work.path().join("x11_to_wayland.json");
+    let mut cmd_x2w = Command::new(env!("CARGO_BIN_EXE_iroh-view"));
+    cmd_x2w
+        .args([
+            "view",
+            &format!("ssh:{user}@127.0.0.1"),
+            "--session",
+            "x11-cross",
+            "--no-relay",
+            "--layout",
+            "--duration",
+            "2",
+            "--no-audio",
+            "--no-input",
+            "--encoder",
+            "libx264",
+            "--remote-binary",
+        ])
+        .arg(&x11_wrapper)
+        .arg("--stats")
+        .arg(&stats_x2w)
+        .env("XDG_RUNTIME_DIR", kwin.runtime_dir.path())
+        .env("WAYLAND_DISPLAY", &kwin.wayland_display)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env_remove("DISPLAY")
+        .env_remove("XAUTHORITY");
+    for opt in &base_ssh_opts {
+        cmd_x2w.args(["--ssh-option", opt]);
+    }
+    let out_x2w = cmd_x2w.output().unwrap();
+    assert!(
+        out_x2w.status.success(),
+        "X11 host -> Wayland viewer failed: {}",
+        String::from_utf8_lossy(&out_x2w.stderr)
+    );
+    let st_x2w: Value = serde_json::from_str(&fs::read_to_string(&stats_x2w).unwrap()).unwrap();
+    assert!(st_x2w["rendered"].as_u64().unwrap_or(0) > 0, "X11->Wayland rendered 0: {st_x2w}");
+
+    // --- 2. Wayland Host (kwin_wayland) -> X11 Viewer (Xvfb) ---
+    let mut wl_host = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(["host", "--session", "wl-cross", "--no-relay"])
+            .env("XDG_RUNTIME_DIR", kwin.runtime_dir.path())
+            .env("WAYLAND_DISPLAY", &kwin.wayland_display)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env_remove("DISPLAY")
+            .env_remove("XAUTHORITY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let wl_sock = kwin.runtime_dir.path().join("iroh-view/wl-cross.sock");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !wl_sock.exists() {
+        assert!(wl_host.0.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(wl_sock.exists(), "wl-cross host socket missing");
+
+    let wl_wrapper = work.path().join("wl-host-wrapper.sh");
+    fs::write(
+        &wl_wrapper,
+        format!(
+            "#!/bin/sh\nexport XDG_RUNTIME_DIR='{}'\nexport WAYLAND_DISPLAY='{}'\nexport XDG_SESSION_TYPE=wayland\nunset DISPLAY XAUTHORITY\nexec '{}' \"$@\"\n",
+            kwin.runtime_dir.path().display(),
+            kwin.wayland_display,
+            env!("CARGO_BIN_EXE_iroh-view"),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wl_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stats_w2x = work.path().join("wayland_to_x11.json");
+    let mut cmd_w2x = Command::new(env!("CARGO_BIN_EXE_iroh-view"));
+    cmd_w2x
+        .args([
+            "view",
+            &format!("ssh:{user}@127.0.0.1"),
+            "--session",
+            "wl-cross",
+            "--no-relay",
+            "--layout",
+            "--duration",
+            "2",
+            "--no-audio",
+            "--no-input",
+            "--encoder",
+            "libx264",
+            "--remote-binary",
+        ])
+        .arg(&wl_wrapper)
+        .arg("--stats")
+        .arg(&stats_w2x)
+        .env("DISPLAY", &xvfb.display)
+        .env("XDG_RUNTIME_DIR", x11_runtime.path())
+        .env("XDG_SESSION_TYPE", "x11")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XAUTHORITY");
+    for opt in &base_ssh_opts {
+        cmd_w2x.args(["--ssh-option", opt]);
+    }
+    let out_w2x = cmd_w2x.output().unwrap();
+    assert!(
+        out_w2x.status.success(),
+        "Wayland host -> X11 viewer failed: {}",
+        String::from_utf8_lossy(&out_w2x.stderr)
+    );
+    let st_w2x: Value = serde_json::from_str(&fs::read_to_string(&stats_w2x).unwrap()).unwrap();
+    assert!(st_w2x["rendered"].as_u64().unwrap_or(0) > 0, "Wayland->X11 rendered 0: {st_w2x}");
 }

@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use iroh::{Endpoint, RelayMode, endpoint::presets};
 use serde_json::Value;
 use std::{

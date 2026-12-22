@@ -6,7 +6,7 @@ use std::{
     collections::HashSet,
     time::{Duration, Instant},
 };
-use x11_dl::xlib;
+use crate::window_event::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
 
 /// Hold duration before a Looking Glass escape key reveals the hotkey cheatsheet overlay.
 pub const ESCAPE_HOLD_CHEATSHEET_DELAY: Duration = Duration::from_millis(250);
@@ -98,10 +98,10 @@ impl ChordMods {
     }
 
     pub fn matches_x11_state(self, state: u32) -> bool {
-        let ctrl = (state & xlib::ControlMask) != 0;
-        let alt = (state & xlib::Mod1Mask) != 0;
-        let shift = (state & xlib::ShiftMask) != 0;
-        let super_key = (state & xlib::Mod4Mask) != 0;
+        let ctrl = (state & MOD_CTRL) != 0;
+        let alt = (state & MOD_ALT) != 0;
+        let shift = (state & MOD_SHIFT) != 0;
+        let super_key = (state & MOD_SUPER) != 0;
         ctrl == self.ctrl && alt == self.alt && shift == self.shift && super_key == self.super_key
     }
 
@@ -773,7 +773,7 @@ impl HotkeyState {
                 }
             }
             if pressed && self.escape_down_since.is_some() {
-                if let Some(action) = map_action_keysym(keysym, (state & xlib::ShiftMask) != 0) {
+                if let Some(action) = map_action_keysym(keysym, (state & MOD_SHIFT) != 0) {
                     self.escape_combo_used = true;
                     self.swallowed_keycodes.insert(keycode);
                     return (true, Some(action));
@@ -875,7 +875,7 @@ mod tests {
     #[test]
     fn moonlight_chord_switches_monitors_layout_fullscreen_and_swallows_release() {
         let mut state = HotkeyState::new(HotkeyConfig::default());
-        let mods = xlib::ControlMask | xlib::Mod1Mask | xlib::ShiftMask;
+        let mods = MOD_CTRL | MOD_ALT | MOD_SHIFT;
 
         // Ctrl+Alt+Shift+F2 -> monitor index 1
         assert_eq!(
@@ -1063,13 +1063,20 @@ mod tests {
                 map_action_keysym(keysym, false).is_some(),
                 "CHORD_RESERVED_KEYS contains unreserved keysym 0x{keysym:x}"
             );
+            #[cfg(unix)]
             assert!(
                 crate::uinput::keysym_to_evdev(keysym).is_some(),
                 "reserved keysym 0x{keysym:x} missing from uinput::keysym_to_evdev"
             );
+            assert!(
+                crate::win32_keymap::keysym_to_win32(keysym).is_some(),
+                "reserved keysym 0x{keysym:x} missing from win32_keymap::keysym_to_win32"
+            );
         }
         for sym in ChordMods::default().modifier_keysyms() {
+            #[cfg(unix)]
             assert!(crate::uinput::keysym_to_evdev(sym).is_some());
+            assert!(crate::win32_keymap::keysym_to_win32(sym).is_some());
         }
 
         // Reverse check: every canonical keysym accepted by map_action_keysym must appear in

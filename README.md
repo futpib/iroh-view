@@ -1,24 +1,25 @@
 <div align="center">
   <h1>iroh-view</h1>
-  <h4>Low-latency Linux desktop, monitor, and window streaming over Iroh — authenticated with SSH, zero port forwarding.</h4>
+  <h4>Low-latency Linux &amp; Windows desktop, monitor, and window streaming over Iroh — authenticated with SSH, zero port forwarding.</h4>
 </div>
 
 ## About
 
-**iroh-view** is a self-hosted remote desktop and streaming tool for Linux. A single binary acts as both host and viewer: install it on both machines and connect over your existing SSH (or [`iroh-ssh`](https://github.com/rustonbsd/iroh-ssh)) access — no open firewall ports, no pairing PINs, and no accounts.
+**iroh-view** is a self-hosted remote desktop and streaming tool for **Linux (X11 &amp; Wayland)** and **Windows 10/11**. A single binary acts as both host and viewer across any combination of Linux X11, Linux Wayland, and Windows: install it on both machines and connect over your existing SSH (or [`iroh-ssh`](https://github.com/rustonbsd/iroh-ssh)) access — no open firewall ports, no pairing PINs, and no accounts.
 
-SSH is used only to authenticate and authorize a fresh one-time [Iroh](https://iroh.computer) QUIC session. Video, audio, and input then flow directly peer-to-peer over your LAN (or automatically via an Iroh relay over NAT/WAN), with zero-copy GPU capture, encoding, decoding, and OpenGL presentation on NVIDIA, Intel, and AMD GPUs.
+SSH is used only to authenticate and authorize a fresh one-time [Iroh](https://iroh.computer) QUIC session. Video, audio, and input then flow directly peer-to-peer over your LAN (or automatically via an Iroh relay over NAT/WAN), with hardware GPU capture, encoding, decoding, and OpenGL presentation on NVIDIA, Intel, and AMD GPUs.
 
 ## Features
 
-- **Zero-setup one-shot or persistent hosting** — connect directly over SSH without pre-starting a daemon, or run a persistent `iroh-view host`
-- **Hardware-accelerated video** — H.264, HEVC, and AV1 via NVIDIA NVENC/NVDEC, Intel VAAPI/QSV, and AMD VAAPI, with automatic `libx264` CPU fallback
+- **Cross-platform Linux (X11 / Wayland) &amp; Windows** — full 3×3 host/viewer interoperability between X11, Wayland, and Windows
+- **Zero-setup one-shot or persistent hosting** — connect directly over SSH without pre-starting a daemon, or run a persistent `iroh-view host` (with cross-session Named Pipe IPC on Windows so Session 0 OpenSSH bootstraps cleanly into your interactive desktop session)
+- **Hardware-accelerated video** — H.264, HEVC, and AV1 via NVIDIA NVENC/NVDEC, Intel VAAPI/QSV, AMD VAAPI/AMF, and Windows Media Foundation (`h264_mf`/`hevc_mf`) / D3D11VA, with automatic `libx264` CPU fallback
 - **10-bit, HDR10, and YUV 4:4:4** — crisp full-chroma text mode (`--yuv444`) and BT.2020 PQ HDR (`--hdr`)
 - **Stream a monitor, full multi-monitor layout, single window, or whole app** — live monitor switching and spatial Display Switcher without reconnecting
 - **Automatic quality, FPS, and bitrate** — negotiates display refresh rates, scales the adaptive bitrate ceiling with resolution (up to 80 Mbps at 4K60), adapts preset tier and Reed–Solomon FEC to live load and packet loss, and drops to idle when screens are static or the viewer is hidden
-- **Audio with silence suppression** — 48 kHz Opus desktop audio (host → viewer) plus opt-in viewer microphone forwarding (`--mic`)
-- **Full input & peripherals** — keyboard, pointer, system-hotkey grab, lock-screen unlock (`/dev/uinput`), multitouch, and automatic hotplug Xbox 360 gamepad forwarding with rumble
-- **Privacy-first defaults** — remote → local clipboard only by default (local → remote is opt-in per session), microphone always off by default, and automatic hall-of-mirrors masking
+- **Audio with silence suppression** — 48 kHz Opus desktop audio (PulseAudio/PipeWire on Linux, WASAPI loopback/render on Windows) plus opt-in viewer microphone forwarding (`--mic`)
+- **Full input &amp; peripherals** — keyboard, pointer, system-hotkey grab, lock-screen unlock (`/dev/uinput` on Linux, `SendInput` + `Winlogon` detection on Windows), multitouch (`WM_POINTER*` / `InjectTouchInput` on Windows), and automatic hotplug Xbox 360 gamepad forwarding with rumble (`evdev`/`uinput` on Linux, XInput + optional `ViGEmClient.dll` on Windows)
+- **Privacy-first defaults** — remote → local clipboard only by default (local → remote is opt-in per session), microphone always off by default, and automatic hall-of-mirrors masking (`WDA_EXCLUDEFROMCAPTURE` on Windows)
 
 ## Installation
 
@@ -74,12 +75,13 @@ iroh-view host --session desk   # optional custom session name
 
 ### Video Codecs & GPU Acceleration
 
-| Backend | GPU Vendor | H.264 | HEVC | AV1 | 10-bit / HDR | YUV 4:4:4 | Zero-Copy Capture / Display |
+| Backend | GPU Vendor / OS | H.264 | HEVC | AV1 | 10-bit / HDR | YUV 4:4:4 | Zero-Copy Capture / Display |
 |---|---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **NVENC / NVDEC** | NVIDIA | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (GLX-TFP / CUDA-GL) |
-| **VAAPI** | Intel | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (DRI3 / EGL DMA-BUF) |
-| **QuickSync (QSV)** | Intel | ✅ | ✅ | ✅ | 🟡 | 🟡 | ✅ (VAAPI interop) |
-| **VAAPI** | AMD | ✅ | ✅ | ✅ | ✅ | 🟡 | ✅ (DRI3 / EGL DMA-BUF) |
+| **NVENC / NVDEC** | NVIDIA (Linux &amp; Windows) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (Linux GLX-TFP / CUDA-GL) |
+| **VAAPI** | Intel (Linux) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (DRI3 / EGL DMA-BUF) |
+| **QuickSync (QSV)** | Intel (Linux &amp; Windows) | ✅ | ✅ | ✅ | 🟡 | 🟡 | ✅ (Linux VAAPI interop) |
+| **VAAPI / AMF** | AMD (Linux VAAPI / Windows AMF) | ✅ | ✅ | ✅ | ✅ | 🟡 | ✅ (Linux DRI3 / EGL DMA-BUF) |
+| **Media Foundation / D3D11VA** | Windows (Any GPU / OS) | ✅ | ✅ | ➖ | ➖ | ➖ | ➖ |
 | **Software (`libx264`)** | Any CPU | ✅ | ➖ | ➖ | ➖ | ✅ | ➖ |
 
 ### Display Servers & Capture
@@ -89,12 +91,15 @@ iroh-view host --session desk   # optional custom session name
 | **X11 (Xorg)** | ✅ (GLX-TFP / DRI3 / SHM) | ✅ (EGL / GLX) | ✅ | ✅ | ✅<sup>1</sup> | ✅<sup>1</sup> |
 | **Wayland (KWin)** | ✅ (Screencast / PipeWire) | ✅ (Native EGL) | ✅ | ✅ | ✅<sup>1</sup> | ✅<sup>1</sup> |
 | **Wayland (Portal / wlroots)** | ✅ (PipeWire) | ✅ (Native EGL) | ✅ | 🟡 | ✅<sup>1</sup> | ✅<sup>1</sup> |
+| **Windows 10 / 11** | ✅ (DXGI Duplication / GDI / PrintWindow) | ✅ (Native Win32 WGL<sup>2</sup>) | ✅ | ✅ | ✅ | ✅<sup>3</sup> |
 | **Direct DRM / KMS** | ✅ (`--capture kms`) | ✅ (`IROH_VIEW_RENDERER=drm`) | ✅ | ➖ | ✅<sup>1</sup> | ✅<sup>1</sup> |
 
 **Legend:** ✅ Supported | 🟡 Partial / Hardware-dependent | ➖ Not Applicable
 
 > [!NOTE]
-> <sup>1</sup> Multitouch, lock-screen unlock, and virtual Xbox 360 gamepads use Linux `/dev/uinput` on the host and are created **lazily on demand** (zero virtual devices are created when no touchscreen or gamepad is used).
+> <sup>1</sup> On Linux, multitouch, lock-screen unlock, and virtual Xbox 360 gamepads use `/dev/uinput` on the host and are created **lazily on demand** (zero virtual devices are created when no touchscreen or gamepad is used).
+> <sup>2</sup> On Windows, `Win32Window` uses the native hardware OpenGL ICD when available and automatically falls back to Mesa `opengl32.dll` (`llvmpipe`, or `IROH_VIEW_OPENGL_DLL`) on systems with only Microsoft GDI Generic OpenGL 1.1 (e.g., VMs without GPU passthrough).
+> <sup>3</sup> Windows viewer gamepads + rumble use built-in XInput natively; Windows host virtual Xbox 360 controllers load `ViGEmClient.dll` dynamically if ViGEmBus is installed.
 
 ## Viewer Shortcuts
 
@@ -125,7 +130,7 @@ Shortcuts default to **Moonlight/Sunshine style** (`Ctrl+Alt+Shift+...`). You ca
 
 ## Configuration
 
-`iroh-view` reads an optional TOML config at `~/.config/iroh-view/config.toml` (or `$XDG_CONFIG_HOME/iroh-view/config.toml`).
+`iroh-view` reads an optional TOML config at `~/.config/iroh-view/config.toml` (Linux, or `$XDG_CONFIG_HOME/iroh-view/config.toml`) or `%APPDATA%\iroh-view\config.toml` (Windows).
 
 ```sh
 iroh-view config init    # create a commented starter config.toml
@@ -211,6 +216,11 @@ Requires a Rust toolchain (`cargo`), a C compiler, `clang`/`libclang` (for FFmpe
   ```sh
   sudo dnf install cargo clang-devel pkgconf-pkg-config ffmpeg-free-devel opus-devel pulseaudio-libs-devel libX11-devel libXext-devel libXcomposite-devel libXrandr-devel libXtst-devel libXi-devel libXfixes-devel libXcursor-devel mesa-libGL-devel mesa-libEGL-devel
   ```
+- **Windows (MSYS2 UCRT64):**
+  ```sh
+  pacman -S --needed mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-opus mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-mesa
+  ```
+  Run `iroh-view host` in your interactive Windows desktop session so incoming OpenSSH connections (which land in Session 0) automatically bootstrap across sessions via the user-owned Named Pipe (`\\.\pipe\iroh-view-<SID>-<session>`).
 
 *(Hardware codecs — NVIDIA CUDA/NVENC, Intel/AMD VAAPI, Intel QSV, PipeWire, and DRM/KMS — are loaded dynamically at runtime when present.)*
 

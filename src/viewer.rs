@@ -1,16 +1,23 @@
+#[cfg(unix)]
+use crate::{
+    cuda::{self, CudaGlRegistration},
+    wayland_viewer::{WaylandWindow, should_use_wayland_viewer},
+    x11::GlWindow,
+};
+#[cfg(windows)]
+use crate::win32_viewer::Win32Window;
 use crate::{
     audio,
+    capture_types::SurfaceFormat,
     clipboard::{
         ClipboardController, ClipboardDirection, ClipboardSendGate, ClipboardWorker, OneShotError,
     },
     codec::{DecodePreference, Decoder, VideoCodec},
     connection::Peer,
-    cuda::{self, CudaGlRegistration, SurfaceFormat},
     hotkeys::{HotkeyAction, HotkeyConfig, HotkeyState},
     overlay::{Accent, CardAction},
     protocol::*,
-    wayland_viewer::{WaylandWindow, WindowEvent, should_use_wayland_viewer},
-    x11::GlWindow,
+    window_event::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, WindowEvent},
 };
 use anyhow::{Result, bail, ensure};
 use ffmpeg_next::{
@@ -20,9 +27,10 @@ use ffmpeg_next::{
 };
 use glow::HasContext;
 use serde::Serialize;
+#[cfg(unix)]
+use std::os::fd::RawFd;
 use std::{
     collections::HashMap,
-    os::fd::RawFd,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -31,7 +39,19 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
-use x11_dl::xlib;
+
+#[cfg(windows)]
+fn should_use_wayland_viewer() -> bool {
+    false
+}
+
+fn env_scale_override() -> Option<f32> {
+    std::env::var("IROH_VIEW_SCALE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(0.5, 4.0))
+}
 
 const RING_SLOTS: usize = 3;
 const POST_CONNECT_CHEATSHEET_DURATION: Duration = Duration::from_millis(1200);
@@ -349,9 +369,11 @@ struct Stats {
     fec_percent: u8,
 }
 
-/// Eventfd-based zero-polling wakeup for the viewer UI thread.
+/// Eventfd-based zero-polling wakeup for the viewer UI thread on Unix.
+#[cfg(unix)]
 struct WakeFd(RawFd);
 
+#[cfg(unix)]
 impl WakeFd {
     fn new() -> Result<Self> {
         let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
@@ -378,6 +400,7 @@ impl WakeFd {
     }
 }
 
+#[cfg(unix)]
 impl Drop for WakeFd {
     fn drop(&mut self) {
         unsafe {
@@ -385,6 +408,9 @@ impl Drop for WakeFd {
         }
     }
 }
+
+#[cfg(windows)]
+type WakeFd = crate::win32_viewer::WakeHandle;
 
 /// CPU-side NV12 download/conversion scratchpad owned by the UI thread for fallback uploads,
 /// avoiding 33 MB CPU RGBA swscale conversions.
@@ -408,7 +434,10 @@ impl Default for SwNv12Converter {
 
 impl SwNv12Converter {
     fn prepare<'a>(&'a mut self, input: &'a frame::Video) -> Result<&'a frame::Video> {
-        let is_hw = matches!(input.format(), Pixel::VAAPI | Pixel::CUDA);
+        let is_hw = matches!(
+            input.format(),
+            Pixel::VAAPI | Pixel::CUDA | Pixel::D3D11 | Pixel::DXVA2_VLD
+        );
         let sw: &frame::Video = if is_hw {
             let buf = self.downloaded.get_or_insert_with(frame::Video::empty);
             unsafe {
@@ -499,6 +528,7 @@ struct TextureSlot {
     sw_format: Pixel,
     // Keep the VAAPI/CUDA hardware frame alive until the GL read fence completes.
     hw_hold: Option<frame::Video>,
+    #[cfg(unix)]
     cuda_gl: Option<CudaGlRegistration>,
     fence: Option<glow::Fence>,
 }
@@ -534,35 +564,56 @@ struct Uniforms {
 }
 
 enum ViewerWindow {
+    #[cfg(unix)]
     X11(GlWindow),
+    #[cfg(unix)]
     Wayland(WaylandWindow),
+    #[cfg(windows)]
+    Win32(Win32Window),
 }
 
 impl ViewerWindow {
     fn new(title: &str, class: &str, width: u32, height: u32, x: i32, y: i32) -> Result<Self> {
-        if should_use_wayland_viewer() {
-            let forced = std::env::var("IROH_VIEW_VIEWER_BACKEND").as_deref() == Ok("wayland");
-            match WaylandWindow::new(title, class, width, height) {
-                Ok(win) => {
-                    eprintln!("Using native Wayland EGL viewer window");
-                    return Ok(Self::Wayland(win));
-                }
-                Err(e) if forced => return Err(e),
-                Err(e) => {
-                    eprintln!("Native Wayland viewer unavailable ({e:#}); falling back to X11");
+        #[cfg(unix)]
+        {
+            if should_use_wayland_viewer() {
+                let forced = std::env::var("IROH_VIEW_VIEWER_BACKEND").as_deref() == Ok("wayland");
+                match WaylandWindow::new(title, class, width, height) {
+                    Ok(win) => {
+                        eprintln!("Using native Wayland EGL viewer window");
+                        return Ok(Self::Wayland(win));
+                    }
+                    Err(e) if forced => return Err(e),
+                    Err(e) => {
+                        eprintln!(
+                            "Native Wayland viewer unavailable ({e:#}); falling back to X11"
+                        );
+                    }
                 }
             }
+            Ok(Self::X11(GlWindow::new(title, class, width, height, x, y)?))
         }
-        Ok(Self::X11(GlWindow::new(title, class, width, height, x, y)?))
+        #[cfg(windows)]
+        {
+            eprintln!("Using native Win32 WGL viewer window");
+            Ok(Self::Win32(Win32Window::new(
+                title, class, width, height, x, y,
+            )?))
+        }
     }
 
     fn gl(&self) -> &glow::Context {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => &w.gl,
+            #[cfg(unix)]
             Self::Wayland(w) => &w.gl,
+            #[cfg(windows)]
+            Self::Win32(w) => &w.gl,
         }
     }
 
+    #[cfg(unix)]
     fn egl(&self) -> Option<&crate::graphics::Egl> {
         match self {
             Self::X11(w) => w.egl.as_ref(),
@@ -572,61 +623,100 @@ impl ViewerWindow {
 
     fn width(&self) -> u32 {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.width,
+            #[cfg(unix)]
             Self::Wayland(w) => w.width,
+            #[cfg(windows)]
+            Self::Win32(w) => w.width(),
         }
     }
 
     fn height(&self) -> u32 {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.height,
+            #[cfg(unix)]
             Self::Wayland(w) => w.height,
+            #[cfg(windows)]
+            Self::Win32(w) => w.height(),
         }
     }
 
     fn dpi_scale(&self) -> f32 {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.dpi_scale(),
+            #[cfg(unix)]
             Self::Wayland(w) => w.dpi_scale(),
+            #[cfg(windows)]
+            Self::Win32(w) => w.dpi_scale(),
         }
     }
 
     fn is_wayland(&self) -> bool {
-        matches!(self, Self::Wayland(_))
+        #[cfg(unix)]
+        {
+            matches!(self, Self::Wayland(_))
+        }
+        #[cfg(windows)]
+        {
+            false
+        }
     }
 
     fn make_current(&self) {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.make_current(),
+            #[cfg(unix)]
             Self::Wayland(w) => w.make_current(),
+            #[cfg(windows)]
+            Self::Win32(w) => w.make_current(),
         }
     }
 
     fn swap(&self) {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.swap(),
+            #[cfg(unix)]
             Self::Wayland(w) => w.swap(),
+            #[cfg(windows)]
+            Self::Win32(w) => w.swap(),
         }
     }
 
     fn set_pointer_hand(&mut self, hand: bool) {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.set_pointer_hand(hand),
+            #[cfg(unix)]
             Self::Wayland(w) => w.set_pointer_hand(hand),
+            #[cfg(windows)]
+            Self::Win32(w) => w.set_pointer_hand(hand),
         }
     }
 
     fn set_overlay_cursor_override(&mut self, active: bool) {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.set_overlay_cursor_override(active),
+            #[cfg(unix)]
             Self::Wayland(w) => w.set_overlay_cursor_override(active),
+            #[cfg(windows)]
+            Self::Win32(w) => w.set_overlay_cursor_override(active),
         }
     }
 
     fn set_remote_cursor_enabled(&mut self, enabled: bool) {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.set_remote_cursor_enabled(enabled),
+            #[cfg(unix)]
             Self::Wayland(w) => w.set_remote_cursor_enabled(enabled),
+            #[cfg(windows)]
+            Self::Win32(w) => w.set_remote_cursor_enabled(enabled),
         }
     }
 
@@ -639,53 +729,82 @@ impl ViewerWindow {
         rgba: &[u8],
     ) -> bool {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.set_remote_cursor_rgba(width, height, xhot, yhot, rgba),
+            #[cfg(unix)]
             Self::Wayland(w) => w.set_remote_cursor_rgba(width, height, xhot, yhot, rgba),
+            #[cfg(windows)]
+            Self::Win32(w) => w.set_remote_cursor_rgba(width, height, xhot, yhot, rgba),
         }
     }
 
     fn has_native_remote_cursor(&self) -> bool {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.has_native_remote_cursor(),
+            #[cfg(unix)]
             Self::Wayland(w) => w.has_native_remote_cursor(),
+            #[cfg(windows)]
+            Self::Win32(w) => w.has_native_remote_cursor(),
         }
     }
 
     fn is_grabbed(&self) -> bool {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.is_grabbed(),
+            #[cfg(unix)]
             Self::Wayland(w) => w.is_grabbed(),
+            #[cfg(windows)]
+            Self::Win32(w) => w.is_grabbed(),
         }
     }
 
     fn set_fullscreen(&mut self, fullscreen: bool) {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.set_fullscreen(fullscreen),
+            #[cfg(unix)]
             Self::Wayland(w) => w.set_fullscreen(fullscreen),
+            #[cfg(windows)]
+            Self::Win32(w) => w.set_fullscreen(fullscreen),
         }
     }
 
     fn set_title(&self, title: &str) {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.set_title(title),
+            #[cfg(unix)]
             Self::Wayland(w) => w.set_title(title),
+            #[cfg(windows)]
+            Self::Win32(w) => w.set_title(title),
         }
     }
 
     fn grab_input(&mut self) -> Result<()> {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.grab_input(),
+            #[cfg(unix)]
             Self::Wayland(w) => w.grab_input(),
+            #[cfg(windows)]
+            Self::Win32(w) => w.grab_input(),
         }
     }
 
     fn ungrab_input(&mut self) {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.ungrab_input(),
+            #[cfg(unix)]
             Self::Wayland(w) => w.ungrab_input(),
+            #[cfg(windows)]
+            Self::Win32(w) => w.ungrab_input(),
         }
     }
 
+    #[cfg(unix)]
     fn connection_fd(&self) -> i32 {
         match self {
             Self::X11(w) => w.connection_fd(),
@@ -695,13 +814,18 @@ impl ViewerWindow {
 
     fn has_pending_events(&self) -> bool {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.has_pending_events(),
+            #[cfg(unix)]
             Self::Wayland(_) => false,
+            #[cfg(windows)]
+            Self::Win32(_) => false,
         }
     }
 
     fn spans_multiple_monitors(&self) -> bool {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => {
                 let win_rect = w
                     .display
@@ -710,14 +834,21 @@ impl ViewerWindow {
                 let local_monitors = w.display.monitors().unwrap_or_default();
                 window_spans_multiple_monitors(win_rect, &local_monitors)
             }
+            #[cfg(unix)]
             Self::Wayland(_) => false,
+            #[cfg(windows)]
+            Self::Win32(_) => false,
         }
     }
 
     fn events(&mut self) -> Vec<WindowEvent> {
         match self {
+            #[cfg(unix)]
             Self::X11(w) => w.window_events(),
+            #[cfg(unix)]
             Self::Wayland(w) => w.events(),
+            #[cfg(windows)]
+            Self::Win32(w) => w.events(),
         }
     }
 }
@@ -891,7 +1022,7 @@ void main() {
             let scale_override = scale_override
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .map(|v| v.clamp(1.0, 4.0));
-            let dpi_scale = crate::x11::Display::env_scale_override()
+            let dpi_scale = env_scale_override()
                 .or(scale_override)
                 .unwrap_or_else(|| window.dpi_scale());
             let gpu_import_enabled = std::env::var("IROH_VIEW_GPU_IMPORT").as_deref() != Ok("0");
@@ -934,7 +1065,7 @@ void main() {
     }
 
     fn refresh_dpi_scale(&mut self) {
-        let next = crate::x11::Display::env_scale_override()
+        let next = env_scale_override()
             .or(self.scale_override)
             .unwrap_or_else(|| self.window.dpi_scale());
         if (next - self.dpi_scale).abs() >= 0.05 {
@@ -966,6 +1097,7 @@ void main() {
                 yuv_mode: 1,
                 sw_format: Pixel::None,
                 hw_hold: None,
+                #[cfg(unix)]
                 cuda_gl: None,
                 fence: None,
             })
@@ -1042,6 +1174,7 @@ void main() {
 
         // Path 1: Intel / AMD VAAPI zero-copy EGL DMA-BUF import (NV12 R8+GR88, P010 R16+GR32,
         // or 3-plane YUV444 R8+R8+R8; uses pre-exported DMA-BUF from the decode thread).
+        #[cfg(unix)]
         if frame.format() == Pixel::VAAPI
             && !texture.dmabuf_import_failed
             && gpu_import_enabled
@@ -1129,6 +1262,7 @@ void main() {
         }
 
         // Path 2: NVIDIA CUDA (NVDEC) zero-copy CUDA-GL interop (NV12, P010, YUV444P).
+        #[cfg(unix)]
         if frame.format() == Pixel::CUDA && !texture.cuda_import_failed && gpu_import_enabled {
             let slot = &mut texture.slots[slot_idx];
             let copied = (|| -> Result<i32> {
@@ -1184,8 +1318,13 @@ void main() {
 
         // Path 3: Fast planar YUV texture upload fallback (NV12, P010LE, or YUV444P directly
         // to GPU YUV shader; eliminates expensive CPU RGBA swscale + upload).
+        #[cfg(windows)]
+        let _ = (gpu_import_enabled, pre_exported_dma, export_vaapi_flag, w, h, SurfaceFormat::Nv12);
         let slot = &mut texture.slots[slot_idx];
-        slot.cuda_gl = None;
+        #[cfg(unix)]
+        {
+            slot.cuda_gl = None;
+        }
         if slot.hw_hold.take().is_some() {
             slot.width = 0;
         }
@@ -1964,7 +2103,10 @@ void main() {
             if !keep {
                 unsafe {
                     for slot in &mut texture.slots {
-                        slot.cuda_gl = None;
+                        #[cfg(unix)]
+                        {
+                            slot.cuda_gl = None;
+                        }
                         slot.hw_hold = None;
                         gl.delete_texture(slot.id);
                         gl.delete_texture(slot.chroma);
@@ -1991,7 +2133,10 @@ impl Drop for Canvas {
             gl.finish();
             for t in self.textures.values_mut() {
                 for slot in &mut t.slots {
-                    slot.cuda_gl = None;
+                    #[cfg(unix)]
+                    {
+                        slot.cuda_gl = None;
+                    }
                     slot.hw_hold = None;
                     gl.delete_texture(slot.id);
                     gl.delete_texture(slot.chroma);
@@ -2066,6 +2211,7 @@ fn encode_pref(pref: DecodePreference) -> u8 {
         DecodePreference::Vaapi => 1,
         DecodePreference::Cuda => 2,
         DecodePreference::Software => 3,
+        DecodePreference::D3d11va => 4,
     }
 }
 
@@ -2074,6 +2220,7 @@ fn decode_pref(raw: u8) -> DecodePreference {
         1 => DecodePreference::Vaapi,
         2 => DecodePreference::Cuda,
         3 => DecodePreference::Software,
+        4 => DecodePreference::D3d11va,
         _ => DecodePreference::Auto,
     }
 }
@@ -2207,6 +2354,7 @@ fn decode_worker(
                 // Export VAAPI DMA-BUF (which invokes vaSyncSurface) on the decode thread so the
                 // UI/input thread never stalls waiting for hardware decode completion.
                 let (decoded, dma) = if let Some(decoded) = decoded {
+                    #[cfg(unix)]
                     let dma = if decoded.format() == Pixel::VAAPI
                         && export_vaapi_flag.load(Ordering::Acquire)
                     {
@@ -2218,6 +2366,11 @@ fn decode_worker(
                             }
                         }
                     } else {
+                        None
+                    };
+                    #[cfg(windows)]
+                    let dma: Option<frame::Video> = {
+                        let _ = &export_vaapi_flag;
                         None
                     };
                     (Some(decoded), dma)
@@ -2691,6 +2844,7 @@ fn ui(
         ..Stats::default()
     };
     let mut canvases: HashMap<u64, Canvas> = HashMap::new();
+    #[cfg(unix)]
     let mut drm_presenter = if std::env::var("IROH_VIEW_RENDERER").as_deref() == Ok("drm") {
         match crate::drm_kms::DrmPresenter::open() {
             Ok(p) => {
@@ -2711,6 +2865,8 @@ fn ui(
     } else {
         None
     };
+    #[cfg(windows)]
+    let drm_presenter: Option<()> = None;
     let mut last_cursor_shape: Option<(u16, u16, u16, u16, Vec<u8>)> = None;
     let mut last_cursor_pos: Option<(i32, i32, bool)> = None;
     let mut sources: Vec<Source> = Vec::new();
@@ -2788,9 +2944,12 @@ fn ui(
         };
         let pref = DecodePreference::from_renderer(stats_renderer);
         pref_atomic.store(encode_pref(pref), Ordering::Release);
+        #[cfg(unix)]
         if canvas.window.egl().is_some() && canvas.gpu_import_enabled {
             export_flag.store(true, Ordering::Release);
         }
+        #[cfg(windows)]
+        let _ = export_flag;
     };
     let mut hotkey_state = HotkeyState::new(hotkey_config);
     let mut modal = ModalOverlay::None;
@@ -2809,6 +2968,7 @@ fn ui(
     let mut legacy_touch_id: Option<i32> = None;
     let start = Instant::now();
     let mut stream_guard = VideoStreamGuard::new(start);
+    #[cfg(unix)]
     let mut pollfds: Vec<libc::pollfd> = Vec::new();
 
     'ui: loop {
@@ -3278,9 +3438,9 @@ fn ui(
                             continue;
                         }
                         if down {
-                            let ctrl = (state & xlib::ControlMask) != 0;
-                            let alt = (state & xlib::Mod1Mask) != 0;
-                            let super_key = (state & xlib::Mod4Mask) != 0;
+                            let ctrl = (state & MOD_CTRL) != 0;
+                            let alt = (state & MOD_ALT) != 0;
+                            let super_key = (state & MOD_SUPER) != 0;
                             let filtered = hotkey_state
                                 .config
                                 .filtered_reserved_key_bindings(query);
@@ -3320,7 +3480,7 @@ fn ui(
                                     if !filtered.is_empty() {
                                         let len = filtered.len();
                                         let back =
-                                            keysym == 0xff09 && (state & xlib::ShiftMask) != 0;
+                                            keysym == 0xff09 && (state & MOD_SHIFT) != 0;
                                         *selected = if back {
                                             (*selected % len + len - 1) % len
                                         } else {
@@ -3398,9 +3558,9 @@ fn ui(
                             continue;
                         }
                         if down {
-                            let ctrl = (state & xlib::ControlMask) != 0;
-                            let alt = (state & xlib::Mod1Mask) != 0;
-                            let super_key = (state & xlib::Mod4Mask) != 0;
+                            let ctrl = (state & MOD_CTRL) != 0;
+                            let alt = (state & MOD_ALT) != 0;
+                            let super_key = (state & MOD_SUPER) != 0;
                             let filtered = hotkey_state.config.filtered_cheatsheet_entries(query);
                             match keysym {
                                 0xff1b => {
@@ -3441,7 +3601,7 @@ fn ui(
                                     if !filtered.is_empty() {
                                         let len = filtered.len();
                                         let back =
-                                            keysym == 0xff09 && (state & xlib::ShiftMask) != 0;
+                                            keysym == 0xff09 && (state & MOD_SHIFT) != 0;
                                         *selected = if back {
                                             (*selected % len + len - 1) % len
                                         } else {
@@ -3518,7 +3678,7 @@ fn ui(
                                 if let ModalOverlay::Switcher { selected } = &mut modal
                                     && total_slots > 0
                                 {
-                                    let back = keysym == 0xff09 && (state & xlib::ShiftMask) != 0;
+                                    let back = keysym == 0xff09 && (state & MOD_SHIFT) != 0;
                                     *selected = if back {
                                         (*selected + total_slots - 1) % total_slots
                                     } else {
@@ -3530,7 +3690,7 @@ fn ui(
                             _ => {
                                 if let Some(hk) = crate::hotkeys::map_action_keysym(
                                     keysym,
-                                    (state & xlib::ShiftMask) != 0,
+                                    (state & MOD_SHIFT) != 0,
                                 ) {
                                     if let Some(ca) = hotkey_to_card_action(
                                         hk,
@@ -4264,9 +4424,15 @@ fn ui(
         // remote monitor or the full multi-monitor layout fits the viewer's actual window size
         // and local monitor setup better.
         if auto_pick_pending && monitors_received {
-            let ready_viewport = if let Some(drm) = &drm_presenter {
+            #[cfg(unix)]
+            let drm_viewport = drm_presenter.as_ref().map(|drm| {
                 let (dw, dh) = drm.size();
-                Some((dw, dh, false))
+                (dw, dh, false)
+            });
+            #[cfg(windows)]
+            let drm_viewport: Option<(u32, u32, bool)> = None;
+            let ready_viewport = if let Some(vp) = drm_viewport {
+                Some(vp)
             } else if let Some(canvas) = canvases.values().next() {
                 let settled = last_configure_at
                     .is_some_and(|t| t.elapsed() >= Duration::from_millis(40))
@@ -4386,6 +4552,7 @@ fn ui(
             stats
                 .decoded_sizes
                 .insert(source_id, [entry.width, entry.height]);
+            #[cfg(unix)]
             if let Some(drm) = &mut drm_presenter {
                 let present_start = Instant::now();
                 let dma = match entry.dma {
@@ -4602,22 +4769,29 @@ fn ui(
         if let Some(guard_rem) = stream_guard.next_deadline(sources.is_empty(), &host_status, now) {
             timeout = timeout.min(guard_rem);
         }
-        let timeout_ms = timeout.as_millis().clamp(1, 1000) as i32;
-        pollfds.clear();
-        pollfds.push(libc::pollfd {
-            fd: wake.raw(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        for canvas in canvases.values() {
+        #[cfg(unix)]
+        {
+            let timeout_ms = timeout.as_millis().clamp(1, 1000) as i32;
+            pollfds.clear();
             pollfds.push(libc::pollfd {
-                fd: canvas.window.connection_fd(),
+                fd: wake.raw(),
                 events: libc::POLLIN,
                 revents: 0,
             });
+            for canvas in canvases.values() {
+                pollfds.push(libc::pollfd {
+                    fd: canvas.window.connection_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            unsafe {
+                let _ = libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, timeout_ms);
+            }
         }
-        unsafe {
-            let _ = libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, timeout_ms);
+        #[cfg(windows)]
+        {
+            wake.wait(timeout.clamp(Duration::from_millis(1), Duration::from_secs(1)));
         }
     }
 

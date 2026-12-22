@@ -1,16 +1,22 @@
 mod audio;
-#[cfg(test)]
+#[cfg(all(unix, test))]
 mod bench_gpu;
+#[cfg(unix)]
 mod capture_gpu;
+mod capture_types;
 mod clipboard;
 mod codec;
 mod config;
 mod connection;
+#[cfg(unix)]
 mod cuda;
 mod cursor;
+#[cfg(unix)]
 mod desktop;
+#[cfg(unix)]
 mod drm_kms;
 mod gamepad;
+#[cfg(unix)]
 mod graphics;
 mod host;
 mod hotkeys;
@@ -19,11 +25,30 @@ mod mirror_guard;
 mod overlay;
 mod protocol;
 mod rate;
+#[cfg(unix)]
 mod uinput;
+#[cfg(unix)]
 mod vaapi;
 mod viewer;
+#[cfg(unix)]
 mod wayland;
+#[cfg(unix)]
 mod wayland_viewer;
+#[cfg(windows)]
+mod win32_audio;
+#[cfg(windows)]
+mod win32_clipboard;
+#[cfg(windows)]
+mod win32_desktop;
+#[cfg(windows)]
+mod win32_gamepad;
+#[cfg(windows)]
+mod win32_host;
+mod win32_keymap;
+#[cfg(windows)]
+mod win32_viewer;
+mod window_event;
+#[cfg(unix)]
 mod x11;
 
 use anyhow::{Context, Result, ensure};
@@ -319,6 +344,7 @@ enum Command {
     },
 }
 
+#[cfg(unix)]
 fn probe_viewer_refresh_hz() -> Option<u32> {
     if wayland_viewer::should_use_wayland_viewer()
         && let Ok(wl) = wayland::WaylandDisplay::open()
@@ -334,8 +360,16 @@ fn probe_viewer_refresh_hz() -> Option<u32> {
     None
 }
 
+#[cfg(windows)]
+fn probe_viewer_refresh_hz() -> Option<u32> {
+    win32_desktop::probe_viewer_refresh_hz()
+}
+
 fn main() -> Result<()> {
+    #[cfg(unix)]
     vaapi::configure_process_env();
+    #[cfg(windows)]
+    win32_desktop::enable_per_monitor_dpi_awareness();
     let cli = Cli::parse_default();
     if let Command::Config { action } = cli.command {
         return run_config_command(action, cli.config.as_deref(), cli.no_config);
@@ -352,8 +386,12 @@ fn main() -> Result<()> {
     if matches!(command, Command::Host { .. })
         || matches!(command, Command::Bootstrap { ref session, local, .. } if connection::needs_oneshot_host(session, local))
     {
+        #[cfg(unix)]
         desktop::prepare_host()?;
+        #[cfg(windows)]
+        win32_desktop::prepare_host()?;
     }
+    #[cfg(unix)]
     if let Err(e) = x11::init() {
         let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
         if !on_wayland {
@@ -361,7 +399,10 @@ fn main() -> Result<()> {
         }
     }
     if matches!(command, Command::ProbeDisplay) {
+        #[cfg(unix)]
         return desktop::probe();
+        #[cfg(windows)]
+        return win32_desktop::probe();
     }
     ffmpeg_next::init()?;
     ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Error);
@@ -678,7 +719,16 @@ async fn run(command: Command, cfg: config::Config) -> Result<()> {
             no_relay,
             local,
         } => connection::bootstrap_stdio(&session, no_relay, local).await,
-        Command::ProbeDisplay => desktop::probe(),
+        Command::ProbeDisplay => {
+            #[cfg(unix)]
+            {
+                desktop::probe()
+            }
+            #[cfg(windows)]
+            {
+                win32_desktop::probe()
+            }
+        }
         Command::Config { .. } => unreachable!("handled before runtime startup"),
         Command::Sources { target } => {
             let (resolved, _) = cfg.resolve_target(&target);
@@ -699,8 +749,17 @@ async fn run(command: Command, cfg: config::Config) -> Result<()> {
                     resolved_target.destination == "local",
                     "--pick is only supported with the local target"
                 );
-                request.selection =
-                    Selection::Window(tokio::task::spawn_blocking(x11::pick_window).await??);
+                #[cfg(unix)]
+                {
+                    request.selection =
+                        Selection::Window(tokio::task::spawn_blocking(x11::pick_window).await??);
+                }
+                #[cfg(windows)]
+                {
+                    request.selection = Selection::Window(
+                        tokio::task::spawn_blocking(win32_host::pick_window).await??,
+                    );
+                }
             }
             options.duration = duration;
             options.stats_path = stats;
@@ -713,7 +772,16 @@ async fn run(command: Command, cfg: config::Config) -> Result<()> {
             report,
             duration,
             stress,
-        } => x11::fixture(windows, report, duration, parent, stress),
+        } => {
+            #[cfg(unix)]
+            {
+                x11::fixture(windows, report, duration, parent, stress)
+            }
+            #[cfg(windows)]
+            {
+                win32_host::fixture(windows, report, duration, parent, stress)
+            }
+        }
     }
 }
 
@@ -729,6 +797,7 @@ fn resolve_input_mode(
     (enabled, isolated)
 }
 
+#[cfg(unix)]
 fn local_hostname() -> Option<String> {
     let mut buf = [0u8; 256];
     let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
@@ -740,6 +809,11 @@ fn local_hostname() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(windows)]
+fn local_hostname() -> Option<String> {
+    win32_desktop::local_hostname()
 }
 
 fn extract_ssh_host(destination: &str) -> Option<&str> {

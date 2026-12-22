@@ -370,7 +370,8 @@ pub struct StreamRequest {
 }
 
 impl StreamRequest {
-    const KNOWN_CAPTURES: &'static [&'static str] = &["", "auto", "x11", "kms", "pipewire"];
+    const KNOWN_CAPTURES: &'static [&'static str] =
+        &["", "auto", "x11", "kms", "pipewire", "dxgi", "wgc", "gdi"];
     const KNOWN_QUALITIES: &'static [&'static str] = &["", "auto", "fast", "balanced", "high"];
     const KNOWN_ENCODERS: &'static [&'static str] = &[
         "auto",
@@ -385,6 +386,11 @@ impl StreamRequest {
         "h264_qsv",
         "hevc_qsv",
         "av1_qsv",
+        "h264_amf",
+        "hevc_amf",
+        "av1_amf",
+        "h264_mf",
+        "hevc_mf",
         "libx264",
     ];
 
@@ -781,6 +787,8 @@ pub const KNOWN_SCREEN_LOCKERS: &[&str] = &[
     "kscreenlocker",
     "swaylock",
     "hyprlock",
+    "winlogon",
+    "logonui",
 ];
 
 fn matches_locker_token(token: &str, locker: &str) -> bool {

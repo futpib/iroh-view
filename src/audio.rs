@@ -1,5 +1,8 @@
 use crate::protocol::{MIC_AUDIO_SOURCE, MediaFrame};
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::Result;
+#[cfg(unix)]
+use anyhow::{Context as _, bail, ensure};
+#[cfg(unix)]
 use libpulse_binding::{
     context::{Context, FlagSet, State as ContextState},
     def::{BufferAttr, INVALID_INDEX},
@@ -8,13 +11,22 @@ use libpulse_binding::{
     sample::{Format, Spec},
     stream::Direction,
 };
+#[cfg(unix)]
 use libpulse_simple_binding::Simple;
+#[cfg(unix)]
 use std::{
     cell::Cell,
     rc::Rc,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::{Duration, Instant},
+    sync::atomic::AtomicU64,
+    time::Instant,
 };
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+#[cfg(windows)]
+pub use crate::win32_audio::{Capture, MicCapture, Playback, VirtualMic};
 
 /// Peak PCM amplitude (out of 32768) at or below which a 10 ms desktop-monitor frame is treated
 /// as silent. 2 LSB (~-84 dBFS) ignores digital zeros and 16-bit mixer dither without clipping
@@ -36,6 +48,7 @@ pub const HANGOVER_FRAMES: u32 = 50;
 /// PulseAudio buffer, resetting the Opus decoder, and sleeping without timer wakeups.
 pub const PLAYBACK_IDLE_TIMEOUT: Duration = Duration::from_millis(250);
 
+#[cfg(unix)]
 static VIRTUAL_MIC_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Hard wire-level gate ensuring viewer microphone datagrams can never be transmitted to the host
@@ -132,6 +145,7 @@ fn audio_idle_skip_enabled() -> bool {
     }
 }
 
+#[cfg(unix)]
 fn stream(direction: Direction) -> Result<Simple> {
     let source =
         std::env::var("IROH_VIEW_AUDIO_SOURCE").unwrap_or_else(|_| "@DEFAULT_MONITOR@".into());
@@ -163,6 +177,7 @@ fn stream(direction: Direction) -> Result<Simple> {
     )?)
 }
 
+#[cfg(unix)]
 fn mono_stream(direction: Direction, device: Option<&str>, desc: &str) -> Result<Simple> {
     let spec = Spec {
         format: Format::S16NE,
@@ -189,7 +204,7 @@ fn mono_stream(direction: Direction, device: Option<&str>, desc: &str) -> Result
     )?)
 }
 
-struct AudioEncoder {
+pub(crate) struct AudioEncoder {
     encoder: opus::Encoder,
     gate: SilenceGate,
     source_id: u64,
@@ -197,7 +212,11 @@ struct AudioEncoder {
 }
 
 impl AudioEncoder {
-    fn new(channels: opus::Channels, source_id: u64, gate: SilenceGate) -> Result<Self> {
+    pub(crate) fn new(
+        channels: opus::Channels,
+        source_id: u64,
+        gate: SilenceGate,
+    ) -> Result<Self> {
         Ok(Self {
             encoder: opus::Encoder::new(48000, channels, opus::Application::LowDelay)?,
             gate,
@@ -206,7 +225,7 @@ impl AudioEncoder {
         })
     }
 
-    fn encode_pcm(&mut self, pcm: &[i16], peak: u16) -> Result<Option<MediaFrame>> {
+    pub(crate) fn encode_pcm(&mut self, pcm: &[i16], peak: u16) -> Result<Option<MediaFrame>> {
         let resumed = match self.gate.observe(peak) {
             GateDecision::Suppress => return Ok(None),
             GateDecision::Emit { resumed } => resumed,
@@ -225,6 +244,7 @@ impl AudioEncoder {
     }
 }
 
+#[cfg(unix)]
 pub struct Capture {
     stream: Simple,
     encoder: AudioEncoder,
@@ -232,6 +252,7 @@ pub struct Capture {
     pcm: [i16; 960],
 }
 
+#[cfg(unix)]
 impl Capture {
     pub fn new() -> Result<Self> {
         Ok(Self {
@@ -256,12 +277,14 @@ impl Capture {
     }
 }
 
+#[cfg(unix)]
 pub struct Playback {
     stream: Simple,
     decoder: opus::Decoder,
     pcm: [i16; 1920],
 }
 
+#[cfg(unix)]
 impl Playback {
     pub fn new() -> Result<Self> {
         Ok(Self {
@@ -296,6 +319,7 @@ impl Playback {
 /// Opt-in viewer-side microphone capture (mono 48 kHz Opus, 10 ms frames with silence suppression).
 /// Only constructed when the user explicitly opts in during a session; dropping it immediately
 /// closes the PulseAudio/PipeWire capture stream.
+#[cfg(unix)]
 pub struct MicCapture {
     stream: Simple,
     encoder: AudioEncoder,
@@ -303,6 +327,7 @@ pub struct MicCapture {
     pcm: [i16; 480],
 }
 
+#[cfg(unix)]
 impl MicCapture {
     pub fn new() -> Result<Self> {
         let source = std::env::var("IROH_VIEW_MIC_SOURCE")
@@ -333,6 +358,7 @@ impl MicCapture {
     }
 }
 
+#[cfg(unix)]
 fn pulse_connect(name: &str) -> Result<(Mainloop, Context)> {
     let mut mainloop = Mainloop::new().context("failed to initialize PulseAudio mainloop")?;
     let mut context =
@@ -363,6 +389,7 @@ fn pulse_connect(name: &str) -> Result<(Mainloop, Context)> {
     }
 }
 
+#[cfg(unix)]
 fn pulse_load_module(
     mainloop: &mut Mainloop,
     context: &mut Context,
@@ -393,6 +420,7 @@ fn pulse_load_module(
     }
 }
 
+#[cfg(unix)]
 fn pulse_unload_modules(modules: &[u32]) {
     if modules.is_empty() {
         return;
@@ -415,6 +443,7 @@ fn pulse_unload_modules(modules: &[u32]) {
 /// Host-side virtual microphone backed by PulseAudio/PipeWire `module-null-sink` +
 /// `module-remap-source`. Decodes incoming mono Opus packets from an opted-in viewer and feeds
 /// them into the virtual microphone source; unloading happens automatically on drop.
+#[cfg(unix)]
 pub struct VirtualMic {
     stream: Option<Simple>,
     decoder: opus::Decoder,
@@ -424,6 +453,7 @@ pub struct VirtualMic {
     description: String,
 }
 
+#[cfg(unix)]
 impl VirtualMic {
     pub fn new() -> Result<Self> {
         let pid = std::process::id();
@@ -518,6 +548,7 @@ impl VirtualMic {
     }
 }
 
+#[cfg(unix)]
 impl Drop for VirtualMic {
     fn drop(&mut self) {
         // Close the playback stream first so PulseAudio/PipeWire unloads the sink cleanly.

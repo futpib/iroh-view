@@ -1,4 +1,9 @@
-use crate::{graphics::Egl, protocol::TouchPhase};
+pub use crate::window_event::WindowEvent;
+use crate::{
+    graphics::Egl,
+    protocol::TouchPhase,
+    window_event::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER},
+};
 use anyhow::{Result, bail, ensure};
 use std::{
     collections::HashMap,
@@ -7,47 +12,11 @@ use std::{
     sync::OnceLock,
 };
 
-/// Platform-independent viewer window event emitted by both X11 (`GlWindow`) and native Wayland
-/// (`WaylandWindow`) backends.
-#[derive(Clone, Debug)]
-pub enum WindowEvent {
-    Close,
-    Expose,
-    Configure,
-    Unmap,
-    /// Emitted when window visibility changes (e.g. minimized, switched workspace, fully obscured,
-    /// or Wayland `xdg_toplevel::suspended`).
-    Visibility(bool),
-    FocusIn,
-    FocusOut { synthetic_grab: bool },
-    Enter,
-    Leave,
-    Motion { x: i32, y: i32 },
-    Button { button: u32, down: bool, x: i32, y: i32, state: u32 },
-    Key { keysym: u64, keycode: u32, state: u32, down: bool, time: u32 },
-    Touch {
-        id: i32,
-        phase: TouchPhase,
-        x: i32,
-        y: i32,
-        major: Option<u32>,
-        minor: Option<u32>,
-        orientation: Option<i32>,
-        pressure: Option<u16>,
-    },
-}
-
 // ============================================================================
 // Dynamic libwayland-client, libwayland-egl, and libxkbcommon bindings
 // ============================================================================
 
 const WL_MARSHAL_FLAG_DESTROY: u32 = 1 << 0;
-
-// X11-compatible modifier masks expected by crate::hotkeys.
-const MOD_SHIFT: u32 = 1 << 0;
-const MOD_CTRL: u32 = 1 << 2;
-const MOD_ALT: u32 = 1 << 3;
-const MOD_SUPER: u32 = 1 << 6;
 
 #[repr(C)]
 struct WlArray {

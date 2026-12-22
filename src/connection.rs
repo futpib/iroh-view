@@ -1,4 +1,6 @@
-use crate::{protocol::*, x11};
+use crate::protocol::*;
+#[cfg(unix)]
+use crate::x11;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use iroh::{
@@ -6,21 +8,23 @@ use iroh::{
     endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets},
 };
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::{
     fs::OpenOptions,
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, PermissionsExt},
     },
+};
+use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    net::UnixStream,
-    process::{Child, Command},
-};
+#[cfg(unix)]
+use tokio::net::UnixStream;
+use tokio::process::{Child, Command};
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct Target {
@@ -58,6 +62,7 @@ pub struct SessionInfo {
     pub root: u64,
 }
 
+#[cfg(unix)]
 pub fn runtime_dir() -> Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -82,6 +87,11 @@ pub fn runtime_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+#[cfg(windows)]
+pub fn runtime_dir() -> Result<PathBuf> {
+    crate::win32_desktop::runtime_dir()
+}
+
 pub fn validate_session(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
@@ -94,6 +104,7 @@ pub fn validate_session(name: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub fn session_name() -> Result<String> {
     if crate::desktop::is_wayland_host()
         || (std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty())
@@ -133,6 +144,12 @@ pub fn session_name() -> Result<String> {
     })
 }
 
+#[cfg(windows)]
+pub fn session_name() -> Result<String> {
+    Ok("win32".to_owned())
+}
+
+#[allow(dead_code)]
 pub(crate) fn local_display(display: &str) -> Result<(u32, u32)> {
     let suffix = display
         .strip_prefix(':')
@@ -146,6 +163,7 @@ pub(crate) fn local_display(display: &str) -> Result<(u32, u32)> {
     ))
 }
 
+#[cfg(unix)]
 pub fn socket_path(name: &str) -> Result<PathBuf> {
     validate_session(name)?;
     Ok(runtime_dir()?.join(format!("{name}.sock")))
@@ -183,6 +201,7 @@ pub async fn endpoint(no_relay: bool) -> Result<Endpoint> {
 
 /// Check whether a published session socket in `dir` has a live host process behind it
 /// without spuriously connecting to a running host's listener.
+#[cfg(unix)]
 fn is_session_live(dir: &Path, name: &str) -> bool {
     let lock_path = dir.join(format!("{name}.lock"));
     if let Ok(lock) = OpenOptions::new().write(true).open(&lock_path) {
@@ -193,6 +212,12 @@ fn is_session_live(dir: &Path, name: &str) -> bool {
     std::os::unix::net::UnixStream::connect(dir.join(format!("{name}.sock"))).is_ok()
 }
 
+#[cfg(windows)]
+fn is_session_live(_dir: &Path, name: &str) -> bool {
+    crate::win32_desktop::is_session_lock_held(name)
+}
+
+#[cfg(unix)]
 fn find_live_sessions(dir: &Path) -> Result<Vec<String>> {
     let mut names = Vec::new();
     let entries = match std::fs::read_dir(dir) {
@@ -214,6 +239,28 @@ fn find_live_sessions(dir: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
+#[cfg(windows)]
+fn find_live_sessions(dir: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+        Err(e) => return Err(e.into()),
+    };
+    for e in entries {
+        let p = e?.path();
+        if p.extension().is_some_and(|x| x == "json")
+            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            && validate_session(stem).is_ok()
+            && is_session_live(dir, stem)
+        {
+            names.push(stem.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 fn read_session_info(dir: &Path, name: &str) -> Result<SessionInfo> {
     let bytes = std::fs::read(dir.join(format!("{name}.json")))
         .with_context(|| format!("missing metadata for published session '{name}'"))?;
@@ -221,17 +268,20 @@ fn read_session_info(dir: &Path, name: &str) -> Result<SessionInfo> {
         .with_context(|| format!("invalid metadata for published session '{name}'"))
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 struct X11Identity {
     display: (u32, u32),
     root: u64,
 }
 
+#[cfg(unix)]
 struct LocalDisplayProbe {
     wayland_display: Option<String>,
     x11: Option<Result<X11Identity, String>>,
 }
 
+#[cfg(unix)]
 impl LocalDisplayProbe {
     fn new() -> Self {
         Self {
@@ -271,6 +321,20 @@ impl LocalDisplayProbe {
     }
 }
 
+#[cfg(windows)]
+struct LocalDisplayProbe;
+
+#[cfg(windows)]
+impl LocalDisplayProbe {
+    fn new() -> Self {
+        Self
+    }
+
+    fn verify(&mut self, _info: &SessionInfo) -> Result<()> {
+        Ok(())
+    }
+}
+
 fn find_live_sessions_for_bootstrap(dir: &Path, local: bool) -> Result<Vec<String>> {
     let live = find_live_sessions(dir)?;
     if !local {
@@ -305,6 +369,7 @@ pub fn needs_oneshot_host(session: &str, local: bool) -> bool {
     }
 }
 
+#[cfg(unix)]
 pub async fn bootstrap_stdio(session: &str, no_relay: bool, local: bool) -> Result<()> {
     validate_session(session)?;
     let request: BootstrapRequest = tokio::time::timeout(
@@ -377,8 +442,116 @@ pub async fn bootstrap_stdio(session: &str, no_relay: bool, local: bool) -> Resu
     Ok(())
 }
 
+#[cfg(windows)]
+async fn connect_windows_pipe(
+    name: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let pipe = crate::win32_desktop::pipe_name(name)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match ClientOptions::new().open(&pipe) {
+            Ok(client) => return Ok(client),
+            Err(e) if e.raw_os_error() == Some(231 /* ERROR_PIPE_BUSY */) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(e);
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub async fn bootstrap_stdio(session: &str, no_relay: bool, local: bool) -> Result<()> {
+    validate_session(session)?;
+    let request: BootstrapRequest = tokio::time::timeout(
+        Duration::from_secs(30),
+        read_message(&mut tokio::io::stdin()),
+    )
+    .await??;
+
+    let mut live_pipe = None;
+    if session == "auto" {
+        let live = match runtime_dir() {
+            Ok(dir) => find_live_sessions_for_bootstrap(&dir, local)?,
+            Err(_) => Vec::new(),
+        };
+        if live.len() > 1 {
+            bail!(
+                "specify --session; found {} live published graphical sessions ({})",
+                live.len(),
+                live.join(", ")
+            );
+        }
+        if let Some(name) = live.into_iter().next() {
+            match connect_windows_pipe(&name).await {
+                Ok(client) => live_pipe = Some(client),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if live_pipe.is_none() {
+            return crate::host::run_oneshot(
+                request.client,
+                request.app_version,
+                request.capabilities,
+                no_relay,
+            )
+            .await;
+        }
+    } else {
+        let dir = runtime_dir()?;
+        if local {
+            if !is_session_live(&dir, session) {
+                bail!("{}", session_not_published_msg(session));
+            }
+            let info = read_session_info(&dir, session)?;
+            LocalDisplayProbe::new().verify(&info)?;
+        }
+        let client = connect_windows_pipe(session)
+            .await
+            .with_context(|| session_not_published_msg(session))?;
+        live_pipe = Some(client);
+    }
+
+    let mut pipe = live_pipe.unwrap();
+    write_message(&mut pipe, &request).await?;
+    let reply: BootstrapReply =
+        tokio::time::timeout(Duration::from_secs(15), read_message(&mut pipe)).await??;
+    write_message(&mut tokio::io::stdout(), &reply).await?;
+    Ok(())
+}
+
+fn is_shell_safe_unquoted(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./\\:-".contains(&b))
+}
+
+fn is_windows_path(s: &str) -> bool {
+    s.contains('\\')
+        || s.to_ascii_lowercase().ends_with(".exe")
+        || (s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':')
+}
+
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Format a remote binary/argument so it works identically across POSIX `sh`/`bash`/`zsh`,
+/// Windows OpenSSH with `cmd.exe`, AND Windows OpenSSH with `powershell.exe` when safe
+/// unquoted characters are used, while safely quoting paths containing spaces or metacharacters.
+fn format_remote_arg(s: &str) -> String {
+    if is_shell_safe_unquoted(s) {
+        s.to_owned()
+    } else if is_windows_path(s) {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        shell_quote(s)
+    }
 }
 
 pub async fn close_child(child: &mut Option<Child>) {
@@ -438,8 +611,8 @@ fn build_bootstrap_command(
         }
         let mut remote_cmd = format!(
             "{} bootstrap --session {}",
-            shell_quote(&target.remote_binary),
-            shell_quote(session)
+            format_remote_arg(&target.remote_binary),
+            format_remote_arg(session)
         );
         if no_relay {
             remote_cmd.push_str(" --no-relay");
@@ -581,7 +754,23 @@ mod tests {
     #[test]
     fn quotes_remote_executable_without_shell_expansion() {
         assert_eq!(shell_quote("/tmp/a'b $(x)"), "'/tmp/a'\\''b $(x)'");
+        // Safe binary/session tokens stay unquoted so POSIX sh, Windows cmd.exe, and PowerShell all accept them.
+        assert_eq!(format_remote_arg("iroh-view"), "iroh-view");
+        assert_eq!(format_remote_arg("/opt/iroh-view"), "/opt/iroh-view");
+        assert_eq!(
+            format_remote_arg(r"C:\Tools\iroh-view.exe"),
+            r"C:\Tools\iroh-view.exe"
+        );
+        assert_eq!(
+            format_remote_arg(r"C:\Program Files\iroh-view\iroh-view.exe"),
+            r#""C:\Program Files\iroh-view\iroh-view.exe""#
+        );
+        assert_eq!(
+            format_remote_arg("/tmp/a'b $(x)"),
+            "'/tmp/a'\\''b $(x)'"
+        );
     }
+    #[cfg(unix)]
     #[test]
     fn find_live_sessions_ignores_stale_sockets_and_detects_flocked_hosts() {
         let dir = tempfile::tempdir().unwrap();
@@ -656,7 +845,7 @@ mod tests {
         assert!(args.contains(&"Port=2222".to_owned()));
         assert_eq!(
             args.last().unwrap(),
-            "'/opt/iroh-view' bootstrap --session 'auto' --no-relay"
+            "/opt/iroh-view bootstrap --session auto --no-relay"
         );
 
         let iroh_ssh_target = ResolvedTarget {
@@ -677,7 +866,7 @@ mod tests {
         assert!(args.contains(&"ProxyCommand=iroh-ssh proxy %h".to_owned()));
         assert_eq!(
             args.last().unwrap(),
-            "'iroh-view' bootstrap --session 'desk'"
+            "iroh-view bootstrap --session desk"
         );
     }
 }

@@ -1,12 +1,15 @@
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{
-        OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
     time::{Duration, Instant},
 };
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+#[cfg(unix)]
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -26,6 +29,7 @@ pub const MASK_BORDER_PIXEL_24: u32 = 0x003a_3d4d;
 pub const MASK_BORDER_PIXEL_32: u32 = 0xff3a_3d4d;
 const MASK_BORDER_PX: u32 = 2;
 
+#[cfg(unix)]
 const REFRESH_FALLBACK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +176,7 @@ impl Rect {
         out
     }
 
+    #[cfg(unix)]
     pub fn to_x11_rect(self) -> Option<Rectangle> {
         let x = i16::try_from(self.x).ok()?;
         let y = i16::try_from(self.y).ok()?;
@@ -512,6 +517,7 @@ pub fn is_enabled(requested: bool) -> bool {
 ///
 /// Subscribes to `SubstructureNotify` on the root window so steady-state frames incur zero X11
 /// round trips, while window drags, resizes, maps, unmaps, and restacking refresh immediately.
+#[cfg(unix)]
 pub struct X11MirrorGuard {
     conn: RustConnection,
     root: u32,
@@ -526,6 +532,7 @@ pub struct X11MirrorGuard {
     was_masked: bool,
 }
 
+#[cfg(unix)]
 impl X11MirrorGuard {
     pub fn open(capture: Rect) -> Result<Self> {
         Self::open_display(None, capture, 1)
@@ -963,6 +970,7 @@ mod tests {
         assert_eq!(pixel(20, 20), [hatch[2], hatch[1], hatch[0], hatch[3]]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn hidpi_xft_dpi_parsing_and_scaled_mask_badges() {
         assert_eq!(
@@ -985,6 +993,7 @@ mod tests {
         assert_eq!((badges[0].width, badges[0].height), (640, 192));
     }
 
+    #[cfg(unix)]
     #[test]
     fn live_xvfb_masks_viewer_respects_z_order_tracks_moves_and_reparenting() {
         use std::process::{Child, Command, Stdio};

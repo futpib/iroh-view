@@ -5,10 +5,15 @@
 //! the viewer, and zero CPU is used while no gamepad is attached or idle (`poll` on `inotify` +
 //! `evdev` + `eventfd`).
 
-use crate::protocol::{ClientMessage, Input};
+#[cfg(unix)]
+use crate::protocol::ClientMessage;
+use crate::protocol::Input;
+#[cfg(unix)]
 use anyhow::{Context, Result, ensure};
+use std::collections::HashMap;
+#[cfg(unix)]
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     ffi::CStr,
     fs::{File, OpenOptions},
     os::{
@@ -21,6 +26,11 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+#[cfg(windows)]
+pub use crate::win32_gamepad::{HostGamepadManager, ViewerGamepadManager};
+#[cfg(unix)]
+pub use unix_gamepad::{HostGamepadManager, ViewerGamepadManager};
 
 pub const MAX_GAMEPAD_SLOTS: usize = 4;
 
@@ -94,128 +104,132 @@ const XBOX360_PRODUCT: u16 = 0x028e;
 const XBOX360_VERSION: u16 = 0x0110;
 const UINPUT_MAX_NAME_SIZE: usize = 80;
 
-// Linux <asm-generic/ioctl.h> encoding (identical on x86_64 and aarch64)
-const IOC_WRITE: u32 = 1;
-const IOC_READ: u32 = 2;
+#[cfg(unix)]
+mod unix_ioctls {
+    use super::*;
 
-const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::Ioctl {
+// Linux <asm-generic/ioctl.h> encoding (identical on x86_64 and aarch64)
+pub const IOC_WRITE: u32 = 1;
+pub const IOC_READ: u32 = 2;
+
+pub const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::Ioctl {
     ((dir << 30) | ((size as u32) << 16) | ((ty as u32) << 8) | (nr as u32)) as libc::Ioctl
 }
 
-const UI_DEV_CREATE: libc::Ioctl = ioc(0, b'U', 1, 0);
-const UI_DEV_DESTROY: libc::Ioctl = ioc(0, b'U', 2, 0);
-const UI_DEV_SETUP: libc::Ioctl = ioc(IOC_WRITE, b'U', 3, std::mem::size_of::<UinputSetup>());
-const UI_ABS_SETUP: libc::Ioctl = ioc(IOC_WRITE, b'U', 4, std::mem::size_of::<UinputAbsSetup>());
-const UI_SET_EVBIT: libc::Ioctl = ioc(IOC_WRITE, b'U', 100, std::mem::size_of::<libc::c_int>());
-const UI_SET_KEYBIT: libc::Ioctl = ioc(IOC_WRITE, b'U', 101, std::mem::size_of::<libc::c_int>());
-const UI_SET_ABSBIT: libc::Ioctl = ioc(IOC_WRITE, b'U', 103, std::mem::size_of::<libc::c_int>());
-const UI_SET_FFBIT: libc::Ioctl = ioc(IOC_WRITE, b'U', 107, std::mem::size_of::<libc::c_int>());
-const UI_BEGIN_FF_UPLOAD: libc::Ioctl = ioc(
+pub const UI_DEV_CREATE: libc::Ioctl = ioc(0, b'U', 1, 0);
+pub const UI_DEV_DESTROY: libc::Ioctl = ioc(0, b'U', 2, 0);
+pub const UI_DEV_SETUP: libc::Ioctl = ioc(IOC_WRITE, b'U', 3, std::mem::size_of::<UinputSetup>());
+pub const UI_ABS_SETUP: libc::Ioctl = ioc(IOC_WRITE, b'U', 4, std::mem::size_of::<UinputAbsSetup>());
+pub const UI_SET_EVBIT: libc::Ioctl = ioc(IOC_WRITE, b'U', 100, std::mem::size_of::<libc::c_int>());
+pub const UI_SET_KEYBIT: libc::Ioctl = ioc(IOC_WRITE, b'U', 101, std::mem::size_of::<libc::c_int>());
+pub const UI_SET_ABSBIT: libc::Ioctl = ioc(IOC_WRITE, b'U', 103, std::mem::size_of::<libc::c_int>());
+pub const UI_SET_FFBIT: libc::Ioctl = ioc(IOC_WRITE, b'U', 107, std::mem::size_of::<libc::c_int>());
+pub const UI_BEGIN_FF_UPLOAD: libc::Ioctl = ioc(
     IOC_READ | IOC_WRITE,
     b'U',
     200,
     std::mem::size_of::<UinputFfUpload>(),
 );
-const UI_END_FF_UPLOAD: libc::Ioctl = ioc(
+pub const UI_END_FF_UPLOAD: libc::Ioctl = ioc(
     IOC_WRITE,
     b'U',
     201,
     std::mem::size_of::<UinputFfUpload>(),
 );
-const UI_BEGIN_FF_ERASE: libc::Ioctl = ioc(
+pub const UI_BEGIN_FF_ERASE: libc::Ioctl = ioc(
     IOC_READ | IOC_WRITE,
     b'U',
     202,
     std::mem::size_of::<UinputFfErase>(),
 );
-const UI_END_FF_ERASE: libc::Ioctl = ioc(
+pub const UI_END_FF_ERASE: libc::Ioctl = ioc(
     IOC_WRITE,
     b'U',
     203,
     std::mem::size_of::<UinputFfErase>(),
 );
 
-const EVIOCSFF: libc::Ioctl = ioc(IOC_WRITE, b'E', 0x80, std::mem::size_of::<FfEffect>());
-const EVIOCRMFF: libc::Ioctl = ioc(IOC_WRITE, b'E', 0x81, std::mem::size_of::<libc::c_int>());
+pub const EVIOCSFF: libc::Ioctl = ioc(IOC_WRITE, b'E', 0x80, std::mem::size_of::<FfEffect>());
+pub const EVIOCRMFF: libc::Ioctl = ioc(IOC_WRITE, b'E', 0x81, std::mem::size_of::<libc::c_int>());
 
-const fn eviocgname(len: usize) -> libc::Ioctl {
+pub const fn eviocgname(len: usize) -> libc::Ioctl {
     ioc(IOC_READ, b'E', 0x06, len)
 }
 
-const fn eviocgkey(len: usize) -> libc::Ioctl {
+pub const fn eviocgkey(len: usize) -> libc::Ioctl {
     ioc(IOC_READ, b'E', 0x18, len)
 }
 
-const fn eviocgbit(ev: u8, len: usize) -> libc::Ioctl {
+pub const fn eviocgbit(ev: u8, len: usize) -> libc::Ioctl {
     ioc(IOC_READ, b'E', 0x20 + ev, len)
 }
 
-const fn eviocgabs(abs: u8) -> libc::Ioctl {
+pub const fn eviocgabs(abs: u8) -> libc::Ioctl {
     ioc(IOC_READ, b'E', 0x40 + abs, std::mem::size_of::<libc::input_absinfo>())
 }
 
 #[repr(C)]
-struct UinputSetup {
-    id: libc::input_id,
-    name: [libc::c_char; UINPUT_MAX_NAME_SIZE],
-    ff_effects_max: u32,
+pub struct UinputSetup {
+    pub id: libc::input_id,
+    pub name: [libc::c_char; UINPUT_MAX_NAME_SIZE],
+    pub ff_effects_max: u32,
 }
 
 #[repr(C)]
-struct UinputAbsSetup {
-    code: u16,
-    _pad: u16,
-    absinfo: libc::input_absinfo,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct FfTrigger {
-    button: u16,
-    interval: u16,
+pub struct UinputAbsSetup {
+    pub code: u16,
+    pub _pad: u16,
+    pub absinfo: libc::input_absinfo,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct FfReplay {
-    length: u16,
-    delay: u16,
+pub struct FfTrigger {
+    pub button: u16,
+    pub interval: u16,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct FfRumbleEffect {
-    strong_magnitude: u16,
-    weak_magnitude: u16,
+pub struct FfReplay {
+    pub length: u16,
+    pub delay: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FfRumbleEffect {
+    pub strong_magnitude: u16,
+    pub weak_magnitude: u16,
 }
 
 /// Binary-compatible with Linux `struct ff_effect` (48 bytes on 64-bit, 44 bytes on 32-bit).
 #[repr(C)]
 #[derive(Clone, Copy)]
-union FfEffectUnion {
-    rumble: FfRumbleEffect,
+pub union FfEffectUnion {
+    pub rumble: FfRumbleEffect,
     /// `ff_periodic_effect` contains a pointer (`custom_data: *mut i16`), fixing both alignment
     /// and union size (32 bytes on 64-bit, 28 bytes on 32-bit) across architectures.
-    _pad: [usize; 4],
+    pub _pad: [usize; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct FfEffect {
-    effect_type: u16,
-    id: i16,
-    direction: u16,
-    trigger: FfTrigger,
-    replay: FfReplay,
-    u: FfEffectUnion,
+pub struct FfEffect {
+    pub effect_type: u16,
+    pub id: i16,
+    pub direction: u16,
+    pub trigger: FfTrigger,
+    pub replay: FfReplay,
+    pub u: FfEffectUnion,
 }
 
 impl FfEffect {
-    fn zeroed() -> Self {
+    pub fn zeroed() -> Self {
         unsafe { std::mem::zeroed() }
     }
 
-    fn rumble(id: i16, strong: u16, weak: u16, length_ms: u16) -> Self {
+    pub fn rumble(id: i16, strong: u16, weak: u16, length_ms: u16) -> Self {
         let mut e = Self::zeroed();
         e.effect_type = FF_RUMBLE;
         e.id = id;
@@ -234,19 +248,22 @@ impl FfEffect {
 }
 
 #[repr(C)]
-struct UinputFfUpload {
-    request_id: u32,
-    retval: i32,
-    effect: FfEffect,
-    old: FfEffect,
+pub struct UinputFfUpload {
+    pub request_id: u32,
+    pub retval: i32,
+    pub effect: FfEffect,
+    pub old: FfEffect,
 }
 
 #[repr(C)]
-struct UinputFfErase {
-    request_id: u32,
-    retval: i32,
-    effect_id: u32,
+pub struct UinputFfErase {
+    pub request_id: u32,
+    pub retval: i32,
+    pub effect_id: u32,
 }
+}
+#[cfg(unix)]
+use unix_ioctls::*;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GamepadSnapshot {
@@ -544,11 +561,15 @@ impl RumbleTable {
     }
 }
 
+#[cfg(unix)]
+mod unix_gamepad {
+    use super::*;
+
 // ============================================================================
 // Host side: lazy `/dev/uinput` virtual Xbox 360 gamepad + FF_RUMBLE reader
 // ============================================================================
 
-fn ev(type_: u16, code: u16, value: i32) -> libc::input_event {
+pub(super) fn ev(type_: u16, code: u16, value: i32) -> libc::input_event {
     libc::input_event {
         time: libc::timeval {
             tv_sec: 0,
@@ -560,7 +581,7 @@ fn ev(type_: u16, code: u16, value: i32) -> libc::input_event {
     }
 }
 
-fn write_events(file: &File, events: &[libc::input_event]) -> Result<()> {
+pub(super) fn write_events(file: &File, events: &[libc::input_event]) -> Result<()> {
     if events.is_empty() {
         return Ok(());
     }
@@ -591,7 +612,7 @@ fn write_events(file: &File, events: &[libc::input_event]) -> Result<()> {
     Ok(())
 }
 
-fn ioctl_ok(fd: RawFd, req: libc::Ioctl, arg: libc::c_ulong) -> Result<()> {
+pub(super) fn ioctl_ok(fd: RawFd, req: libc::Ioctl, arg: libc::c_ulong) -> Result<()> {
     let ret = unsafe { libc::ioctl(fd, req, arg) };
     ensure!(
         ret >= 0,
@@ -601,7 +622,7 @@ fn ioctl_ok(fd: RawFd, req: libc::Ioctl, arg: libc::c_ulong) -> Result<()> {
     Ok(())
 }
 
-fn setup_abs(fd: RawFd, code: u16, min: i32, max: i32, fuzz: i32, flat: i32) -> Result<()> {
+pub(super) fn setup_abs(fd: RawFd, code: u16, min: i32, max: i32, fuzz: i32, flat: i32) -> Result<()> {
     ioctl_ok(fd, UI_SET_ABSBIT, code as libc::c_ulong)?;
     let setup = UinputAbsSetup {
         code,
@@ -1549,10 +1570,13 @@ fn watch_loop(
         }));
     }
 }
+} // mod unix_gamepad
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use super::unix_gamepad::{ev, ioctl_ok, setup_abs, write_events};
 
     #[test]
     fn axis_normalization_handles_xbox_dualshock_and_switch_ranges() {
@@ -1635,6 +1659,7 @@ mod tests {
         assert_eq!(table.stop(), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn host_uinput_virtual_gamepad_lifecycle_when_available() {
         let mut mgr = HostGamepadManager::default();
@@ -1667,6 +1692,7 @@ mod tests {
     /// `/dev/uinput`, verifies `ViewerGamepadManager` hotplugs it via `inotify` + `evdev`,
     /// forwards real button/stick/trigger input to `HostGamepadManager`, delivers `FF_RUMBLE`
     /// feedback back to the simulated physical device, and detects kernel unplug cleanly.
+    #[cfg(unix)]
     #[test]
     fn e2e_kernel_uinput_hotplug_input_and_rumble_round_trip() {
         let Ok(sim_file) = OpenOptions::new()

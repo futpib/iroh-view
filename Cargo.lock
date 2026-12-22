@@ -1623,6 +1623,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "windows",
  "x11-dl",
  "x11rb",
  "zbus",

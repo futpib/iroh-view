@@ -68,13 +68,7 @@ pub fn x11_glx_tfp_policy(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaptureMode {
-    /// X11 DRI3 (`dri3_buffers_from_pixmap`) DMA-BUF snapshot (Intel/AMD Xorg).
-    Dri3,
-    /// Pure X11 pixmap snapshot (no DRI3 export) for zero-copy `GLX_EXT_texture_from_pixmap`.
-    X11Pixmap,
-}
+pub use crate::capture_types::CaptureMode;
 
 struct Slot {
     id: u64,

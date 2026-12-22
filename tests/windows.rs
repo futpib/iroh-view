@@ -84,6 +84,10 @@ fn windows_e2e_oneshot_sources_and_local_viewer_stream_with_fixture() {
         .as_array()
         .expect("Sources array");
     assert!(
+        sources.iter().all(|s| s["id"].as_u64().unwrap_or(0) != 0),
+        "video source ID 0 is reserved for audio and must never be used: {sources:?}"
+    );
+    assert!(
         sources.iter().any(|s| s["kind"] == "layout"),
         "missing layout source in {sources:?}"
     );
@@ -92,14 +96,12 @@ fn windows_e2e_oneshot_sources_and_local_viewer_stream_with_fixture() {
         "missing screen source in {sources:?}"
     );
 
-    // 3. One-shot local GUI viewer streaming primary screen for 4 seconds.
+    // 3. One-shot local GUI viewer streaming default layout (no --screen flag) for 4 seconds.
     let view_out = Command::new(bin())
         .args([
             "--no-config",
             "view",
             "local",
-            "--screen",
-            "primary",
             "--no-audio",
             "--duration",
             "4",

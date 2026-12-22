@@ -1,4 +1,4 @@
-use crate::protocol::{MIC_AUDIO_SOURCE, MediaFrame};
+use crate::protocol::{MediaChannel, MediaFrame};
 use anyhow::Result;
 #[cfg(unix)]
 use anyhow::{Context as _, bail, ensure};
@@ -207,20 +207,14 @@ fn mono_stream(direction: Direction, device: Option<&str>, desc: &str) -> Result
 pub(crate) struct AudioEncoder {
     encoder: opus::Encoder,
     gate: SilenceGate,
-    source_id: u64,
     sequence: u64,
 }
 
 impl AudioEncoder {
-    pub(crate) fn new(
-        channels: opus::Channels,
-        source_id: u64,
-        gate: SilenceGate,
-    ) -> Result<Self> {
+    pub(crate) fn new(channels: opus::Channels, gate: SilenceGate) -> Result<Self> {
         Ok(Self {
             encoder: opus::Encoder::new(48000, channels, opus::Application::LowDelay)?,
             gate,
-            source_id,
             sequence: 0,
         })
     }
@@ -236,7 +230,7 @@ impl AudioEncoder {
         let data = self.encoder.encode_vec(pcm, 1200)?;
         self.sequence += 1;
         Ok(Some(MediaFrame {
-            source: self.source_id,
+            channel: MediaChannel::Audio,
             sequence: self.sequence,
             key: true,
             data,
@@ -257,7 +251,7 @@ impl Capture {
     pub fn new() -> Result<Self> {
         Ok(Self {
             stream: stream(Direction::Record)?,
-            encoder: AudioEncoder::new(opus::Channels::Stereo, 0, SilenceGate::from_env())?,
+            encoder: AudioEncoder::new(opus::Channels::Stereo, SilenceGate::from_env())?,
             bytes: [0u8; 1920],
             pcm: [0i16; 960],
         })
@@ -335,11 +329,7 @@ impl MicCapture {
             .filter(|v| !v.is_empty());
         Ok(Self {
             stream: mono_stream(Direction::Record, source.as_deref(), "viewer microphone")?,
-            encoder: AudioEncoder::new(
-                opus::Channels::Mono,
-                MIC_AUDIO_SOURCE,
-                SilenceGate::for_mic_from_env(),
-            )?,
+            encoder: AudioEncoder::new(opus::Channels::Mono, SilenceGate::for_mic_from_env())?,
             bytes: [0u8; 960],
             pcm: [0i16; 480],
         })
@@ -635,7 +625,6 @@ mod tests {
     fn opus_roundtrip_suppresses_silence_and_resumes_cleanly() {
         let mut enc = AudioEncoder::new(
             opus::Channels::Stereo,
-            0,
             SilenceGate::with_params(true, 2, 4),
         )
         .unwrap();
@@ -700,7 +689,6 @@ mod tests {
     fn mono_mic_opus_roundtrip_suppresses_silence_and_resumes_cleanly() {
         let mut enc = AudioEncoder::new(
             opus::Channels::Mono,
-            MIC_AUDIO_SOURCE,
             SilenceGate::with_params(true, MIC_SILENCE_PEAK_THRESHOLD, 4),
         )
         .unwrap();
@@ -724,7 +712,7 @@ mod tests {
         let mut last_seq = 0;
         for _ in 0..5 {
             let frame = enc.encode_pcm(&tone, tone_peak).unwrap().unwrap();
-            assert_eq!(frame.source, MIC_AUDIO_SOURCE);
+            assert_eq!(frame.channel, MediaChannel::Audio);
             assert_eq!(frame.sequence, last_seq + 1);
             last_seq = frame.sequence;
             assert_eq!(dec.decode(&frame.data, &mut out, false).unwrap(), 480);
@@ -767,12 +755,7 @@ mod tests {
         assert_eq!(vmic.description(), "IrohView Microphone");
 
         // Feed one real mono Opus packet and exercise idle flush before dropping.
-        let mut enc = AudioEncoder::new(
-            opus::Channels::Mono,
-            MIC_AUDIO_SOURCE,
-            SilenceGate::new(false),
-        )
-        .unwrap();
+        let mut enc = AudioEncoder::new(opus::Channels::Mono, SilenceGate::new(false)).unwrap();
         let tone = [2000i16; 480];
         let frame = enc.encode_pcm(&tone, 2000).unwrap().unwrap();
         vmic.play(&frame).unwrap();

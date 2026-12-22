@@ -113,6 +113,11 @@ const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 const XBUTTON1_DATA: u32 = 0x0001;
 const XBUTTON2_DATA: u32 = 0x0002;
 const WHEEL_DELTA: i32 = 120;
+/// Reserved non-zero synthetic Source IDs for Windows layout and monitors.
+/// Source ID `0` is reserved by the wire protocol for audio (`viewer.rs` routes `source == 0`
+/// datagrams to the Opus decoder), so video sources MUST NEVER use ID `0`.
+const WIN32_LAYOUT_ID: u64 = (1u64 << 63) | 1;
+const WIN32_MONITOR_ID_BASE: u64 = (1u64 << 63) | 0x100;
 const PT_TOUCH: u32 = 2;
 
 // ============================================================================
@@ -179,7 +184,7 @@ impl Win32Display {
                     };
                     let primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
                     out.push(Source {
-                        id: (out.len() as u64) + 1,
+                        id: WIN32_MONITOR_ID_BASE + (out.len() as u64),
                         kind: "screen".into(),
                         title: short_name,
                         app: String::new(),
@@ -209,7 +214,7 @@ impl Win32Display {
             let w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1280) as u32;
             let h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(720) as u32;
             out.push(Source {
-                id: 1,
+                id: WIN32_MONITOR_ID_BASE,
                 kind: "screen".into(),
                 title: "DISPLAY1".into(),
                 app: String::new(),
@@ -300,7 +305,7 @@ impl Win32Display {
         let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as u32;
         let max_hz = monitors.iter().filter_map(|m| m.refresh_hz).max();
         all.push(Source {
-            id: 0,
+            id: WIN32_LAYOUT_ID,
             kind: "layout".into(),
             title: "Desktop Layout".into(),
             app: String::new(),
@@ -1157,7 +1162,7 @@ impl Win32Capture {
             let hwnd = HWND(source.id as usize as *mut _);
             let gdi = GdiCaptureState::new(source.width, source.height)?;
             Win32CaptureKind::GdiWindow { gdi, hwnd }
-        } else if !force_gdi && source.kind == "screen" {
+        } else if !force_gdi && (source.kind == "screen" || source.kind == "layout") {
             match DxgiOutputDupl::open_for_rect(source.x, source.y, source.width, source.height) {
                 Ok(dupl) => Win32CaptureKind::Dxgi {
                     dupl,

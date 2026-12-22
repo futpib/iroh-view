@@ -799,7 +799,7 @@ impl Delivery {
         // Initial and recovery keyframes must not be expired just because capture/encode took
         // longer than MAX_FRAME_AGE (e.g. CPU libx264 at 7680x2160), or the stream livelocks
         // with a permanently black viewer window.
-        let needs_key = frame.source != 0 && frame.key && (!self.started || self.waiting);
+        let needs_key = !frame.channel.is_audio() && frame.key && (!self.started || self.waiting);
         if needs_key {
             return Some(now + KEYFRAME_SEND_BUDGET);
         }
@@ -807,7 +807,7 @@ impl Delivery {
         // legitimate capture/encode time when no fresher frame is queued.
         if now >= enqueued + MAX_FRAME_AGE {
             self.expired += 1;
-            self.waiting = frame.source != 0;
+            self.waiting = !frame.channel.is_audio();
             return None;
         }
         if self.waiting && !frame.key {
@@ -817,17 +817,17 @@ impl Delivery {
         Some((now + SEND_BUDGET).min(enqueued + MAX_FRAME_AGE))
     }
 
-    fn request_recovery(&mut self, source: u64, now: Instant) -> bool {
-        if source != 0
-            && self.waiting
+    fn request_recovery(&mut self, channel: MediaChannel, now: Instant) -> Option<u64> {
+        let video_id = channel.video_id()?;
+        if self.waiting
             && self
                 .last_request
                 .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(100))
         {
             self.last_request = Some(now);
-            true
+            Some(video_id.get())
         } else {
-            false
+            None
         }
     }
 
@@ -1313,6 +1313,7 @@ impl Track {
         // Capacity 1 lets capture+GPU-convert of frame N+1 overlap with hardware encode of frame N
         // without ever running ahead or wasting conversions.
         let (encode_tx, encode_rx) = std::sync::mpsc::sync_channel::<EncodeJob>(1);
+        let source_channel = MediaChannel::video(source.id).map_err(TrackSpawnError::Fatal)?;
         let source_id = source.id;
         let target_bitrate_w = target_bitrate.clone();
         let refine_w = refine_remaining.clone();
@@ -1387,7 +1388,7 @@ impl Track {
                     for (is_key, data) in packets {
                         let seq = sequence.fetch_add(1, Ordering::Relaxed) + 1;
                         let frame = MediaFrame {
-                            source: source_id,
+                            channel: source_channel,
                             sequence: seq,
                             key: is_key,
                             data,
@@ -2671,7 +2672,7 @@ async fn serve(
             }
         }
     }));
-    let mut delivery: HashMap<u64, Delivery> = HashMap::new();
+    let mut delivery: HashMap<MediaChannel, Delivery> = HashMap::new();
     let mut active_tracks = 0;
     let mut video_paused = false;
     let mut path_id = None;
@@ -2946,8 +2947,10 @@ async fn serve(
                     && let Some(session) = &mic_session
                     && packet.len() >= HEADER
                 {
-                    let src = u64::from_be_bytes(packet[4..12].try_into().unwrap());
-                    if src == MIC_AUDIO_SOURCE
+                    let channel = MediaChannel::from_wire(u64::from_be_bytes(
+                        packet[4..12].try_into().unwrap(),
+                    ));
+                    if channel.is_audio()
                         && let Ok(Some(frame)) = mic_reassembler.push(&packet)
                         && let Some(mic_tx) = &session.tx
                     {
@@ -2967,7 +2970,12 @@ async fn serve(
                                         "Viewer {client}: waiting for a matching mapped source; no video to send yet."
                                     );
                                 }
-                                delivery.retain(|id, _| *id == 0 || sources.iter().any(|s| s.id == *id));
+                                delivery.retain(|ch, _| match ch {
+                                    MediaChannel::Audio => true,
+                                    MediaChannel::Video(id) => {
+                                        sources.iter().any(|s| s.id == id.get())
+                                    }
+                                });
                                 true
                             }
                             ServerMessage::Encoder {
@@ -2991,7 +2999,9 @@ async fn serve(
                                 for timing in metrics {
                                     timing.congestion = congestion.into();
                                     timing.fec = fec;
-                                    if let Some(sent) = delivery.get(&timing.source) {
+                                    if let Ok(ch) = MediaChannel::video(timing.source)
+                                        && let Some(sent) = delivery.get(&ch)
+                                    {
                                         timing.capture_to_send = sent.capture_to_send.summary();
                                         timing.datagram_enqueue = sent.enqueue.summary();
                                         timing.expired_frames = sent.expired;
@@ -3021,16 +3031,20 @@ async fn serve(
                         }
                     }
                     Output::Frame(frame, captured, enqueued) => {
-                        let state = delivery.entry(frame.source).or_default();
+                        let state = delivery.entry(frame.channel).or_default();
                         let now = Instant::now();
                         let Some(deadline) = state.deadline(&frame, captured, enqueued, now) else {
-                            if state.request_recovery(frame.source, now) {
-                                let _ = commands.try_send(CaptureCommand::Keyframe(frame.source));
+                            if let Some(vid) = state.request_recovery(frame.channel, now) {
+                                let _ = commands.try_send(CaptureCommand::Keyframe(vid));
                             }
                             continue;
                         };
                         let mtu = conn.max_datagram_size().context("peer does not support datagrams")?;
-                        let packets = if frame.source == 0 || fec == 0 { fragments(&frame, mtu)? } else { fragments_with_fec(&frame, mtu, fec)? };
+                        let packets = if frame.channel.is_audio() || fec == 0 {
+                            fragments(&frame, mtu)?
+                        } else {
+                            fragments_with_fec(&frame, mtu, fec)?
+                        };
                         let total_bytes: usize = packets.iter().map(|p| p.len()).sum();
                         let mut complete = true;
                         let mut backpressure = false;
@@ -3092,23 +3106,26 @@ async fn serve(
                             state.delivered(frame.key);
                             if !state.started {
                                 state.started = true;
-                                if frame.source == 0 {
-                                    eprintln!(
-                                        "Viewer {client}: audio started; first Opus packet submitted to Iroh."
-                                    );
-                                } else {
-                                    eprintln!(
-                                        "Viewer {client}: video started for source 0x{:x}; first encoded frame submitted to Iroh.",
-                                        frame.source
-                                    );
+                                match frame.channel {
+                                    MediaChannel::Audio => {
+                                        eprintln!(
+                                            "Viewer {client}: audio started; first Opus packet submitted to Iroh."
+                                        );
+                                    }
+                                    MediaChannel::Video(vid) => {
+                                        eprintln!(
+                                            "Viewer {client}: video started for source 0x{:x}; first encoded frame submitted to Iroh.",
+                                            vid.get()
+                                        );
+                                    }
                                 }
                             }
                         } else {
                             state.timeouts += 1;
                             if backpressure { timeout_count += 1; }
-                            state.waiting = frame.source != 0;
-                            if state.request_recovery(frame.source, Instant::now()) {
-                                let _ = commands.try_send(CaptureCommand::Keyframe(frame.source));
+                            state.waiting = !frame.channel.is_audio();
+                            if let Some(vid) = state.request_recovery(frame.channel, Instant::now()) {
+                                let _ = commands.try_send(CaptureCommand::Keyframe(vid));
                             }
                         }
                     }
@@ -3140,8 +3157,9 @@ mod tests {
         let captured = Instant::now();
         let mut state = Delivery::default();
         state.started = true;
+        let vid1 = MediaChannel::video(1).unwrap();
         let mut frame = MediaFrame {
-            source: 1,
+            channel: vid1,
             sequence: 1,
             key: false,
             data: vec![1],
@@ -3152,8 +3170,8 @@ mod tests {
         );
         let now = captured + MAX_FRAME_AGE;
         assert!(state.deadline(&frame, captured, captured, now).is_none());
-        assert!(state.request_recovery(1, now));
-        assert!(!state.request_recovery(1, now));
+        assert_eq!(state.request_recovery(vid1, now), Some(1));
+        assert_eq!(state.request_recovery(vid1, now), None);
         assert!(state.deadline(&frame, now, now, now).is_none());
         frame.key = true;
         assert!(state.deadline(&frame, now, now, now).is_some());
@@ -3169,8 +3187,9 @@ mod tests {
         let enqueued = captured + Duration::from_millis(120);
         let now = enqueued + Duration::from_millis(1);
         let mut state = Delivery::default();
+        let vid1 = MediaChannel::video(1).unwrap();
         let key = MediaFrame {
-            source: 1,
+            channel: vid1,
             sequence: 1,
             key: true,
             data: vec![1],
@@ -3182,7 +3201,7 @@ mod tests {
         state.delivered(true);
         state.started = true;
         let pframe = MediaFrame {
-            source: 1,
+            channel: vid1,
             sequence: 2,
             key: false,
             data: vec![2],
@@ -3207,13 +3226,13 @@ mod tests {
         let now = captured + MAX_FRAME_AGE;
         let mut state = Delivery::default();
         let frame = MediaFrame {
-            source: 0,
+            channel: MediaChannel::Audio,
             sequence: 1,
             key: true,
             data: vec![1],
         };
         assert!(state.deadline(&frame, captured, captured, now).is_none());
-        assert!(!state.request_recovery(0, now));
+        assert_eq!(state.request_recovery(MediaChannel::Audio, now), None);
         assert!(state.deadline(&frame, now, now, now).is_some());
     }
 

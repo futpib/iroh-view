@@ -5,7 +5,7 @@ use crate::{
     cuda::{self, CudaGlRegistration, SurfaceFormat},
     graphics,
     metrics::Samples,
-    protocol::{MediaFrame, Reassembler, fragments_with_fec},
+    protocol::{MediaChannel, MediaFrame, Reassembler, fragments_with_fec},
     vaapi,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -760,7 +760,7 @@ fn run_4k_benchmark_with_opts(
                 capture_times_w.lock().unwrap().insert(seq, cap_start);
                 let _ = encoded_tx_w.blocking_send((
                     MediaFrame {
-                        source: 1,
+                        channel: MediaChannel::video(1).unwrap(),
                         sequence: seq,
                         key,
                         data,
@@ -1359,7 +1359,7 @@ fn bench_4k60_wan_loss_recovery_and_fec() {
         let (is_key, data) = pkts.into_iter().next().unwrap();
         seq += 1;
         let mf = MediaFrame {
-            source: 1,
+            channel: MediaChannel::video(1).unwrap(),
             sequence: seq,
             key: is_key,
             data,

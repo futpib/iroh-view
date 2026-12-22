@@ -5,7 +5,7 @@
 
 use crate::{
     audio::{AudioEncoder, SilenceGate},
-    protocol::{MIC_AUDIO_SOURCE, MediaFrame},
+    protocol::MediaFrame,
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -315,7 +315,7 @@ impl Capture {
     pub fn new() -> Result<Self> {
         Ok(Self {
             stream: WasapiCaptureStream::open(true, 2)?,
-            encoder: AudioEncoder::new(opus::Channels::Stereo, 0, SilenceGate::from_env())?,
+            encoder: AudioEncoder::new(opus::Channels::Stereo, SilenceGate::from_env())?,
             pcm: [0i16; 960],
         })
     }
@@ -367,11 +367,7 @@ impl MicCapture {
     pub fn new() -> Result<Self> {
         Ok(Self {
             stream: WasapiCaptureStream::open(false, 1)?,
-            encoder: AudioEncoder::new(
-                opus::Channels::Mono,
-                MIC_AUDIO_SOURCE,
-                SilenceGate::for_mic_from_env(),
-            )?,
+            encoder: AudioEncoder::new(opus::Channels::Mono, SilenceGate::for_mic_from_env())?,
             pcm: [0i16; 480],
         })
     }

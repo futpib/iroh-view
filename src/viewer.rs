@@ -2155,7 +2155,12 @@ impl Drop for Canvas {
 }
 
 enum DecodeEvent {
-    Frame(MediaFrame),
+    Frame {
+        source: u64,
+        sequence: u64,
+        key: bool,
+        data: Vec<u8>,
+    },
     Loss(u64),
     Sources(Vec<u64>),
     Codec(u64, VideoCodec),
@@ -2280,25 +2285,30 @@ fn decode_worker(
                     }
                 }
             }
-            DecodeEvent::Frame(frame) => {
+            DecodeEvent::Frame {
+                source,
+                sequence,
+                key,
+                data,
+            } => {
                 if paused.load(Ordering::Acquire) {
-                    if let Some(track) = tracks.get_mut(&frame.source) {
+                    if let Some(track) = tracks.get_mut(&source) {
                         track.waiting = true;
-                        track.sequence = frame.sequence;
+                        track.sequence = sequence;
                     }
-                    let _ = recycle_tx.try_send(frame.data);
+                    let _ = recycle_tx.try_send(data);
                     continue;
                 }
-                if !active_sources.contains(&frame.source) {
-                    let _ = recycle_tx.try_send(frame.data);
+                if !active_sources.contains(&source) {
+                    let _ = recycle_tx.try_send(data);
                     continue;
                 }
                 let wanted_codec = source_codecs
-                    .get(&frame.source)
+                    .get(&source)
                     .copied()
                     .unwrap_or(VideoCodec::H264);
                 let pref = decode_pref(pref_atomic.load(Ordering::Acquire));
-                let track = match tracks.entry(frame.source) {
+                let track = match tracks.entry(source) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
                         let decoder = match Decoder::new_with(wanted_codec, pref) {
@@ -2320,30 +2330,30 @@ fn decode_worker(
                         })
                     }
                 };
-                if frame.sequence != track.sequence + 1 {
+                if sequence != track.sequence + 1 {
                     track.waiting = true;
                 }
-                track.sequence = frame.sequence;
-                if frame.key {
+                track.sequence = sequence;
+                if key {
                     track.waiting = false;
                 }
                 if track.waiting {
                     if track.last_request.elapsed() >= idr_cooldown(track.consecutive_idr_requests)
                     {
-                        let _ = commands.try_send(ClientMessage::Keyframe(frame.source));
+                        let _ = commands.try_send(ClientMessage::Keyframe(source));
                         track.last_request = Instant::now();
                         track.consecutive_idr_requests =
                             track.consecutive_idr_requests.saturating_add(1);
                         let mut s = shared.lock().unwrap();
                         s.recovery_requests += 1;
                     }
-                    let _ = recycle_tx.try_send(frame.data);
+                    let _ = recycle_tx.try_send(data);
                     continue;
                 }
                 let decode_start = Instant::now();
-                let payload_len = frame.data.len() as u64;
-                let decode_res = track.decoder.decode(&frame.data);
-                let _ = recycle_tx.try_send(frame.data);
+                let payload_len = data.len() as u64;
+                let decode_res = track.decoder.decode(&data);
+                let _ = recycle_tx.try_send(data);
                 let decoded = match decode_res {
                     Ok(f) => f,
                     Err(_) => {
@@ -2387,12 +2397,12 @@ fn decode_worker(
                     track.consecutive_idr_requests = 0;
                     let (w, h) = (decoded.width(), decoded.height());
                     s.decoded_frames += 1;
-                    s.decoded_sizes.insert(frame.source, [w, h]);
+                    s.decoded_sizes.insert(source, [w, h]);
                     s.last_frame = Some(Instant::now());
                     // Overwrite any unpresented older decoded frame for this source so
                     // presentation never lags behind live frames.
                     s.latest.insert(
-                        frame.source,
+                        source,
                         DecodedEntry {
                             frame: decoded,
                             dma,
@@ -2447,7 +2457,8 @@ pub async fn run(
     let (mic_tx, mut mic_rx) = mpsc::channel::<MediaFrame>(8);
     let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
     let (command_tx, command_rx) = mpsc::channel(256);
-    let (source_tx, mut source_rx) = tokio::sync::watch::channel(Vec::<u64>::new());
+    let (source_tx, mut source_rx) =
+        tokio::sync::watch::channel(Vec::<std::num::NonZeroU64>::new());
     let conn = peer.conn.clone();
     let mic_conn = peer.conn.clone();
     let recovered = Arc::new(AtomicU64::new(0));
@@ -2560,11 +2571,14 @@ pub async fn run(
             };
             match &message {
                 ServerMessage::Sources(sources) => {
-                    let video_ids: Vec<_> = sources.iter().map(|s| s.id).collect();
-                    let _ = control_decode_tx.try_send(DecodeEvent::Sources(video_ids.clone()));
-                    let mut ids = video_ids;
-                    ids.push(0);
-                    let _ = source_tx.send(ids);
+                    let video_ids: Vec<std::num::NonZeroU64> = sources
+                        .iter()
+                        .filter_map(|s| std::num::NonZeroU64::new(s.id))
+                        .collect();
+                    let _ = control_decode_tx.try_send(DecodeEvent::Sources(
+                        video_ids.iter().map(|id| id.get()).collect(),
+                    ));
+                    let _ = source_tx.send(video_ids);
                 }
                 ServerMessage::Encoder { source, name, .. } => {
                     let _ = control_decode_tx.try_send(DecodeEvent::Codec(
@@ -2585,13 +2599,13 @@ pub async fn run(
     let trace_enabled = std::env::var_os("IROH_VIEW_TRACE").is_some();
     let network = tokio::spawn(async move {
         let mut reassembler = Reassembler::default();
-        let mut ids = Vec::new();
+        let mut video_ids: Vec<std::num::NonZeroU64> = Vec::new();
         loop {
             tokio::select! {
                 changed = source_rx.changed() => {
                     if changed.is_err() { break; }
-                    ids = source_rx.borrow_and_update().clone();
-                    reassembler.retain_sources(&ids);
+                    video_ids = source_rx.borrow_and_update().clone();
+                    reassembler.retain_video_sources(&video_ids);
                 }
                 packet = conn.read_datagram() => {
                     let Ok(packet) = packet else { break };
@@ -2599,32 +2613,50 @@ pub async fn run(
                         reassembler.recycle_buffer(buf);
                     }
                     if packet.len() < HEADER { continue; }
-                    let id = u64::from_be_bytes(packet[4..12].try_into().unwrap());
-                    if !ids.contains(&id) { continue; }
+                    let channel = crate::protocol::MediaChannel::from_wire(
+                        u64::from_be_bytes(packet[4..12].try_into().unwrap()),
+                    );
+                    if let crate::protocol::MediaChannel::Video(vid) = channel
+                        && !video_ids.contains(&vid)
+                    {
+                        continue;
+                    }
                     match reassembler.push(&packet) {
                         Ok(Some(frame)) => {
                             network_recovered.store(reassembler.recovered_frames, Ordering::Relaxed);
-                            if frame.source == 0 {
-                                network_audio_packets.fetch_add(1, Ordering::Relaxed);
-                                if audio_enabled {
-                                    if let Err(
-                                        std::sync::mpsc::TrySendError::Full(dropped)
-                                        | std::sync::mpsc::TrySendError::Disconnected(dropped),
-                                    ) = audio_tx.try_send(frame)
-                                    {
-                                        reassembler.recycle_buffer(dropped.data);
+                            match frame.channel {
+                                crate::protocol::MediaChannel::Audio => {
+                                    network_audio_packets.fetch_add(1, Ordering::Relaxed);
+                                    if audio_enabled {
+                                        if let Err(
+                                            std::sync::mpsc::TrySendError::Full(dropped)
+                                            | std::sync::mpsc::TrySendError::Disconnected(dropped),
+                                        ) = audio_tx.try_send(frame)
+                                        {
+                                            reassembler.recycle_buffer(dropped.data);
+                                        }
+                                    } else {
+                                        reassembler.recycle_buffer(frame.data);
                                     }
-                                } else {
-                                    reassembler.recycle_buffer(frame.data);
                                 }
-                            } else if let Err(
-                                std::sync::mpsc::TrySendError::Full(DecodeEvent::Frame(dropped))
-                                | std::sync::mpsc::TrySendError::Disconnected(DecodeEvent::Frame(
-                                    dropped,
-                                )),
-                            ) = decode_tx.try_send(DecodeEvent::Frame(frame))
-                            {
-                                reassembler.recycle_buffer(dropped.data);
+                                crate::protocol::MediaChannel::Video(vid) => {
+                                    if let Err(
+                                        std::sync::mpsc::TrySendError::Full(DecodeEvent::Frame {
+                                            data,
+                                            ..
+                                        })
+                                        | std::sync::mpsc::TrySendError::Disconnected(
+                                            DecodeEvent::Frame { data, .. },
+                                        ),
+                                    ) = decode_tx.try_send(DecodeEvent::Frame {
+                                        source: vid.get(),
+                                        sequence: frame.sequence,
+                                        key: frame.key,
+                                        data: frame.data,
+                                    }) {
+                                        reassembler.recycle_buffer(data);
+                                    }
+                                }
                             }
                         }
                         Err(e) if trace_enabled => {
@@ -2633,7 +2665,7 @@ pub async fn run(
                         _ => (),
                     }
                     if let Some(lost_source) = reassembler.take_loss_signal() {
-                        let _ = decode_tx.try_send(DecodeEvent::Loss(lost_source));
+                        let _ = decode_tx.try_send(DecodeEvent::Loss(lost_source.get()));
                     }
                 }
             }
@@ -5391,12 +5423,12 @@ mod tests {
 
         decode_tx.send(DecodeEvent::Sources(vec![1])).unwrap();
         decode_tx
-            .send(DecodeEvent::Frame(MediaFrame {
+            .send(DecodeEvent::Frame {
                 source: 1,
                 sequence: 1,
                 key: true,
                 data: vec![0xaa; 64],
-            }))
+            })
             .unwrap();
         decode_tx.send(DecodeEvent::Loss(1)).unwrap();
         drop(decode_tx);

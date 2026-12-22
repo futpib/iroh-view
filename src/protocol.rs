@@ -3,6 +3,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeSet, HashMap},
+    num::NonZeroU64,
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -16,8 +17,49 @@ pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 pub const MAX_SOURCES: usize = 16;
 pub const HEADER: usize = 32;
-/// Reserved media source ID for viewer-to-host microphone audio datagrams.
-pub const MIC_AUDIO_SOURCE: u64 = 0;
+
+/// Typed media track carried in `IV01`/`IV02` datagram headers.
+/// On the wire, `Audio` encodes as `0` and `Video(NonZeroU64)` encodes as its non-zero video
+/// source ID, preserving full wire compatibility while making audio/video ID collisions
+/// unrepresentable in Rust code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediaChannel {
+    Audio,
+    Video(NonZeroU64),
+}
+
+impl MediaChannel {
+    pub fn video(id: u64) -> Result<Self> {
+        let nz = NonZeroU64::new(id)
+            .ok_or_else(|| anyhow::anyhow!("video source ID must be non-zero (0 is reserved on the wire for audio)"))?;
+        Ok(Self::Video(nz))
+    }
+
+    pub const fn from_wire(raw: u64) -> Self {
+        match NonZeroU64::new(raw) {
+            Some(id) => Self::Video(id),
+            None => Self::Audio,
+        }
+    }
+
+    pub const fn to_wire(self) -> u64 {
+        match self {
+            Self::Audio => 0,
+            Self::Video(id) => id.get(),
+        }
+    }
+
+    pub const fn video_id(self) -> Option<NonZeroU64> {
+        match self {
+            Self::Audio => None,
+            Self::Video(id) => Some(id),
+        }
+    }
+
+    pub const fn is_audio(self) -> bool {
+        matches!(self, Self::Audio)
+    }
+}
 
 /// Open-set capability names negotiated between host and viewer on a rolling protocol.
 pub mod cap {
@@ -1027,7 +1069,7 @@ pub async fn read_message_best_effort<R: AsyncRead + Unpin, T: DeserializeOwned>
 
 #[derive(Debug, Clone)]
 pub struct MediaFrame {
-    pub source: u64,
+    pub channel: MediaChannel,
     pub sequence: u64,
     pub key: bool,
     pub data: Vec<u8>,
@@ -1081,7 +1123,7 @@ pub fn fragments_with_fec(frame: &MediaFrame, mtu: usize, fec: u8) -> Result<Vec
         .enumerate()
     {
         slab.put_slice(magic);
-        slab.put_u64(frame.source);
+        slab.put_u64(frame.channel.to_wire());
         slab.put_u64(frame.sequence);
         slab.put_u32(frame.data.len() as u32);
         slab.put_u16(i as u16);
@@ -1119,9 +1161,9 @@ impl Pending {
 
 #[derive(Default)]
 pub struct Reassembler {
-    pending: HashMap<u64, Pending>,
-    completed: HashMap<u64, u64>,
-    unrecoverable_loss: Option<u64>,
+    pending: HashMap<MediaChannel, Pending>,
+    completed: HashMap<MediaChannel, u64>,
+    unrecoverable_loss: Option<NonZeroU64>,
     data_pool: Vec<Vec<u8>>,
     seen_pool: Vec<Vec<bool>>,
     recovery_pool: Vec<Vec<Option<Bytes>>>,
@@ -1181,14 +1223,19 @@ impl Reassembler {
         buf
     }
 
-    pub fn retain_sources(&mut self, sources: &[u64]) {
-        self.pending.retain(|id, _| sources.contains(id));
-        self.completed.retain(|id, _| sources.contains(id));
+    /// Retain active video tracks (always keeping the `Audio` channel).
+    pub fn retain_video_sources(&mut self, sources: &[NonZeroU64]) {
+        let keep = |ch: &MediaChannel| match ch {
+            MediaChannel::Audio => true,
+            MediaChannel::Video(id) => sources.contains(id),
+        };
+        self.pending.retain(|ch, _| keep(ch));
+        self.completed.retain(|ch, _| keep(ch));
     }
 
     /// Returns a video source ID if the last `push()` detected unrecoverable packet loss early
     /// (either an abandoned incomplete prior frame or mid-frame loss exceeding FEC capacity).
-    pub fn take_loss_signal(&mut self) -> Option<u64> {
+    pub fn take_loss_signal(&mut self) -> Option<NonZeroU64> {
         self.unrecoverable_loss.take()
     }
     pub fn push(&mut self, data: &[u8]) -> Result<Option<MediaFrame>> {
@@ -1196,7 +1243,7 @@ impl Reassembler {
             data.len() >= HEADER && (&data[..4] == b"IV01" || &data[..4] == b"IV02"),
             "invalid media header"
         );
-        let source = u64::from_be_bytes(data[4..12].try_into()?);
+        let channel = MediaChannel::from_wire(u64::from_be_bytes(data[4..12].try_into()?));
         let sequence = u64::from_be_bytes(data[12..20].try_into()?);
         let size = u32::from_be_bytes(data[20..24].try_into()?) as usize;
         let index = u16::from_be_bytes(data[24..26].try_into()?) as usize;
@@ -1232,19 +1279,22 @@ impl Reassembler {
         ensure!(data.len() == HEADER + length, "invalid fragment length");
         if self
             .completed
-            .get(&source)
+            .get(&channel)
             .is_some_and(|last| sequence <= *last)
         {
             return Ok(None);
         }
-        let new_frame = match self.pending.get(&source) {
+        let new_frame = match self.pending.get(&channel) {
             Some(p) if sequence < p.sequence => return Ok(None),
             Some(p) if sequence > p.sequence => {
-                if source != 0 && !p.loss_signaled && !key {
-                    self.unrecoverable_loss = Some(source);
+                if let MediaChannel::Video(video_id) = channel
+                    && !p.loss_signaled
+                    && !key
+                {
+                    self.unrecoverable_loss = Some(video_id);
                     self.early_loss_signals += 1;
                 }
-                if let Some(abandoned) = self.pending.remove(&source) {
+                if let Some(abandoned) = self.pending.remove(&channel) {
                     self.recycle_pending(abandoned);
                 }
                 true
@@ -1271,7 +1321,7 @@ impl Reassembler {
             let seen = self.take_seen_buf(count + recovery_count);
             let recovery = self.take_recovery_buf(recovery_count);
             self.pending.insert(
-                source,
+                channel,
                 Pending {
                     sequence,
                     key,
@@ -1289,7 +1339,7 @@ impl Reassembler {
                 },
             );
         }
-        let p = self.pending.get_mut(&source).unwrap();
+        let p = self.pending.get_mut(&channel).unwrap();
         ensure!(
             p.size == size
                 && p.seen.len() == count + recovery_count
@@ -1316,17 +1366,20 @@ impl Reassembler {
             // in order and we have already skipped more shards than FEC parity + small reorder
             // slack, signal unrecoverable loss immediately instead of waiting for the next frame.
             const REORDER_SLACK: usize = 4;
-            if source != 0 && !p.loss_signaled && p.in_order_steps >= 4 {
+            if let MediaChannel::Video(video_id) = channel
+                && !p.loss_signaled
+                && p.in_order_steps >= 4
+            {
                 let missing_below_max = (p.max_index + 1).saturating_sub(p.received);
                 if missing_below_max > recovery_count + REORDER_SLACK {
                     p.loss_signaled = true;
-                    self.unrecoverable_loss = Some(source);
+                    self.unrecoverable_loss = Some(video_id);
                     self.early_loss_signals += 1;
                 }
             }
             return Ok(None);
         }
-        let mut p = self.pending.remove(&source).unwrap();
+        let mut p = self.pending.remove(&channel).unwrap();
         if p.seen[..count].iter().any(|seen| !seen) {
             let restored = reed_solomon_simd::decode(
                 count,
@@ -1353,12 +1406,12 @@ impl Reassembler {
             self.recovery_pool.push(p.recovery);
         }
         ensure!(
-            self.completed.contains_key(&source) || self.completed.len() < MAX_SOURCES + 1,
+            self.completed.contains_key(&channel) || self.completed.len() < MAX_SOURCES + 1,
             "too many media tracks"
         );
-        self.completed.insert(source, sequence);
+        self.completed.insert(channel, sequence);
         Ok(Some(MediaFrame {
-            source,
+            channel,
             sequence,
             key,
             data: completed_data,
@@ -1381,9 +1434,22 @@ mod tests {
         request.validate().unwrap();
     }
     #[test]
+    fn media_channel_rejects_zero_video_id_and_roundtrips_wire() {
+        assert!(MediaChannel::video(0).is_err());
+        assert_eq!(MediaChannel::from_wire(0), MediaChannel::Audio);
+        assert_eq!(MediaChannel::Audio.to_wire(), 0);
+        let ch = MediaChannel::video(42).unwrap();
+        assert_eq!(ch.to_wire(), 42);
+        assert_eq!(MediaChannel::from_wire(42), ch);
+        assert_eq!(ch.video_id().map(NonZeroU64::get), Some(42));
+        assert!(MediaChannel::Audio.is_audio());
+        assert!(!ch.is_audio());
+    }
+
+    #[test]
     fn reordered_duplicates_and_stale_frames() {
         let frame = MediaFrame {
-            source: 12,
+            channel: MediaChannel::video(12).unwrap(),
             sequence: 9,
             key: true,
             data: (0..100_000).map(|i| i as u8).collect(),
@@ -1402,13 +1468,13 @@ mod tests {
     #[test]
     fn incomplete_frame_does_not_block_new_keyframe() {
         let old = MediaFrame {
-            source: 1,
+            channel: MediaChannel::video(1).unwrap(),
             sequence: 1,
             key: false,
             data: vec![8; 4000],
         };
         let new = MediaFrame {
-            source: 1,
+            channel: MediaChannel::video(1).unwrap(),
             sequence: 2,
             key: true,
             data: vec![9; 100],
@@ -1428,7 +1494,7 @@ mod tests {
     #[test]
     fn malicious_sizes_are_rejected() {
         let frame = MediaFrame {
-            source: 1,
+            channel: MediaChannel::video(1).unwrap(),
             sequence: 1,
             key: true,
             data: vec![0; 100],
@@ -1442,7 +1508,7 @@ mod tests {
     fn fec_recovers_missing_data_and_parity_with_reordering_and_duplicates() {
         for size in [1, 99, 1201, 100_123] {
             let frame = MediaFrame {
-                source: 7,
+                channel: MediaChannel::video(7).unwrap(),
                 sequence: 10,
                 key: true,
                 data: (0..size).map(|i| (i * 73 + (i >> 8)) as u8).collect(),
@@ -1475,7 +1541,7 @@ mod tests {
     #[test]
     fn fec_does_not_decode_with_insufficient_shards_or_block_a_new_keyframe() {
         let mut frame = MediaFrame {
-            source: 7,
+            channel: MediaChannel::video(7).unwrap(),
             sequence: 10,
             key: false,
             data: vec![3; 10_000],
@@ -1543,7 +1609,7 @@ mod tests {
         }
         // Simulate a 250 KB 4K keyframe with 20% FEC and 10% packet loss.
         let frame = MediaFrame {
-            source: 1,
+            channel: MediaChannel::video(1).unwrap(),
             sequence: 1,
             key: true,
             data: (0..250_000).map(|i| ((i * 31) ^ (i >> 5)) as u8).collect(),
@@ -1594,7 +1660,7 @@ mod tests {
     #[test]
     fn fec_rejects_inconsistent_headers_and_unbounded_recovery() {
         let frame = MediaFrame {
-            source: 1,
+            channel: MediaChannel::video(1).unwrap(),
             sequence: 1,
             key: true,
             data: vec![1; 10_000],
@@ -1614,8 +1680,9 @@ mod tests {
     #[test]
     fn speculative_early_loss_fires_mid_frame_and_on_abandoned_frame() {
         // Case A: Mid-frame loss exceeding FEC + reorder slack on an in-order 4K frame.
+        let vid42 = NonZeroU64::new(42).unwrap();
         let frame = MediaFrame {
-            source: 42,
+            channel: MediaChannel::Video(vid42),
             sequence: 1,
             key: false,
             data: vec![7; 60_000],
@@ -1628,20 +1695,20 @@ mod tests {
             assert_eq!(r.take_loss_signal(), None);
         }
         assert!(r.push(&packets[20]).unwrap().is_none());
-        assert_eq!(r.take_loss_signal(), Some(42));
+        assert_eq!(r.take_loss_signal(), Some(vid42));
         // Only signals once per unrecoverable frame.
         assert!(r.push(&packets[21]).unwrap().is_none());
         assert_eq!(r.take_loss_signal(), None);
 
         // Case B: Abandoned incomplete frame followed by a newer non-keyframe immediately signals loss.
         let f2 = MediaFrame {
-            source: 42,
+            channel: MediaChannel::Video(vid42),
             sequence: 2,
             key: false,
             data: vec![8; 6_000],
         };
         let f3 = MediaFrame {
-            source: 42,
+            channel: MediaChannel::Video(vid42),
             sequence: 3,
             key: false,
             data: vec![9; 6_000],
@@ -1652,7 +1719,7 @@ mod tests {
         r2.push(&p2[0]).unwrap();
         assert_eq!(r2.take_loss_signal(), None);
         r2.push(&p3[0]).unwrap();
-        assert_eq!(r2.take_loss_signal(), Some(42));
+        assert_eq!(r2.take_loss_signal(), Some(vid42));
     }
 
     #[test]

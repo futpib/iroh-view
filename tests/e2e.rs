@@ -377,63 +377,88 @@ fn e2e_ssh_and_iroh_ssh_bootstrap_with_real_sshd_and_iroh_ssh_server() {
             .args(["server", "--persist", "--ssh-port", &port.to_string(), "--key-dir"])
             .arg(&iroh_ssh_keys)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("failed to spawn iroh-ssh server"),
     );
 
-    let mut endpoint_id = None;
-    let id_deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < id_deadline {
-        if iroh_ssh_srv.0.try_wait().ok().flatten().is_some() {
-            eprintln!("iroh-ssh server exited early (unsupported flags or restricted env); skipping iroh-ssh half");
-            return;
-        }
-        let info = Command::new("iroh-ssh")
-            .args(["info", "--key-dir"])
-            .arg(&iroh_ssh_keys)
-            .output()
-            .unwrap();
-        if info.status.success() {
-            let text = String::from_utf8_lossy(&info.stdout);
-            for token in text.split_whitespace() {
-                if let Some((_, id)) = token.split_once('@')
-                    && id.len() == 64
-                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+    // Read endpoint ID and wait until iroh-ssh prints "Waiting for incoming connections..."
+    // so the Iroh endpoint + mDNS/Pkarr publishers are actually bound before we connect.
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<String>();
+    if let Some(stdout) = iroh_ssh_srv.0.stdout.take() {
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let mut ep: Option<String> = None;
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if ep.is_none() {
+                    for token in line.split_whitespace() {
+                        if let Some((_, id)) = token.split_once('@')
+                            && id.len() == 64
+                            && id.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            ep = Some(id.to_owned());
+                            break;
+                        }
+                    }
+                }
+                if line.contains("Waiting for incoming connections")
+                    && let Some(id) = ep.clone()
                 {
-                    endpoint_id = Some(id.to_owned());
-                    break;
+                    let _ = ready_tx.send(id);
                 }
             }
-            if endpoint_id.is_some() {
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(100));
+        });
     }
+
+    let endpoint_id = match ready_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(id) => Some(id),
+        Err(_) => {
+            if iroh_ssh_srv.0.try_wait().ok().flatten().is_some() {
+                eprintln!("iroh-ssh server exited early (unsupported flags or restricted env); skipping iroh-ssh half");
+                return;
+            }
+            None
+        }
+    };
     let Some(endpoint_id) = endpoint_id else {
-        eprintln!("could not read endpoint ID from iroh-ssh info; skipping iroh-ssh half");
+        eprintln!("could not read ready endpoint ID from iroh-ssh server; skipping iroh-ssh half");
         return;
     };
-    // Give iroh-ssh server a brief moment to finish binding its endpoint.
-    std::thread::sleep(Duration::from_millis(400));
-
-    let mut iroh_cmd = Command::new(env!("CARGO_BIN_EXE_iroh-view"));
-    iroh_cmd
-        .args([
-            "sources",
-            &format!("iroh-ssh:{user}@{endpoint_id}"),
-            "--session",
-            "e2e-ssh",
-            "--no-relay",
-            "--remote-binary",
-        ])
-        .arg(&wrapper);
-    for opt in &base_ssh_opts {
-        iroh_cmd.args(["--ssh-option", opt]);
+    // `iroh-ssh server` spawns `endpoint.online().await` + Pkarr/DHT/mDNS publishing in the
+    // background *after* printing "Waiting for incoming connections...". Give it time to finish
+    // publishing before the first lookup so we don't poison the local DNS negative cache.
+    let mut last_out = None;
+    for attempt in 0..4 {
+        std::thread::sleep(Duration::from_millis(if attempt == 0 { 3500 } else { 2000 }));
+        let mut iroh_cmd = Command::new(env!("CARGO_BIN_EXE_iroh-view"));
+        iroh_cmd
+            .args([
+                "sources",
+                &format!("iroh-ssh:{user}@{endpoint_id}"),
+                "--session",
+                "e2e-ssh",
+                "--no-relay",
+                "--remote-binary",
+            ])
+            .arg(&wrapper);
+        for opt in &base_ssh_opts {
+            iroh_cmd.args(["--ssh-option", opt]);
+        }
+        let out = iroh_cmd.output().unwrap();
+        if out.status.success() {
+            last_out = Some(out);
+            break;
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let transient = stderr.contains("Discovery produced no results")
+            || stderr.contains("No addressing information available");
+        last_out = Some(out);
+        if !transient {
+            break;
+        }
     }
-    let out = iroh_cmd.output().unwrap();
+    let out = last_out.unwrap();
     assert!(
         out.status.success(),
         "iroh-ssh: sources failed (endpoint={endpoint_id}): stdout={} stderr={}",
@@ -484,6 +509,8 @@ fn e2e_x11_viewer_binary_renders_animated_fixture_and_records_full_stats() {
             "--no-input",
             "--encoder",
             "libx264",
+            "--quality",
+            "balanced",
             "--stats",
         ])
         .arg(&stats_path)
@@ -538,6 +565,8 @@ fn e2e_wayland_viewer_and_host_binaries_render_live_on_isolated_kwin() {
             "--no-input",
             "--encoder",
             "libx264",
+            "--quality",
+            "balanced",
             "--stats",
         ])
         .arg(&stats_path)

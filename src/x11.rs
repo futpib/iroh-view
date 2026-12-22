@@ -313,6 +313,33 @@ impl Display {
         matches!(wm_state.first().copied(), Some(0 | 3))
     }
 
+    /// Clamp a RandR monitor rectangle to the X11 root framebuffer `(0, 0, root_w, root_h)`.
+    /// On normal Xorg/Xwayland setups every active monitor lies inside the root window so this is
+    /// a no-op; on Xvfb versions whose RandR extension reports a hardcoded default `1280x1024`
+    /// monitor despite a smaller `-screen 0` root geometry (e.g. `1280x720` or `640x480`), clamping
+    /// keeps monitor geometry, lock-screen coverage checks, window maximize, and XShm/XGetImage
+    /// capture bounds consistent with the real root framebuffer.
+    fn clamp_monitor_to_root(
+        mx: i32,
+        my: i32,
+        mw: i32,
+        mh: i32,
+        root_w: u32,
+        root_h: u32,
+    ) -> Option<(i32, i32, u32, u32)> {
+        if mw <= 0 || mh <= 0 || root_w == 0 || root_h == 0 {
+            return None;
+        }
+        let x0 = i64::from(mx).max(0);
+        let y0 = i64::from(my).max(0);
+        let x1 = (i64::from(mx) + i64::from(mw)).min(i64::from(root_w));
+        let y1 = (i64::from(my) + i64::from(mh)).min(i64::from(root_h));
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some((x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32))
+    }
+
     fn display_bounds(&self, all_sources: Option<&[Source]>) -> Vec<(i32, i32, u32, u32)> {
         if let Some(sources) = all_sources {
             let screens: Vec<(i32, i32, u32, u32)> = sources
@@ -328,6 +355,8 @@ impl Display {
             }
         }
         unsafe {
+            let root_w = (self.x.XDisplayWidth)(self.raw, self.screen).max(1) as u32;
+            let root_h = (self.x.XDisplayHeight)(self.raw, self.screen).max(1) as u32;
             let mut rects = Vec::new();
             if let Ok(randr) = xrandr::Xrandr::open() {
                 let _xext = lock_xext();
@@ -335,8 +364,10 @@ impl Display {
                 let monitors = (randr.XRRGetMonitors)(self.raw, self.root(), 1, &mut count);
                 if !monitors.is_null() {
                     for m in std::slice::from_raw_parts(monitors, count.max(0) as usize) {
-                        if m.width > 0 && m.height > 0 {
-                            rects.push((m.x, m.y, m.width as u32, m.height as u32));
+                        if let Some(clamped) =
+                            Self::clamp_monitor_to_root(m.x, m.y, m.width, m.height, root_w, root_h)
+                        {
+                            rects.push(clamped);
                         }
                     }
                     (randr.XRRFreeMonitors)(monitors);
@@ -345,12 +376,7 @@ impl Display {
             if !rects.is_empty() {
                 return rects;
             }
-            vec![(
-                0,
-                0,
-                (self.x.XDisplayWidth)(self.raw, self.screen).max(1) as u32,
-                (self.x.XDisplayHeight)(self.raw, self.screen).max(1) as u32,
-            )]
+            vec![(0, 0, root_w, root_h)]
         }
     }
     /// Map each connected XRandR `RROutput` ID to its active CRTC refresh rate in Hz.
@@ -498,11 +524,16 @@ impl Display {
                             .iter()
                             .filter_map(|o| output_hz.get(o).copied())
                             .max();
+                        let Some((mx, my, mw, mh)) =
+                            Self::clamp_monitor_to_root(m.x, m.y, m.width, m.height, width, height)
+                        else {
+                            continue;
+                        };
                         screen_rects.push((
-                            m.x,
-                            m.y,
-                            m.width as u32,
-                            m.height as u32,
+                            mx,
+                            my,
+                            mw,
+                            mh,
                             m.primary != 0,
                             refresh_hz,
                         ));
@@ -511,10 +542,10 @@ impl Display {
                             title,
                             app: String::new(),
                             kind: "screen".into(),
-                            x: m.x,
-                            y: m.y,
-                            width: m.width as u32,
-                            height: m.height as u32,
+                            x: mx,
+                            y: my,
+                            width: mw,
+                            height: mh,
                             parent: None,
                             primary: m.primary != 0,
                             refresh_hz,
@@ -5736,5 +5767,30 @@ mod tests {
             Capture::new_on_display(Some(&xvfb.display), &stale_src, None, false).is_err(),
             "Capture::new on destroyed window must return clean Err"
         );
+    }
+
+    #[test]
+    fn clamp_monitor_to_root_handles_oversized_xvfb_randr_and_normal_multimonitor() {
+        // Normal side-by-side 4K monitors inside a 7680x2160 root framebuffer: unchanged.
+        assert_eq!(
+            Display::clamp_monitor_to_root(0, 0, 3840, 2160, 7680, 2160),
+            Some((0, 0, 3840, 2160))
+        );
+        assert_eq!(
+            Display::clamp_monitor_to_root(3840, 0, 3840, 2160, 7680, 2160),
+            Some((3840, 0, 3840, 2160))
+        );
+        // Xvfb RandR reporting default 1280x1024 when root screen is 1280x720 or 640x480:
+        assert_eq!(
+            Display::clamp_monitor_to_root(0, 0, 1280, 1024, 1280, 720),
+            Some((0, 0, 1280, 720))
+        );
+        assert_eq!(
+            Display::clamp_monitor_to_root(0, 0, 1280, 1024, 640, 480),
+            Some((0, 0, 640, 480))
+        );
+        // Out-of-bounds or degenerate monitor rectangles are discarded.
+        assert_eq!(Display::clamp_monitor_to_root(1280, 0, 640, 480, 1280, 720), None);
+        assert_eq!(Display::clamp_monitor_to_root(0, 0, 0, 480, 1280, 720), None);
     }
 }

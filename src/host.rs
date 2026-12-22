@@ -241,24 +241,20 @@ impl HostSession {
         }
     }
 
-    fn monitors(&self) -> Result<Vec<Source>> {
+    fn resolve_selection(
+        &self,
+        selection: &Selection,
+    ) -> Result<(Vec<Source>, Vec<Source>, StreamStatus)> {
         match self {
-            Self::X11(d) => d.monitors(),
-            Self::Wayland(d) => d.monitors(),
+            Self::X11(d) => d.resolve_selection(selection),
+            Self::Wayland(d) => d.resolve_selection(selection),
         }
     }
 
-    fn select(&self, selection: &Selection) -> Result<Vec<Source>> {
+    fn is_screen_locked(&self) -> bool {
         match self {
-            Self::X11(d) => d.select(selection),
-            Self::Wayland(d) => d.select(selection),
-        }
-    }
-
-    fn inspect_selection_status(&self, selection: &Selection, selected: &[Source]) -> StreamStatus {
-        match self {
-            Self::X11(d) => d.inspect_selection_status(selection, selected),
-            Self::Wayland(d) => d.inspect_selection_status(selection, selected),
+            Self::X11(d) => d.is_screen_locked(),
+            Self::Wayland(d) => d.is_screen_locked(),
         }
     }
 
@@ -870,6 +866,11 @@ struct Track {
     last_captured_at: Instant,
 }
 
+enum TrackSpawnError {
+    Fatal(anyhow::Error),
+    Transient(anyhow::Error),
+}
+
 impl Track {
     fn set_bitrate(&mut self, bitrate: u32) {
         self.bitrate = bitrate;
@@ -887,9 +888,20 @@ impl Track {
         capture_choice: &str,
         mirror_guard: bool,
         cursor_metadata: bool,
+        is_locked: bool,
         sequence: Arc<AtomicU64>,
         tx: mpsc::Sender<Output>,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, TrackSpawnError> {
+        let capture_is_transient = source.kind == "window"
+            || is_locked
+            || !matches!(capture_choice, "kms" | "pipewire");
+        let map_capture_err = |e: anyhow::Error| {
+            if capture_is_transient && (source.kind == "window" || is_locked) {
+                TrackSpawnError::Transient(e)
+            } else {
+                TrackSpawnError::Fatal(e)
+            }
+        };
         let (mut encoder, preparer, capture) = if CaptureBackend::wants_pipewire(capture_choice) {
             let allow_dmabuf = if encoder_choice != "libx264" {
                 Some(crate::capture_gpu::CaptureMode::Dri3)
@@ -903,7 +915,8 @@ impl Track {
                 capture_choice,
                 mirror_guard,
                 cursor_metadata,
-            )?;
+            )
+            .map_err(map_capture_err)?;
             if let Some((pw_w, pw_h)) = capture.dimensions()
                 && pw_w >= 2
                 && pw_h >= 2
@@ -919,10 +932,12 @@ impl Track {
                 encoder_choice,
                 qp,
                 options,
-            )?;
+            )
+            .map_err(TrackSpawnError::Fatal)?;
             let preparer = encoder
                 .take_preparer()
-                .context("encoder missing frame preparer")?;
+                .context("encoder missing frame preparer")
+                .map_err(TrackSpawnError::Fatal)?;
             if !preparer.gpu_conversion() {
                 capture.disable_gpu(&anyhow::anyhow!(
                     "encoder {} uses CPU input frames",
@@ -949,10 +964,12 @@ impl Track {
                 qp,
                 options,
                 prefer_x11_glx,
-            )?;
+            )
+            .map_err(TrackSpawnError::Fatal)?;
             let preparer = encoder
                 .take_preparer()
-                .context("encoder missing frame preparer")?;
+                .context("encoder missing frame preparer")
+                .map_err(TrackSpawnError::Fatal)?;
             let gpu_mode = if preparer.prefers_x11_glx_pixmap() {
                 Some(crate::capture_gpu::CaptureMode::X11Pixmap)
             } else if preparer.gpu_conversion() {
@@ -967,7 +984,8 @@ impl Track {
                 capture_choice,
                 mirror_guard,
                 cursor_metadata,
-            )?;
+            )
+            .map_err(map_capture_err)?;
             (encoder, preparer, capture)
         };
         let encoder_name = encoder.name.clone();
@@ -1087,7 +1105,8 @@ impl Track {
                         m.producer_drops += 1;
                     }
                 }
-            })?;
+            })
+            .map_err(|e| TrackSpawnError::Fatal(e.into()))?;
         Ok(Self {
             source,
             capture,
@@ -1153,14 +1172,18 @@ fn apply_host_action(display: &HostSession, selection: &Selection, action: &Host
     let result = match action {
         HostAction::WakeDisplay => display.wake_display(),
         HostAction::RestoreWindow { id, maximize } => {
-            if matches!(selection, Selection::Window(sel_id) if sel_id == id) {
+            if !display.is_screen_locked()
+                && matches!(selection, Selection::Window(sel_id) if sel_id == id)
+            {
                 display.restore_window(*id, *maximize)
             } else {
                 Ok(())
             }
         }
         HostAction::RestoreApp { app, maximize } => {
-            if matches!(selection, Selection::App(sel_app) if sel_app.eq_ignore_ascii_case(app)) {
+            if !display.is_screen_locked()
+                && matches!(selection, Selection::App(sel_app) if sel_app.eq_ignore_ascii_case(app))
+            {
                 display.restore_app(app, *maximize).map(|_| ())
             } else {
                 Ok(())
@@ -1280,16 +1303,24 @@ fn capture(
 ) -> Result<()> {
     let initial_display = HostSession::open()?;
     let is_wayland = initial_display.is_wayland();
-    let initial_all = initial_display.sources().unwrap_or_default();
-    let initial_selected = initial_display.select(&request.selection)?;
-    let initial_monitors = initial_display.monitors().unwrap_or_default();
+    let (initial_all, initial_selected, initial_status) =
+        initial_display.resolve_selection(&request.selection)?;
+    let mut initial_monitors: Vec<Source> = initial_all
+        .iter()
+        .filter(|s| s.kind == "screen")
+        .cloned()
+        .collect();
+    initial_monitors.sort_by(|a, b| (a.x, a.y, &a.title).cmp(&(b.x, b.y, &b.title)));
     let initial_apps = extract_open_apps(&initial_all);
-    let initial_status =
-        initial_display.inspect_selection_status(&request.selection, &initial_selected);
     ensure!(
         !initial_selected.is_empty()
             || matches!(request.selection, Selection::App(_))
-            || matches!(initial_status, StreamStatus::WindowMinimized { .. }),
+            || matches!(
+                initial_status,
+                StreamStatus::WindowMinimized { .. }
+                    | StreamStatus::ScreenLocked { .. }
+                    | StreamStatus::DisplayAsleep
+            ),
         "selected window or monitor does not exist"
     );
     drop(initial_display);
@@ -1337,29 +1368,27 @@ fn capture(
                 if watch_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let all_sources = display.sources().unwrap_or_default();
-                let mut monitors: Vec<Source> = all_sources
-                    .iter()
-                    .filter(|s| s.kind == "screen")
-                    .cloned()
-                    .collect();
-                monitors.sort_by(|a, b| (a.x, a.y, &a.title).cmp(&(b.x, b.y, &b.title)));
-                let monitors_update = if monitors != last_monitors {
-                    last_monitors = monitors.clone();
-                    Some(monitors)
-                } else {
-                    None
-                };
-                let apps = extract_open_apps(&all_sources);
-                let apps_update = if apps != last_apps {
-                    last_apps = apps.clone();
-                    Some(apps)
-                } else {
-                    None
-                };
-                match display.select(&watch_selection) {
-                    Ok(selected) => {
-                        let status = display.inspect_selection_status(&watch_selection, &selected);
+                match display.resolve_selection(&watch_selection) {
+                    Ok((all_sources, selected, status)) => {
+                        let mut monitors: Vec<Source> = all_sources
+                            .iter()
+                            .filter(|s| s.kind == "screen")
+                            .cloned()
+                            .collect();
+                        monitors.sort_by(|a, b| (a.x, a.y, &a.title).cmp(&(b.x, b.y, &b.title)));
+                        let monitors_update = if monitors != last_monitors {
+                            last_monitors = monitors.clone();
+                            Some(monitors)
+                        } else {
+                            None
+                        };
+                        let apps = extract_open_apps(&all_sources);
+                        let apps_update = if apps != last_apps {
+                            last_apps = apps.clone();
+                            Some(apps)
+                        } else {
+                            None
+                        };
                         if selected != last
                             || status != last_status
                             || monitors_update.is_some()
@@ -1385,7 +1414,7 @@ fn capture(
 
     let mut tracks: HashMap<u64, Track> = HashMap::new();
     let mut sequences: HashMap<u64, Arc<AtomicU64>> = HashMap::new();
-    let mut sources = Vec::new();
+    let mut sources: Vec<Source> = Vec::new();
     let mut initialized = false;
     let mut selection_status = initial_status.clone();
     let mut reported_status: Option<StreamStatus> = None;
@@ -1458,6 +1487,7 @@ fn capture(
     let mut video_paused = false;
     let mut pending_command: Option<CaptureCommand> = None;
     let mut last_logged_fps: Option<u32> = None;
+    let mut next_spawn_retry: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
         while let Ok(update) = source_rx.try_recv() {
@@ -1466,6 +1496,12 @@ fn capture(
             let merged_mon = mon.or_else(|| prev.as_ref().and_then(|(_, _, m, _)| m.clone()));
             let merged_apps = apps.or_else(|| prev.and_then(|(_, _, _, a)| a));
             pending_update = Some((sel, st, merged_mon, merged_apps));
+        }
+        let retry_missing_tracks = pending_update.is_none()
+            && next_spawn_retry.is_some_and(|at| Instant::now() >= at)
+            && sources.iter().any(|s| !tracks.contains_key(&s.id));
+        if retry_missing_tracks {
+            pending_update = Some((sources.clone(), selection_status.clone(), None, None));
         }
         if let Some((selected, next_status, monitors_update, apps_update)) = pending_update.take() {
             if let Some(monitors) = monitors_update {
@@ -1495,14 +1531,30 @@ fn capture(
                     ),
                 }
             }
+            let is_locked = matches!(next_status, StreamStatus::ScreenLocked { .. });
             let sources_changed = !initialized || selected != sources || fps_changed;
+            let need_spawn = sources_changed || retry_missing_tracks;
             selection_status = next_status;
-            if sources_changed {
-                initialized = true;
+            // Deliver lock/asleep status to InputSink BEFORE switching sources so no input event
+            // ever hits a lock-screen source while `screen_locked == false`.
+            if is_locked && reported_status.as_ref() != Some(&selection_status) {
+                reported_status = Some(selection_status.clone());
                 if let Some(input) = &input {
-                    input.send(InputCommand::Sources(selected.clone()))?;
+                    let _ = input.send(InputCommand::Status(selection_status.clone()));
                 }
-                tx.blocking_send(Output::Control(ServerMessage::Sources(selected.clone())))?;
+                tx.blocking_send(Output::Control(ServerMessage::Status(
+                    selection_status.clone(),
+                )))?;
+            }
+            let mut transient_spawn_detail: Option<String> = None;
+            if need_spawn {
+                initialized = true;
+                if sources_changed {
+                    if let Some(input) = &input {
+                        input.send(InputCommand::Sources(selected.clone()))?;
+                    }
+                    tx.blocking_send(Output::Control(ServerMessage::Sources(selected.clone())))?;
+                }
                 let ids: HashSet<_> = selected.iter().map(|s| s.id).collect();
                 tracks.retain(|id, t| {
                     if ids.contains(id) {
@@ -1517,18 +1569,24 @@ fn capture(
                 let mut dims_adjusted = false;
                 for source in &mut selected {
                     if tracks.get(&source.id).is_some_and(|t| {
-                        (t.source.width & !1) != (source.width & !1)
-                            || (t.source.height & !1) != (source.height & !1)
+                        t.source.width != source.width
+                            || t.source.height != source.height
                             || t.fps != effective_fps
+                            || (t.source.kind != "window"
+                                && (t.source.x != source.x || t.source.y != source.y))
                     }) {
                         if let Some(removed) = tracks.remove(&source.id) {
                             cumulative_producer_drops = cumulative_producer_drops
                                 .saturating_add(removed.metrics.lock().unwrap().producer_drops);
                         }
+                    } else if let Some(t) = tracks.get_mut(&source.id) {
+                        t.source.x = source.x;
+                        t.source.y = source.y;
+                        t.source.title.clone_from(&source.title);
                     }
                     if let std::collections::hash_map::Entry::Vacant(entry) = tracks.entry(source.id) {
                         let seq = sequences.entry(source.id).or_default().clone();
-                        let track = Track::spawn(
+                        let track = match Track::spawn(
                             source.clone(),
                             effective_fps,
                             bitrate,
@@ -1544,9 +1602,22 @@ fn capture(
                             &request.capture,
                             mirror_guard,
                             cursor_capable,
+                            is_locked,
                             seq,
                             tx.clone(),
-                        )?;
+                        ) {
+                            Ok(track) => track,
+                            Err(TrackSpawnError::Fatal(e)) => return Err(e),
+                            Err(TrackSpawnError::Transient(e)) => {
+                                eprintln!(
+                                    "Transient capture open failure for {} 0x{:x} ({:?}): {e:#}",
+                                    source.kind, source.id, source.title
+                                );
+                                transient_spawn_detail = Some(format!("{}: {e:#}", source.title));
+                                let _ = refresh_tx.try_send(WatchCommand::Refresh);
+                                continue;
+                            }
+                        };
                         if track.source.width != source.width || track.source.height != source.height
                         {
                             source.width = track.source.width;
@@ -1583,6 +1654,11 @@ fn capture(
                     tx.blocking_send(Output::Control(ServerMessage::Sources(selected.clone())))?;
                 }
                 sources = selected;
+                next_spawn_retry = if transient_spawn_detail.is_some() {
+                    Some(Instant::now() + Duration::from_millis(500))
+                } else {
+                    None
+                };
                 {
                     let mut s = load.lock().unwrap();
                     s.max_bitrate_ceiling = compute_ceiling(&sources, effective_fps);
@@ -1598,14 +1674,20 @@ fn capture(
                     }
                 }
             }
-            if reported_status.as_ref() != Some(&selection_status) {
-                reported_status = Some(selection_status.clone());
+            let effective_status = if let Some(detail) = transient_spawn_detail
+                && tracks.is_empty()
+                && matches!(selection_status, StreamStatus::Active)
+            {
+                StreamStatus::CaptureRetrying { detail }
+            } else {
+                selection_status.clone()
+            };
+            if reported_status.as_ref() != Some(&effective_status) {
+                reported_status = Some(effective_status.clone());
                 if let Some(input) = &input {
-                    let _ = input.send(InputCommand::Status(selection_status.clone()));
+                    let _ = input.send(InputCommand::Status(effective_status.clone()));
                 }
-                tx.blocking_send(Output::Control(ServerMessage::Status(
-                    selection_status.clone(),
-                )))?;
+                tx.blocking_send(Output::Control(ServerMessage::Status(effective_status)))?;
             }
         }
         while let Some(command) = pending_command.take().or_else(|| commands.try_recv().ok()) {
@@ -1688,9 +1770,10 @@ fn capture(
                         tracks.values().map(|t| t.source.clone()).collect();
                     // Drop old tracks first so their encode threads stop and release GPU resources.
                     tracks.clear();
+                    let is_locked = matches!(selection_status, StreamStatus::ScreenLocked { .. });
                     for source in track_sources {
                         let seq = sequences.entry(source.id).or_default().clone();
-                        let track = Track::spawn(
+                        let track = match Track::spawn(
                             source.clone(),
                             effective_fps,
                             bitrate,
@@ -1706,9 +1789,23 @@ fn capture(
                             &request.capture,
                             mirror_guard,
                             cursor_capable,
+                            is_locked,
                             seq,
                             tx.clone(),
-                        )?;
+                        ) {
+                            Ok(track) => track,
+                            Err(TrackSpawnError::Fatal(e)) => return Err(e),
+                            Err(TrackSpawnError::Transient(e)) => {
+                                eprintln!(
+                                    "Transient capture reopen failure during reconfigure for {} 0x{:x} ({:?}): {e:#}",
+                                    source.kind, source.id, source.title
+                                );
+                                next_spawn_retry =
+                                    Some(Instant::now() + Duration::from_millis(500));
+                                let _ = refresh_tx.try_send(WatchCommand::Refresh);
+                                continue;
+                            }
+                        };
                         tx.blocking_send(Output::Control(ServerMessage::Encoder {
                             source: source.id,
                             name: track.encoder_name.clone(),

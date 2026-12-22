@@ -795,3 +795,278 @@ fn e2e_hardware_encoder_auto_runs_when_gpu_present() {
         );
     }
 }
+
+/// Real X11 (`Xvfb`) end-to-end binary test exercising `iroh-view host` + `iroh-view view --app`
+/// across:
+/// - starting while the host screen is already locked (`i3lock` covering the screen) -> viewer
+///   connects cleanly, streams the lock screen display (no app pixel leak), and never exits early
+/// - unlocking -> seamlessly transitions to the target app window
+/// - locking mid-stream -> switches back to the lock screen display
+/// - minimizing / moving the app window completely off-screen -> recovers cleanly via `HostAction`
+#[test]
+fn e2e_x11_app_and_window_survive_lock_screen_minimized_and_offscreen() {
+    use x11_dl::xlib;
+
+    let Some(xvfb) = spawn_xvfb() else {
+        eprintln!("Xvfb not installed; skipping e2e app lock-screen/offscreen test");
+        return;
+    };
+    let runtime = private_runtime_dir();
+    let stats_dir = tempfile::tempdir().unwrap();
+    let stats_path = stats_dir.path().join("app_lock_stats.json");
+
+    let x = xlib::Xlib::open().unwrap();
+    let disp_c = std::ffi::CString::new(xvfb.display.as_str()).unwrap();
+    let dpy = unsafe { (x.XOpenDisplay)(disp_c.as_ptr()) };
+    assert!(!dpy.is_null(), "failed to open Xvfb display {}", xvfb.display);
+    let screen = unsafe { (x.XDefaultScreen)(dpy) };
+    let root = unsafe { (x.XRootWindow)(dpy, screen) };
+    let sw = unsafe { (x.XDisplayWidth)(dpy, screen) as u32 };
+    let sh = unsafe { (x.XDisplayHeight)(dpy, screen) as u32 };
+
+    let create_win = |x_pos: i32, y_pos: i32, w: u32, h: u32, name: &str| -> u64 {
+        unsafe {
+            let win = (x.XCreateSimpleWindow)(dpy, root, x_pos, y_pos, w, h, 0, 0, 0x0022_66cc);
+            let cname = std::ffi::CString::new(name).unwrap();
+            (x.XStoreName)(dpy, win, cname.as_ptr());
+            let mut hint = xlib::XClassHint {
+                res_name: cname.as_ptr().cast_mut(),
+                res_class: cname.as_ptr().cast_mut(),
+            };
+            (x.XSetClassHint)(dpy, win, &mut hint);
+            (x.XMapWindow)(dpy, win);
+            (x.XSync)(dpy, 0);
+            win
+        }
+    };
+
+    // Start with the target app window AND an active fullscreen `i3lock` screen locker!
+    let app_win = create_win(100, 80, 480, 320, "LockTestApp");
+    let lock_win = create_win(0, 0, sw, sh, "i3lock");
+
+    let mut viewer = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args([
+                "view",
+                "local",
+                "--app",
+                "LockTestApp",
+                "--duration",
+                "4",
+                "--no-audio",
+                "--no-input",
+                "--encoder",
+                "libx264",
+                "--stats",
+            ])
+            .arg(&stats_path)
+            .env("DISPLAY", &xvfb.display)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("XDG_SESSION_TYPE", "x11")
+            .env("IROH_VIEW_DISABLE_DBUS_LOCK_CHECK", "1")
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    // Let the viewer stream the lock screen briefly, then unlock -> stream LockTestApp ->
+    // move LockTestApp completely off-screen -> move it partially off-screen -> re-lock!
+    std::thread::sleep(Duration::from_millis(1200));
+    unsafe {
+        // Unlock by unmapping i3lock.
+        (x.XUnmapWindow)(dpy, lock_win);
+        (x.XSync)(dpy, 0);
+    }
+    std::thread::sleep(Duration::from_millis(900));
+    unsafe {
+        // Move completely off-screen (triggers AppMinimized without crashing).
+        (x.XMoveWindow)(dpy, app_win, 5000, 5000);
+        (x.XSync)(dpy, 0);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    unsafe {
+        // Bring partially off-screen (negative X -> resumes live window stream cleanly).
+        (x.XMoveResizeWindow)(dpy, app_win, -120, 40, 480, 320);
+        (x.XSync)(dpy, 0);
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    unsafe {
+        // Re-lock mid-stream!
+        (x.XMapRaised)(dpy, lock_win);
+        (x.XSync)(dpy, 0);
+    }
+
+    let mut stderr_buf = Vec::new();
+    let stderr_pipe = viewer.0.stderr.take().unwrap();
+    let stderr_reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut pipe = stderr_pipe;
+        let _ = pipe.read_to_end(&mut stderr_buf);
+        stderr_buf
+    });
+    let status = viewer.0.wait().unwrap();
+    let stderr_bytes = stderr_reader.join().unwrap();
+    unsafe {
+        (x.XDestroyWindow)(dpy, lock_win);
+        (x.XDestroyWindow)(dpy, app_win);
+        (x.XCloseDisplay)(dpy);
+    }
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    assert!(
+        status.success(),
+        "viewer --app failed across lock/unlock/offscreen transitions: {stderr}"
+    );
+    let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
+    assert!(
+        stats["frames"].as_u64().unwrap_or(0) > 0,
+        "expected decoded frames across lock/app transitions: {stats}"
+    );
+    let seen: Vec<u64> = stats["sources_seen"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_u64())
+        .collect();
+    assert!(
+        seen.contains(&app_win),
+        "expected viewer to stream target app window 0x{app_win:x} after unlock, saw {seen:?}; stderr={stderr}"
+    );
+    assert!(
+        seen.iter().any(|&id| id != app_win),
+        "expected viewer to stream lock-screen display source while locked, saw {seen:?}; stderr={stderr}"
+    );
+}
+
+/// Real X11 (`Xvfb`) end-to-end binary test verifying `--window <id>` starting while the host
+/// screen is ALREADY locked and the target window is minimized/unmapped underneath:
+/// - viewer must NOT fail startup (`selected window or monitor does not exist`)
+/// - viewer streams the lock screen while locked
+/// - once unlocked and the window is mapped, viewer seamlessly streams the target window
+#[test]
+fn e2e_x11_window_starts_cleanly_while_locked_and_minimized_then_recovers() {
+    use x11_dl::xlib;
+
+    let Some(xvfb) = spawn_xvfb() else {
+        eprintln!("Xvfb not installed; skipping e2e --window locked startup test");
+        return;
+    };
+    let runtime = private_runtime_dir();
+    let stats_dir = tempfile::tempdir().unwrap();
+    let stats_path = stats_dir.path().join("win_lock_stats.json");
+
+    let x = xlib::Xlib::open().unwrap();
+    let disp_c = std::ffi::CString::new(xvfb.display.as_str()).unwrap();
+    let dpy = unsafe { (x.XOpenDisplay)(disp_c.as_ptr()) };
+    assert!(!dpy.is_null());
+    let screen = unsafe { (x.XDefaultScreen)(dpy) };
+    let root = unsafe { (x.XRootWindow)(dpy, screen) };
+    let sw = unsafe { (x.XDisplayWidth)(dpy, screen) as u32 };
+    let sh = unsafe { (x.XDisplayHeight)(dpy, screen) as u32 };
+
+    // Create target window (initially unmapped / minimized!) + fullscreen `i3lock` window.
+    let target_win = unsafe {
+        let win = (x.XCreateSimpleWindow)(dpy, root, 60, 60, 440, 300, 0, 0, 0x0044_aa66);
+        let cname = std::ffi::CString::new("LockedWinApp").unwrap();
+        (x.XStoreName)(dpy, win, cname.as_ptr());
+        let mut hint = xlib::XClassHint {
+            res_name: cname.as_ptr().cast_mut(),
+            res_class: cname.as_ptr().cast_mut(),
+        };
+        (x.XSetClassHint)(dpy, win, &mut hint);
+        // Deliberately leave target_win unmapped (minimized) while host starts locked!
+        win
+    };
+    let lock_win = unsafe {
+        let win = (x.XCreateSimpleWindow)(dpy, root, 0, 0, sw, sh, 0, 0, 0x0011_1111);
+        let cname = std::ffi::CString::new("i3lock").unwrap();
+        (x.XStoreName)(dpy, win, cname.as_ptr());
+        let mut hint = xlib::XClassHint {
+            res_name: cname.as_ptr().cast_mut(),
+            res_class: cname.as_ptr().cast_mut(),
+        };
+        (x.XSetClassHint)(dpy, win, &mut hint);
+        (x.XMapWindow)(dpy, win);
+        (x.XSync)(dpy, 0);
+        win
+    };
+
+    let win_arg = format!("0x{target_win:x}");
+    let mut viewer = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args([
+                "view",
+                "local",
+                "--window",
+                &win_arg,
+                "--duration",
+                "3",
+                "--no-audio",
+                "--no-input",
+                "--encoder",
+                "libx264",
+                "--stats",
+            ])
+            .arg(&stats_path)
+            .env("DISPLAY", &xvfb.display)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("XDG_SESSION_TYPE", "x11")
+            .env("IROH_VIEW_DISABLE_DBUS_LOCK_CHECK", "1")
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    // Wait while locked, then unlock and restore (map) target_win.
+    std::thread::sleep(Duration::from_millis(1200));
+    unsafe {
+        (x.XUnmapWindow)(dpy, lock_win);
+        (x.XMapRaised)(dpy, target_win);
+        (x.XSync)(dpy, 0);
+    }
+
+    let mut stderr_buf = Vec::new();
+    let stderr_pipe = viewer.0.stderr.take().unwrap();
+    let stderr_reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut pipe = stderr_pipe;
+        let _ = pipe.read_to_end(&mut stderr_buf);
+        stderr_buf
+    });
+    let status = viewer.0.wait().unwrap();
+    let stderr_bytes = stderr_reader.join().unwrap();
+    unsafe {
+        (x.XDestroyWindow)(dpy, lock_win);
+        (x.XDestroyWindow)(dpy, target_win);
+        (x.XCloseDisplay)(dpy);
+    }
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    assert!(
+        status.success(),
+        "viewer --window failed when starting locked+minimized: {stderr}"
+    );
+    let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
+    assert!(
+        stats["frames"].as_u64().unwrap_or(0) > 0,
+        "expected decoded frames across locked startup + unlock: {stats}"
+    );
+    let seen: Vec<u64> = stats["sources_seen"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_u64())
+        .collect();
+    assert!(
+        seen.contains(&target_win),
+        "expected viewer to recover target window 0x{target_win:x} after unlock, saw {seen:?}; stderr={stderr}"
+    );
+    assert!(
+        seen.iter().any(|&id| id != target_win),
+        "expected viewer to stream lock-screen display source while locked, saw {seen:?}; stderr={stderr}"
+    );
+}

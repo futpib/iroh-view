@@ -738,6 +738,7 @@ impl WaylandWindow {
                 != 0
             || self.app.eq_ignore_ascii_case("IrohView")
             || self.app.eq_ignore_ascii_case("iroh-view")
+            || crate::protocol::match_screen_locker(&self.app, &self.title, None).is_some()
     }
 }
 
@@ -1540,6 +1541,9 @@ fn query_compositor_window_geometries() -> Vec<CompositorWinGeom> {
 }
 
 fn is_wayland_screen_locked() -> bool {
+    if std::env::var("IROH_VIEW_DISABLE_DBUS_LOCK_CHECK").as_deref() == Ok("1") {
+        return false;
+    }
     if let Ok(conn) = Connection::session() {
         // KDE / freedesktop ScreenSaver
         if let Ok(proxy) = Proxy::new(
@@ -1708,6 +1712,14 @@ impl WaylandDisplay {
                 refresh_hz: o.refresh_hz,
             });
         }
+        let visible_bounds: Vec<(i32, i32, u32, u32)> = if !snap.outputs.is_empty() {
+            snap.outputs
+                .iter()
+                .map(|o| (o.logical_x, o.logical_y, o.logical_width, o.logical_height))
+                .collect()
+        } else {
+            vec![snap.workspace_logical]
+        };
         let uuid_to_id: HashMap<&str, u64> = snap
             .windows
             .iter()
@@ -1716,6 +1728,15 @@ impl WaylandDisplay {
         for w in &snap.windows {
             if w.is_excluded() || w.is_minimized() || w.physical_width < 2 || w.physical_height < 2
             {
+                continue;
+            }
+            if !crate::protocol::rect_intersects_any(
+                w.logical_x,
+                w.logical_y,
+                w.logical_width,
+                w.logical_height,
+                &visible_bounds,
+            ) {
                 continue;
             }
             let parent = w
@@ -1768,6 +1789,8 @@ impl WaylandDisplay {
         Ok(Self::snapshot_sources(&snap))
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn monitors(&self) -> Result<Vec<Source>> {
         let snap = self.snapshot.lock().unwrap();
         let mut monitors: Vec<Source> = Self::snapshot_sources(&snap)
@@ -1780,6 +1803,10 @@ impl WaylandDisplay {
 
     pub fn select(&self, selection: &Selection) -> Result<Vec<Source>> {
         let all = self.sources()?;
+        Self::select_from(&all, selection)
+    }
+
+    fn select_from(all: &[Source], selection: &Selection) -> Result<Vec<Source>> {
         let mut selected: Vec<Source> = match selection {
             Selection::App(app) => {
                 let win_indices: Vec<usize> = all
@@ -1836,7 +1863,7 @@ impl WaylandDisplay {
         if matches!(selection, Selection::App(_)) {
             loop {
                 let old = selected.len();
-                for source in &all {
+                for source in all {
                     if !selected.iter().any(|s| s.id == source.id)
                         && source
                             .parent
@@ -1857,22 +1884,7 @@ impl WaylandDisplay {
         Ok(selected)
     }
 
-    pub fn inspect_selection_status(
-        &self,
-        selection: &Selection,
-        selected: &[Source],
-    ) -> StreamStatus {
-        let snap = self.snapshot.lock().unwrap();
-        if matches!(selection, Selection::Layout | Selection::Screen(_))
-            && is_wayland_screen_locked()
-        {
-            return StreamStatus::ScreenLocked {
-                locker: "Wayland lock screen".into(),
-            };
-        }
-        if !selected.is_empty() {
-            return StreamStatus::Active;
-        }
+    fn inspect_empty_snapshot_status(snap: &WaylandSnapshot, selection: &Selection) -> StreamStatus {
         match selection {
             Selection::Screen(name) => StreamStatus::ScreenUnavailable { name: name.clone() },
             Selection::Window(id) => {
@@ -1889,7 +1901,7 @@ impl WaylandDisplay {
                 let candidates: Vec<&WaylandWindow> = snap
                     .windows
                     .iter()
-                    .filter(|w| !w.is_excluded() && w.is_minimized())
+                    .filter(|w| !w.is_excluded())
                     .collect();
                 let pairs: Vec<(&str, &str)> = candidates
                     .iter()
@@ -1903,6 +1915,62 @@ impl WaylandDisplay {
             }
             Selection::Layout => StreamStatus::Active,
         }
+    }
+
+    fn resolve_snapshot_selection(
+        snap: &WaylandSnapshot,
+        selection: &Selection,
+        locked: bool,
+    ) -> Result<(Vec<Source>, Vec<Source>, StreamStatus)> {
+        let all = Self::snapshot_sources(snap);
+        let selected = Self::select_from(&all, selection)?;
+        let locker = locked.then(|| "Wayland lock screen".to_owned());
+        let empty_status = if selected.is_empty() && !locked {
+            Self::inspect_empty_snapshot_status(snap, selection)
+        } else {
+            StreamStatus::Active
+        };
+        let (effective, status) = crate::protocol::resolve_effective_selection(
+            selection,
+            &all,
+            selected,
+            locker,
+            false,
+            empty_status,
+        );
+        Ok((all, effective, status))
+    }
+
+    pub fn resolve_selection(
+        &self,
+        selection: &Selection,
+    ) -> Result<(Vec<Source>, Vec<Source>, StreamStatus)> {
+        let _ = self.refresh();
+        let snap = self.snapshot.lock().unwrap();
+        Self::resolve_snapshot_selection(&snap, selection, is_wayland_screen_locked())
+    }
+
+    pub fn is_screen_locked(&self) -> bool {
+        is_wayland_screen_locked()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn inspect_selection_status(
+        &self,
+        selection: &Selection,
+        selected: &[Source],
+    ) -> StreamStatus {
+        let snap = self.snapshot.lock().unwrap();
+        if is_wayland_screen_locked() {
+            return StreamStatus::ScreenLocked {
+                locker: "Wayland lock screen".into(),
+            };
+        }
+        if !selected.is_empty() {
+            return StreamStatus::Active;
+        }
+        Self::inspect_empty_snapshot_status(&snap, selection)
     }
 
     pub fn wake_display(&self) -> Result<()> {
@@ -6244,5 +6312,150 @@ mod tests {
         assert_eq!(wayland_refresh_mhz_to_hz(360_000), Some(240));
         assert_eq!(wayland_refresh_mhz_to_hz(0), None);
         assert_eq!(wayland_refresh_mhz_to_hz(-60_000), None);
+    }
+
+    #[test]
+    fn wayland_snapshot_handles_lock_screen_minimized_and_offscreen_for_app_and_window() {
+        let out0 = WaylandOutput {
+            global_name: 1,
+            name: "DP-1".into(),
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            physical_width: 1920,
+            physical_height: 1080,
+            primary: true,
+            refresh_hz: Some(60),
+        };
+        let out1 = WaylandOutput {
+            global_name: 2,
+            name: "DP-2".into(),
+            logical_x: 1920,
+            logical_y: 0,
+            logical_width: 2560,
+            logical_height: 1440,
+            physical_width: 2560,
+            physical_height: 1440,
+            primary: false,
+            refresh_hz: Some(144),
+        };
+        let mk_win = |uuid: &str, app: &str, title: &str, x: i32, y: i32, w: u32, h: u32, state: u32| {
+            WaylandWindow {
+                uuid: uuid.into(),
+                id: window_id_from_uuid(uuid),
+                title: title.into(),
+                app: app.into(),
+                logical_x: x,
+                logical_y: y,
+                logical_width: w,
+                logical_height: h,
+                physical_width: w,
+                physical_height: h,
+                state,
+                unmapped: false,
+                parent_uuid: None,
+            }
+        };
+        let visible = mk_win("w-vis", "konsole", "Konsole", 2100, 100, 900, 600, 0);
+        let parked_offscreen = mk_win("w-park", "konsole", "Konsole helper", -10000, -10000, 400, 300, 0);
+        let only_offscreen = mk_win("w-off", "offapp", "OffApp", 6000, 200, 800, 600, 0);
+        let partial_offscreen = mk_win("w-part", "partapp", "PartApp", -150, 50, 400, 300, 0);
+        let minimized = mk_win("w-min", "minapp", "MinApp", 100, 100, 800, 600, PLASMA_WIN_STATE_MINIMIZED);
+        let locker_win = mk_win("w-lock", "swaylock", "swaylock", 0, 0, 1920, 1080, 0);
+
+        let snap = WaylandSnapshot {
+            outputs: vec![out0.clone(), out1.clone()],
+            windows: vec![
+                visible.clone(),
+                parked_offscreen.clone(),
+                only_offscreen.clone(),
+                partial_offscreen.clone(),
+                minimized.clone(),
+                locker_win.clone(),
+            ],
+            has_kwin_screencast: true,
+            has_wlr_screencopy: false,
+            workspace_logical: (0, 0, 4480, 1440),
+            layout_physical: (4480, 1440),
+        };
+
+        // 1. snapshot_sources excludes minimized, completely off-screen, and locker windows,
+        //    while keeping visible and partially off-screen windows.
+        let all = WaylandDisplay::snapshot_sources(&snap);
+        let win_ids: Vec<u64> = all.iter().filter(|s| s.kind == "window").map(|s| s.id).collect();
+        assert!(win_ids.contains(&visible.id));
+        assert!(win_ids.contains(&partial_offscreen.id));
+        assert!(!win_ids.contains(&parked_offscreen.id));
+        assert!(!win_ids.contains(&only_offscreen.id));
+        assert!(!win_ids.contains(&minimized.id));
+        assert!(!win_ids.contains(&locker_win.id));
+
+        // 2. Unlocked --app konsole returns ONLY the visible window (ignoring parked off-screen helper).
+        let (_, eff, st) =
+            WaylandDisplay::resolve_snapshot_selection(&snap, &Selection::App("konsole".into()), false)
+                .unwrap();
+        assert_eq!(st, StreamStatus::Active);
+        assert_eq!(eff.len(), 1);
+        assert_eq!(eff[0].id, visible.id);
+
+        // 3. Locked --app konsole substitutes DP-2 (the output containing konsole) and reports ScreenLocked!
+        let (_, eff, st) =
+            WaylandDisplay::resolve_snapshot_selection(&snap, &Selection::App("konsole".into()), true)
+                .unwrap();
+        assert_eq!(
+            st,
+            StreamStatus::ScreenLocked {
+                locker: "Wayland lock screen".into()
+            }
+        );
+        assert_eq!(eff.len(), 1);
+        assert_eq!(eff[0].kind, "screen");
+        assert_eq!(eff[0].title, "DP-2");
+
+        // 4. Locked --window on minimized window substitutes primary DP-1 and reports ScreenLocked!
+        let (_, eff, st) =
+            WaylandDisplay::resolve_snapshot_selection(&snap, &Selection::Window(minimized.id), true)
+                .unwrap();
+        assert_eq!(
+            st,
+            StreamStatus::ScreenLocked {
+                locker: "Wayland lock screen".into()
+            }
+        );
+        assert_eq!(eff.len(), 1);
+        assert_eq!(eff[0].title, "DP-1");
+
+        // 5. Unlocked --app / --window on completely off-screen window reports AppMinimized / WindowMinimized.
+        let (_, eff, st) =
+            WaylandDisplay::resolve_snapshot_selection(&snap, &Selection::App("offapp".into()), false)
+                .unwrap();
+        assert!(eff.is_empty());
+        assert_eq!(st, StreamStatus::AppMinimized { app: "offapp".into() });
+
+        let (_, eff, st) =
+            WaylandDisplay::resolve_snapshot_selection(&snap, &Selection::Window(only_offscreen.id), false)
+                .unwrap();
+        assert!(eff.is_empty());
+        assert_eq!(
+            st,
+            StreamStatus::WindowMinimized {
+                id: only_offscreen.id,
+                title: "OffApp".into()
+            }
+        );
+
+        // 6. Unlocked --app on minimized app reports AppMinimized; nonexistent app reports WaitingForApp.
+        let (_, eff, st) =
+            WaylandDisplay::resolve_snapshot_selection(&snap, &Selection::App("minapp".into()), false)
+                .unwrap();
+        assert!(eff.is_empty());
+        assert_eq!(st, StreamStatus::AppMinimized { app: "minapp".into() });
+
+        let (_, eff, st) =
+            WaylandDisplay::resolve_snapshot_selection(&snap, &Selection::App("ghost".into()), false)
+                .unwrap();
+        assert!(eff.is_empty());
+        assert_eq!(st, StreamStatus::WaitingForApp { app: "ghost".into() });
     }
 }

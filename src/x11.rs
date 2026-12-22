@@ -127,6 +127,7 @@ pub struct Display {
     pub x: xlib::Xlib,
     pub raw: *mut xlib::Display,
     pub screen: i32,
+    is_default_display: bool,
 }
 
 impl Display {
@@ -145,7 +146,12 @@ impl Display {
             "cannot open X11 display; check DISPLAY and XAUTHORITY"
         );
         let screen = unsafe { (x.XDefaultScreen)(raw) };
-        Ok(Self { x, raw, screen })
+        Ok(Self {
+            x,
+            raw,
+            screen,
+            is_default_display: name.is_none(),
+        })
     }
     pub fn root(&self) -> u64 {
         unsafe { (self.x.XRootWindow)(self.raw, self.screen) }
@@ -247,6 +253,10 @@ impl Display {
                 "window no longer exists"
             );
             ensure!(attr.map_state == xlib::IsViewable, "window is not mapped");
+            ensure!(
+                attr.class == xlib::InputOutput && attr.depth > 0 && !attr.visual.is_null(),
+                "window is not drawable"
+            );
             let (mut x, mut y, mut child) = (0, 0, 0);
             (self.x.XTranslateCoordinates)(
                 self.raw,
@@ -259,6 +269,88 @@ impl Display {
                 &mut child,
             );
             Ok((x, y, attr.width as u32, attr.height as u32))
+        }
+    }
+
+    /// Query root-relative `(x, y, width, height)` for an existing InputOutput window even when
+    /// currently unmapped/minimized.
+    fn raw_geometry(&self, window: u64) -> Option<(i32, i32, u32, u32)> {
+        unsafe {
+            let mut attr: xlib::XWindowAttributes = std::mem::zeroed();
+            if (self.x.XGetWindowAttributes)(self.raw, window, &mut attr) == 0
+                || attr.class != xlib::InputOutput
+            {
+                return None;
+            }
+            let (mut x, mut y, mut child) = (0, 0, 0);
+            if (self.x.XTranslateCoordinates)(
+                self.raw,
+                window,
+                self.root(),
+                0,
+                0,
+                &mut x,
+                &mut y,
+                &mut child,
+            ) == 0
+            {
+                return None;
+            }
+            Some((x, y, attr.width.max(0) as u32, attr.height.max(0) as u32))
+        }
+    }
+
+    /// Return true if EWMH `_NET_WM_STATE` marks the window hidden/shaded or ICCCM `WM_STATE`
+    /// marks it `IconicState` (3) or `WithdrawnState` (0) even if a compositing WM keeps it mapped.
+    fn is_window_hidden_state(&self, window: u64) -> bool {
+        let hidden = self.atom("_NET_WM_STATE_HIDDEN");
+        let shaded = self.atom("_NET_WM_STATE_SHADED");
+        let net_states = self.longs(window, "_NET_WM_STATE");
+        if net_states.iter().any(|&a| a == hidden || a == shaded) {
+            return true;
+        }
+        let wm_state = self.longs(window, "WM_STATE");
+        matches!(wm_state.first().copied(), Some(0 | 3))
+    }
+
+    fn display_bounds(&self, all_sources: Option<&[Source]>) -> Vec<(i32, i32, u32, u32)> {
+        if let Some(sources) = all_sources {
+            let screens: Vec<(i32, i32, u32, u32)> = sources
+                .iter()
+                .filter(|s| s.kind == "screen" && s.width > 0 && s.height > 0)
+                .map(|s| (s.x, s.y, s.width, s.height))
+                .collect();
+            if !screens.is_empty() {
+                return screens;
+            }
+            if let Some(layout) = sources.iter().find(|s| s.kind == "layout") {
+                return vec![(layout.x, layout.y, layout.width, layout.height)];
+            }
+        }
+        unsafe {
+            let mut rects = Vec::new();
+            if let Ok(randr) = xrandr::Xrandr::open() {
+                let _xext = lock_xext();
+                let mut count = 0;
+                let monitors = (randr.XRRGetMonitors)(self.raw, self.root(), 1, &mut count);
+                if !monitors.is_null() {
+                    for m in std::slice::from_raw_parts(monitors, count.max(0) as usize) {
+                        if m.width > 0 && m.height > 0 {
+                            rects.push((m.x, m.y, m.width as u32, m.height as u32));
+                        }
+                    }
+                    (randr.XRRFreeMonitors)(monitors);
+                }
+            }
+            if !rects.is_empty() {
+                return rects;
+            }
+            vec![(
+                0,
+                0,
+                (self.x.XDisplayWidth)(self.raw, self.screen).max(1) as u32,
+                (self.x.XDisplayHeight)(self.raw, self.screen).max(1) as u32,
+            )]
         }
     }
     /// Map each connected XRandR `RROutput` ID to its active CRTC refresh rate in Hz.
@@ -483,11 +575,25 @@ impl Display {
                 (self.x.XFree)(children.cast());
             }
         }
+        let visible_bounds: Vec<(i32, i32, u32, u32)> = if !screen_rects.is_empty() {
+            screen_rects
+                .iter()
+                .map(|&(mx, my, mw, mh, _, _)| (mx, my, mw, mh))
+                .collect()
+        } else {
+            vec![(x, y, width, height)]
+        };
         for window in windows {
             let Ok((x, y, width, height)) = self.geometry(window) else {
                 continue;
             };
             if width < 2 || height < 2 {
+                continue;
+            }
+            if self.is_window_hidden_state(window) {
+                continue;
+            }
+            if !crate::protocol::rect_intersects_any(x, y, width, height, &visible_bounds) {
                 continue;
             }
             let mut title = self.text(window, "_NET_WM_NAME");
@@ -496,7 +602,9 @@ impl Display {
             }
             let class = self.text(window, "WM_CLASS");
             let app = class.split('\0').next_back().unwrap_or("").to_owned();
-            if app == "IrohView" {
+            if app == "IrohView"
+                || crate::protocol::match_screen_locker(&class, &title, None).is_some()
+            {
                 continue;
             }
             let parent = self.longs(window, "WM_TRANSIENT_FOR").first().copied();
@@ -540,8 +648,13 @@ impl Display {
         Ok(monitors)
     }
 
+    #[cfg(test)]
     pub fn select(&self, selection: &Selection) -> Result<Vec<Source>> {
         let all = self.sources()?;
+        Self::select_from(&all, selection)
+    }
+
+    fn select_from(all: &[Source], selection: &Selection) -> Result<Vec<Source>> {
         let mut selected: Vec<Source> = match selection {
             Selection::App(app) => {
                 let win_indices: Vec<usize> = all
@@ -598,7 +711,7 @@ impl Display {
         if matches!(selection, Selection::App(_)) {
             loop {
                 let old = selected.len();
-                for source in &all {
+                for source in all {
                     if !selected.iter().any(|s| s.id == source.id)
                         && source
                             .parent
@@ -617,6 +730,34 @@ impl Display {
             "more than {MAX_SOURCES} sources selected"
         );
         Ok(selected)
+    }
+
+    /// Resolve `(all_sources, effective_sources, status)` atomically in a single display query,
+    /// temporarily handing off `--app`/`--window` (or disconnected `--screen`) to the active lock
+    /// screen display while locked and snapping right back once unlocked.
+    pub fn resolve_selection(
+        &self,
+        selection: &Selection,
+    ) -> Result<(Vec<Source>, Vec<Source>, StreamStatus)> {
+        let all = self.sources()?;
+        let selected = Self::select_from(&all, selection)?;
+        let bounds = self.display_bounds(Some(&all));
+        let locker = self.detect_active_screen_locker(&bounds);
+        let asleep = self.dpms_is_asleep();
+        let empty_status = if selected.is_empty() && locker.is_none() {
+            self.inspect_empty_selection_status(selection)
+        } else {
+            StreamStatus::Active
+        };
+        let (effective, status) = crate::protocol::resolve_effective_selection(
+            selection,
+            &all,
+            selected,
+            locker,
+            asleep,
+            empty_status,
+        );
+        Ok((all, effective, status))
     }
 
     /// Parse `IROH_VIEW_SCALE` environment override if set and valid.
@@ -782,48 +923,65 @@ impl Display {
         }
     }
 
-    /// Inspect why a selection currently has no visible video (e.g., minimized/hidden window,
-    /// closed window, app with no open windows, disconnected monitor) or why a screen/layout
-    /// capture may appear blank (screen locker or DPMS power-saving sleep).
+    fn inspect_empty_selection_status(&self, selection: &Selection) -> StreamStatus {
+        match selection {
+            Selection::Window(id) => unsafe {
+                let mut attr: xlib::XWindowAttributes = std::mem::zeroed();
+                if (self.x.XGetWindowAttributes)(self.raw, *id, &mut attr) != 0
+                    && attr.class == xlib::InputOutput
+                {
+                    let mut title = self.text(*id, "_NET_WM_NAME");
+                    if title.is_empty() {
+                        title = self.text(*id, "WM_NAME");
+                    }
+                    StreamStatus::WindowMinimized { id: *id, title }
+                } else {
+                    StreamStatus::WindowClosed { id: *id }
+                }
+            },
+            Selection::App(app) => {
+                if self.has_any_window_for_app(app) {
+                    StreamStatus::AppMinimized { app: app.clone() }
+                } else {
+                    StreamStatus::WaitingForApp { app: app.clone() }
+                }
+            }
+            Selection::Screen(name) => StreamStatus::ScreenUnavailable { name: name.clone() },
+            Selection::Layout => StreamStatus::ScreenUnavailable {
+                name: "Full screen layout".into(),
+            },
+        }
+    }
+
+    pub fn is_screen_locked(&self) -> bool {
+        let bounds = self.display_bounds(None);
+        self.detect_active_screen_locker(&bounds).is_some()
+    }
+
+    /// Inspect why a selection currently has no visible video (e.g., minimized/hidden/off-screen
+    /// window, closed window, app with no open windows, disconnected monitor) or why capture is
+    /// covered by a screen locker or DPMS power-saving sleep.
+    #[cfg(test)]
     pub fn inspect_selection_status(
         &self,
         selection: &Selection,
         selected: &[Source],
     ) -> StreamStatus {
-        if selected.is_empty() {
-            return match selection {
-                Selection::Window(id) => unsafe {
-                    let mut attr: xlib::XWindowAttributes = std::mem::zeroed();
-                    if (self.x.XGetWindowAttributes)(self.raw, *id, &mut attr) != 0 {
-                        let mut title = self.text(*id, "_NET_WM_NAME");
-                        if title.is_empty() {
-                            title = self.text(*id, "WM_NAME");
-                        }
-                        StreamStatus::WindowMinimized { id: *id, title }
-                    } else {
-                        StreamStatus::WindowClosed { id: *id }
-                    }
-                },
-                Selection::App(app) => {
-                    if self.has_any_window_for_app(app) {
-                        StreamStatus::AppMinimized { app: app.clone() }
-                    } else {
-                        StreamStatus::WaitingForApp { app: app.clone() }
-                    }
-                }
-                Selection::Screen(name) => StreamStatus::ScreenUnavailable { name: name.clone() },
-                Selection::Layout => StreamStatus::ScreenUnavailable {
-                    name: "Full screen layout".into(),
-                },
+        let bounds = self.display_bounds(None);
+        let locker = self.detect_active_screen_locker(&bounds);
+        let asleep = self.dpms_is_asleep();
+        if let Some(locker) = locker {
+            return if asleep {
+                StreamStatus::DisplayAsleep
+            } else {
+                StreamStatus::ScreenLocked { locker }
             };
         }
-        if matches!(selection, Selection::Screen(_) | Selection::Layout) {
-            if self.dpms_is_asleep() {
-                return StreamStatus::DisplayAsleep;
-            }
-            if let Some(locker) = self.detect_screen_locker(selected) {
-                return StreamStatus::ScreenLocked { locker };
-            }
+        if asleep && !selected.is_empty() {
+            return StreamStatus::DisplayAsleep;
+        }
+        if selected.is_empty() {
+            return self.inspect_empty_selection_status(selection);
         }
         StreamStatus::Active
     }
@@ -852,6 +1010,14 @@ impl Display {
         }
         let mut entries: Vec<(u64, String, String)> = Vec::new();
         for window in candidates {
+            let is_drawable = unsafe {
+                let mut attr: xlib::XWindowAttributes = std::mem::zeroed();
+                (self.x.XGetWindowAttributes)(self.raw, window, &mut attr) != 0
+                    && attr.class == xlib::InputOutput
+            };
+            if !is_drawable {
+                continue;
+            }
             let class = self.text(window, "WM_CLASS");
             let win_app = class.split('\0').next_back().unwrap_or("").to_owned();
             if win_app == "IrohView" {
@@ -860,6 +1026,9 @@ impl Display {
             let mut title = self.text(window, "_NET_WM_NAME");
             if title.is_empty() {
                 title = self.text(window, "WM_NAME");
+            }
+            if crate::protocol::match_screen_locker(&class, &title, None).is_some() {
+                continue;
             }
             if !win_app.is_empty() || !title.is_empty() {
                 entries.push((window, win_app, title));
@@ -980,9 +1149,42 @@ impl Display {
             );
         }
         let hidden = self.atom("_NET_WM_STATE_HIDDEN");
-        self.send_ewmh_client_message(id, "_NET_WM_STATE", [0, hidden as i64, 0, 2, 0]);
+        let shaded = self.atom("_NET_WM_STATE_SHADED");
+        self.send_ewmh_client_message(id, "_NET_WM_STATE", [0, hidden as i64, shaded as i64, 2, 0]);
         unsafe {
             (self.x.XMapRaised)(self.raw, id);
+        }
+        // If the window is stranded completely off-screen (e.g. disconnected monitor or parked
+        // scratchpad coordinates), bring it back onto the primary monitor / root screen.
+        let visible_bounds = self.display_bounds(None);
+        let has_ewmh_wm = !self.longs(self.root(), "_NET_SUPPORTING_WM_CHECK").is_empty();
+        if let Some((wx, wy, ww, wh)) = self.raw_geometry(id)
+            && !crate::protocol::rect_intersects_any(wx, wy, ww, wh, &visible_bounds)
+        {
+            let target = self
+                .monitors()
+                .ok()
+                .and_then(|mons| {
+                    mons.iter()
+                        .find(|m| m.primary)
+                        .or_else(|| mons.first())
+                        .map(|m| (m.x, m.y, m.width, m.height))
+                })
+                .or_else(|| visible_bounds.first().copied())
+                .unwrap_or((0, 0, 1280, 720));
+            let (nx, ny, nw, nh) = crate::protocol::place_window_inside_bounds(ww, wh, target);
+            // EWMH _NET_MOVERESIZE_WINDOW: gravity=Static(10), x/y/w/h present (0xf << 8), source=2 (pager)
+            let flags = 10i64 | (0x0f << 8) | (2 << 12);
+            self.send_ewmh_client_message(
+                id,
+                "_NET_MOVERESIZE_WINDOW",
+                [flags, nx as i64, ny as i64, nw as i64, nh as i64],
+            );
+            if !has_ewmh_wm {
+                unsafe {
+                    (self.x.XMoveResizeWindow)(self.raw, id, nx, ny, nw, nh);
+                }
+            }
         }
         self.send_ewmh_client_message(
             id,
@@ -998,23 +1200,23 @@ impl Display {
                 [1, max_h as i64, max_v as i64, 2, 0],
             );
             // Bare X11 / Xvfb fallback when no EWMH window manager processes _NET_WM_STATE.
-            if self.longs(self.root(), "_NET_SUPPORTING_WM_CHECK").is_empty() {
+            if !has_ewmh_wm {
                 let (mx, my, mw, mh) = self
-                    .geometry(id)
-                    .ok()
+                    .raw_geometry(id)
                     .and_then(|(wx, wy, ww, wh)| {
                         let cx = i64::from(wx) + i64::from(ww) / 2;
                         let cy = i64::from(wy) + i64::from(wh) / 2;
-                        self.sources().ok().and_then(|sources| {
-                            sources
-                                .into_iter()
-                                .filter(|m| m.kind == "monitor")
+                        self.monitors().ok().and_then(|monitors| {
+                            monitors
+                                .iter()
                                 .find(|m| {
                                     cx >= i64::from(m.x)
                                         && cy >= i64::from(m.y)
                                         && cx < i64::from(m.x) + i64::from(m.width)
                                         && cy < i64::from(m.y) + i64::from(m.height)
                                 })
+                                .or_else(|| monitors.iter().find(|m| m.primary))
+                                .or_else(|| monitors.first())
                                 .map(|m| (m.x, m.y, m.width, m.height))
                         })
                     })
@@ -1049,23 +1251,30 @@ impl Display {
         Ok(restored)
     }
 
-    fn detect_screen_locker(&self, sources: &[Source]) -> Option<String> {
-        const KNOWN_LOCKERS: &[&str] = &[
-            "i3lock",
-            "slock",
-            "xsecurelock",
-            "xscreensaver",
-            "light-locker",
-            "physlock",
-            "alock",
-            "xtrlock",
-            "betterlockscreen",
-            "gnome-screensaver",
-            "mate-screensaver",
-            "xfce4-screensaver",
-            "cinnamon-screensaver",
-            "kscreenlocker",
-        ];
+    fn window_locker_match(&self, w: u64) -> Option<String> {
+        let class = self.text(w, "WM_CLASS");
+        let title = {
+            let t = self.text(w, "_NET_WM_NAME");
+            if t.is_empty() {
+                self.text(w, "WM_NAME")
+            } else {
+                t
+            }
+        };
+        if let Some(locker) = crate::protocol::match_screen_locker(&class, &title, None) {
+            return Some(locker.to_owned());
+        }
+        if let Some(&pid) = self.longs(w, "_NET_WM_PID").first()
+            && pid > 0
+            && let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            && let Some(locker) = crate::protocol::match_screen_locker("", "", Some(&comm))
+        {
+            return Some(locker.to_owned());
+        }
+        None
+    }
+
+    fn detect_active_screen_locker(&self, display_bounds: &[(i32, i32, u32, u32)]) -> Option<String> {
         let mut children_vec = Vec::new();
         unsafe {
             let (mut root, mut parent, mut children, mut n) = (0, 0, ptr::null_mut(), 0);
@@ -1087,38 +1296,46 @@ impl Display {
             let Ok((wx, wy, ww, wh)) = self.geometry(w) else {
                 continue;
             };
-            let covers_source = sources.iter().any(|s| {
-                let x0 = i64::from(wx).max(i64::from(s.x));
-                let y0 = i64::from(wy).max(i64::from(s.y));
-                let x1 = (i64::from(wx) + i64::from(ww)).min(i64::from(s.x) + i64::from(s.width));
-                let y1 = (i64::from(wy) + i64::from(wh)).min(i64::from(s.y) + i64::from(s.height));
+            let covers_display = display_bounds.iter().any(|&(bx, by, bw, bh)| {
+                let x0 = i64::from(wx).max(i64::from(bx));
+                let y0 = i64::from(wy).max(i64::from(by));
+                let x1 = (i64::from(wx) + i64::from(ww)).min(i64::from(bx) + i64::from(bw));
+                let y1 = (i64::from(wy) + i64::from(wh)).min(i64::from(by) + i64::from(bh));
                 if x1 <= x0 || y1 <= y0 {
                     return false;
                 }
                 let overlap = (x1 - x0) as u64 * (y1 - y0) as u64;
-                let area = u64::from(s.width) * u64::from(s.height);
+                let area = u64::from(bw) * u64::from(bh);
                 area > 0 && overlap * 10 >= area * 8
             });
-            if !covers_source {
+            if !covers_display {
                 continue;
             }
-            let class = self.text(w, "WM_CLASS").to_ascii_lowercase();
-            let title = {
-                let t = self.text(w, "_NET_WM_NAME");
-                if t.is_empty() {
-                    self.text(w, "WM_NAME")
-                } else {
-                    t
-                }
+            if let Some(locker) = self.window_locker_match(w) {
+                return Some(locker);
             }
-            .to_ascii_lowercase();
-            for &locker in KNOWN_LOCKERS {
-                if class.split('\0').any(|p| p == locker || p.starts_with(locker))
-                    || title.contains(locker)
+            // Also inspect direct children in case a reparenting WM framed the locker window.
+            let mut sub_children = Vec::new();
+            unsafe {
+                let (mut root, mut parent, mut children, mut n) = (0, 0, ptr::null_mut(), 0);
+                if (self.x.XQueryTree)(self.raw, w, &mut root, &mut parent, &mut children, &mut n)
+                    != 0
+                    && !children.is_null()
                 {
-                    return Some(locker.to_owned());
+                    sub_children = std::slice::from_raw_parts(children, n as usize).to_vec();
+                    (self.x.XFree)(children.cast());
                 }
             }
+            for &child in &sub_children {
+                if let Some(locker) = self.window_locker_match(child) {
+                    return Some(locker);
+                }
+            }
+        }
+        if self.is_default_display
+            && std::env::var("IROH_VIEW_DISABLE_DBUS_LOCK_CHECK").as_deref() != Ok("1")
+        {
+            return detect_x11_session_lock_via_dbus(&self.name());
         }
         None
     }
@@ -1337,6 +1554,94 @@ impl Drop for Display {
     }
 }
 
+/// Normalize an X11 DISPLAY string (e.g. `:0.0` -> `:0`) for comparing against systemd-logind.
+fn normalize_x11_display(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((base, screen)) = trimmed.rsplit_once('.')
+        && !base.is_empty()
+        && screen.chars().all(|c| c.is_ascii_digit())
+    {
+        return base;
+    }
+    trimmed
+}
+
+/// Fallback lock-screen check for real desktop X11 sessions (KDE X11, GNOME X11, Xfce, Mate,
+/// Cinnamon, logind-managed lockers) when the locker doesn't expose a recognizable WM_CLASS/title.
+/// Scoped to matching logind X11 sessions so isolated Xvfb displays are never polluted.
+fn detect_x11_session_lock_via_dbus(display_name: &str) -> Option<String> {
+    use zbus::blocking::{Connection, Proxy};
+    use zbus::zvariant::OwnedObjectPath;
+
+    let want_disp = normalize_x11_display(display_name);
+    let mut matched_session = false;
+    if let Ok(sys) = Connection::system()
+        && let Ok(mgr) = Proxy::new(
+            &sys,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        )
+    {
+        type Session = (String, u32, String, String, OwnedObjectPath);
+        let uid = unsafe { libc::geteuid() };
+        if let Ok(sessions) = mgr.call::<_, _, Vec<Session>>("ListSessions", &()) {
+            let mut saw_any_user_session = false;
+            for (_, owner, _, _, path) in sessions {
+                if owner != uid {
+                    continue;
+                }
+                saw_any_user_session = true;
+                let Ok(sess) = Proxy::new(
+                    &sys,
+                    "org.freedesktop.login1",
+                    path,
+                    "org.freedesktop.login1.Session",
+                ) else {
+                    continue;
+                };
+                if sess.get_property::<String>("Type").as_deref() != Ok("x11") {
+                    continue;
+                }
+                let sess_disp = sess.get_property::<String>("Display").unwrap_or_default();
+                if sess_disp.is_empty() || normalize_x11_display(&sess_disp) != want_disp {
+                    continue;
+                }
+                matched_session = true;
+                if sess.get_property::<bool>("LockedHint").unwrap_or(false) {
+                    return Some("X11 lock screen".into());
+                }
+            }
+            if saw_any_user_session && !matched_session {
+                // Running on a secondary/isolated X11 display (e.g. Xvfb `:99`) unrelated to the
+                // user's login session: never let the main desktop's D-Bus screensaver pollute it.
+                return None;
+            }
+        }
+    }
+    if matched_session && let Ok(conn) = Connection::session() {
+        if let Ok(proxy) = Proxy::new(
+            &conn,
+            "org.freedesktop.ScreenSaver",
+            "/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+        ) && proxy.call::<_, _, bool>("GetActive", &()).unwrap_or(false)
+        {
+            return Some("ScreenSaver".into());
+        }
+        if let Ok(proxy) = Proxy::new(
+            &conn,
+            "org.gnome.ScreenSaver",
+            "/org/gnome/ScreenSaver",
+            "org.gnome.ScreenSaver",
+        ) && proxy.call::<_, _, bool>("GetActive", &()).unwrap_or(false)
+        {
+            return Some("gnome-screensaver".into());
+        }
+    }
+    None
+}
+
 pub enum CapturedFrame {
     Gpu(crate::capture_gpu::GpuFrame),
     Cpu(ffmpeg_next::frame::Video),
@@ -1549,30 +1854,27 @@ impl Capture {
         gpu_mode: Option<crate::capture_gpu::CaptureMode>,
         mirror_guard: bool,
     ) -> Result<Self> {
+        Self::new_on_display(None, source, gpu_mode, mirror_guard)
+    }
+
+    pub(crate) fn new_on_display(
+        display_name: Option<&str>,
+        source: &Source,
+        gpu_mode: Option<crate::capture_gpu::CaptureMode>,
+        mirror_guard: bool,
+    ) -> Result<Self> {
         ensure!(
             source.width >= 2
                 && source.height >= 2
                 && u64::from(source.width) * u64::from(source.height) <= 33_177_600,
             "unsupported capture dimensions"
         );
-        let display = Display::open()?;
+        let display = Display::open_named(display_name)?;
         let shm = xshm::Xext::open()?;
         let composite = source.kind == "window";
         unsafe {
-            let mut pixmap = 0;
-            if composite {
-                let _xext = lock_xext();
-                let (mut event, mut error) = (0, 0);
-                ensure!(
-                    composite::XCompositeQueryExtension(display.raw, &mut event, &mut error) != 0,
-                    "XComposite unavailable"
-                );
-                composite::XCompositeRedirectWindow(display.raw, source.id, 0);
-                (display.x.XSync)(display.raw, 0);
-                pixmap = composite::XCompositeNameWindowPixmap(display.raw, source.id);
-            }
             let mut attr: xlib::XWindowAttributes = std::mem::zeroed();
-            let window = if source.kind == "window" {
+            let window = if composite {
                 source.id
             } else {
                 display.root()
@@ -1582,11 +1884,83 @@ impl Capture {
                 "window disappeared"
             );
             ensure!(
+                attr.map_state == xlib::IsViewable,
+                "window is not mapped"
+            );
+            ensure!(
+                attr.class == xlib::InputOutput && attr.depth > 0 && !attr.visual.is_null(),
+                "window is not drawable"
+            );
+            ensure!(
                 (*attr.visual).red_mask == 0xff0000
                     && (*attr.visual).green_mask == 0xff00
                     && (*attr.visual).blue_mask == 0xff,
                 "capture requires an 8-bit TrueColor visual"
             );
+            struct CompositeCleanup<'a> {
+                display: &'a Display,
+                window: u64,
+                redirected: bool,
+                pixmap: u64,
+            }
+            impl Drop for CompositeCleanup<'_> {
+                fn drop(&mut self) {
+                    let _xext = lock_xext();
+                    unsafe {
+                        if self.pixmap != 0 {
+                            (self.display.x.XFreePixmap)(self.display.raw, self.pixmap);
+                        }
+                        if self.redirected {
+                            composite::XCompositeUnredirectWindow(
+                                self.display.raw,
+                                self.window,
+                                0,
+                            );
+                        }
+                    }
+                }
+            }
+            let mut comp_guard = CompositeCleanup {
+                display: &display,
+                window: source.id,
+                redirected: false,
+                pixmap: 0,
+            };
+            if composite {
+                let _xext = lock_xext();
+                let (mut event, mut error) = (0, 0);
+                ensure!(
+                    composite::XCompositeQueryExtension(display.raw, &mut event, &mut error) != 0,
+                    "XComposite unavailable"
+                );
+                composite::XCompositeRedirectWindow(display.raw, source.id, 0);
+                comp_guard.redirected = true;
+                (display.x.XSync)(display.raw, 0);
+                let pix = composite::XCompositeNameWindowPixmap(display.raw, source.id);
+                ensure!(pix != 0, "XCompositeNameWindowPixmap returned None");
+                comp_guard.pixmap = pix;
+                // Verify the named pixmap actually exists on the X server (catches windows that
+                // unmapped in the race window between XGetWindowAttributes and NameWindowPixmap).
+                let (mut r, mut px, mut py, mut pw, mut ph, mut bw, mut depth) =
+                    (0, 0, 0, 0, 0, 0, 0);
+                ensure!(
+                    (display.x.XGetGeometry)(
+                        display.raw,
+                        pix,
+                        &mut r,
+                        &mut px,
+                        &mut py,
+                        &mut pw,
+                        &mut ph,
+                        &mut bw,
+                        &mut depth,
+                    ) != 0
+                        && pw >= source.width
+                        && ph >= source.height,
+                    "XComposite window pixmap unavailable (window unmapped or resized)"
+                );
+            }
+            let pixmap = comp_guard.pixmap;
             let mut info: Box<xshm::XShmSegmentInfo> = Box::new(std::mem::zeroed());
             let image = {
                 let _xext = lock_xext();
@@ -1692,10 +2066,14 @@ impl Capture {
                 } else {
                     (None, Some((source.x, source.y, source.width, source.height)))
                 };
-                X11DamageTracker::open(None, drawable, region).ok()
+                X11DamageTracker::open(display_name, drawable, region).ok()
             } else {
                 None
             };
+            // Disarm error-path cleanup now that `Capture` takes ownership of `pixmap` & redirect.
+            comp_guard.pixmap = 0;
+            comp_guard.redirected = false;
+            drop(comp_guard);
             Ok(Self {
                 display,
                 source: source.clone(),
@@ -2521,7 +2899,7 @@ impl InputSink {
                                 0,
                             );
                         } else {
-                            if s.kind == "window" {
+                            if !self.screen_locked && s.kind == "window" {
                                 if self.isolated
                                     && !d.overlaps_any_viewer(s.x, s.y, s.width, s.height)
                                     && !self.raise_window(s.id)
@@ -2566,7 +2944,7 @@ impl InputSink {
                     if code > 0 {
                         if let Some(mpx) = &self.mpx {
                             let _xext = lock_xext();
-                            if *down && s.kind == "window" {
+                            if *down && !self.screen_locked && s.kind == "window" {
                                 (mpx.xi2.XISetFocus)(
                                     d.raw,
                                     mpx.master_keyboard_id,
@@ -2584,7 +2962,7 @@ impl InputSink {
                                 0,
                             );
                         } else {
-                            if *down && s.kind == "window" {
+                            if *down && !self.screen_locked && s.kind == "window" {
                                 (d.x.XSetInputFocus)(
                                     d.raw,
                                     s.id,
@@ -5002,5 +5380,370 @@ mod tests {
         );
         // Verify no modifier or key remains stuck down in InputSink.
         assert!(sink.keys.is_empty(), "stuck keys remained after synthetic chord: {:?}", sink.keys);
+    }
+
+    #[test]
+    fn lock_screen_with_app_and_window_handoff_and_unlock_input_on_xvfb() {
+        init().unwrap();
+        let Some(xvfb) = spawn_xvfb() else {
+            eprintln!("Xvfb not available; skipping app/window lock-screen Xvfb test");
+            return;
+        };
+        let disp = Display::open_named(Some(&xvfb.display)).unwrap();
+        let screen_w = unsafe { (disp.x.XDisplayWidth)(disp.raw, disp.screen) as u32 };
+        let screen_h = unsafe { (disp.x.XDisplayHeight)(disp.raw, disp.screen) as u32 };
+
+        // 1. Visible target application window.
+        let app_win = create_test_window(&disp, 80, 60, 420, 320, "TargetApp");
+        let (_, eff, st) = disp
+            .resolve_selection(&Selection::App("TargetApp".into()))
+            .unwrap();
+        assert_eq!(eff.len(), 1);
+        assert_eq!(eff[0].id, app_win);
+        assert_eq!(eff[0].kind, "window");
+        assert_eq!(st, StreamStatus::Active);
+
+        let (_, win_eff, win_st) = disp.resolve_selection(&Selection::Window(app_win)).unwrap();
+        assert_eq!(win_eff.len(), 1);
+        assert_eq!(win_eff[0].id, app_win);
+        assert_eq!(win_st, StreamStatus::Active);
+
+        // 2. Activate fullscreen X11 screen locker holding keyboard + pointer grabs.
+        let lock_disp = Display::open_named(Some(&xvfb.display)).unwrap();
+        let lock_win = create_test_window(&lock_disp, 0, 0, screen_w, screen_h, "i3lock");
+        lock_disp.grab_window_input(lock_win).unwrap();
+
+        // Screen locker must NEVER appear as a regular window or open app in `sources()`.
+        let all_while_locked = disp.sources().unwrap();
+        assert!(
+            !all_while_locked.iter().any(|s| s.id == lock_win),
+            "screen locker must be excluded from selectable window sources"
+        );
+        assert!(
+            !crate::protocol::extract_open_apps(&all_while_locked)
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("i3lock")),
+            "screen locker must not appear in open apps list"
+        );
+
+        // Both --app and --window must hand off to the display source (no app leak) and report ScreenLocked!
+        let (_, app_locked_eff, app_locked_st) = disp
+            .resolve_selection(&Selection::App("TargetApp".into()))
+            .unwrap();
+        assert_eq!(
+            app_locked_st,
+            StreamStatus::ScreenLocked {
+                locker: "i3lock".into()
+            }
+        );
+        assert_eq!(app_locked_eff.len(), 1);
+        assert_ne!(app_locked_eff[0].kind, "window", "must not leak app window while locked");
+
+        let (_, win_locked_eff, win_locked_st) =
+            disp.resolve_selection(&Selection::Window(app_win)).unwrap();
+        assert_eq!(
+            win_locked_st,
+            StreamStatus::ScreenLocked {
+                locker: "i3lock".into()
+            }
+        );
+        assert_eq!(win_locked_eff.len(), 1);
+        assert_ne!(win_locked_eff[0].kind, "window", "must not leak window while locked");
+
+        // Even if the app window is unmapped/minimized while locked, status remains ScreenLocked
+        // with a display source so the user can unlock instead of seeing a broken Restore card.
+        unsafe {
+            (disp.x.XUnmapWindow)(disp.raw, app_win);
+            (disp.x.XSync)(disp.raw, 0);
+        }
+        let (_, min_locked_eff, min_locked_st) = disp
+            .resolve_selection(&Selection::App("TargetApp".into()))
+            .unwrap();
+        assert_eq!(
+            min_locked_st,
+            StreamStatus::ScreenLocked {
+                locker: "i3lock".into()
+            }
+        );
+        assert_eq!(min_locked_eff.len(), 1);
+        assert_ne!(min_locked_eff[0].kind, "window");
+
+        // Re-map app window underneath the locker and verify unlock keystrokes reach the locker.
+        unsafe {
+            (disp.x.XMapWindow)(disp.raw, app_win);
+            (disp.x.XSync)(disp.raw, 0);
+            (lock_disp.x.XSync)(lock_disp.raw, 0);
+            while (lock_disp.x.XPending)(lock_disp.raw) > 0 {
+                let mut e: xlib::XEvent = std::mem::zeroed();
+                (lock_disp.x.XNextEvent)(lock_disp.raw, &mut e);
+            }
+        }
+        let mut sink = InputSink::new_on_display(Some(&xvfb.display), false, false).unwrap();
+        sink.set_stream_status(&app_locked_st);
+        let lock_src_id = app_locked_eff[0].id;
+        for &sym in &[b'u' as u64, b'n' as u64, 0xff0du64] {
+            sink.apply(
+                &Input::Key {
+                    source: lock_src_id,
+                    keysym: sym,
+                    down: true,
+                },
+                &app_locked_eff,
+            );
+            sink.apply(
+                &Input::Key {
+                    source: lock_src_id,
+                    keysym: sym,
+                    down: false,
+                },
+                &app_locked_eff,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let mut got_syms = Vec::new();
+        unsafe {
+            (lock_disp.x.XSync)(lock_disp.raw, 0);
+            while (lock_disp.x.XPending)(lock_disp.raw) > 0 {
+                let mut e: xlib::XEvent = std::mem::zeroed();
+                (lock_disp.x.XNextEvent)(lock_disp.raw, &mut e);
+                if e.get_type() == xlib::KeyPress {
+                    got_syms.push((lock_disp.x.XLookupKeysym)(&mut e.key, 0));
+                }
+            }
+        }
+        assert_eq!(
+            got_syms,
+            vec![b'u' as u64, b'n' as u64, 0xff0du64],
+            "unlock keystrokes from --app mode must reach the grabbed X11 screen locker"
+        );
+
+        // 3. Unlock (ungrab + destroy locker): --app and --window seamlessly snap back to TargetApp!
+        lock_disp.ungrab_window_input();
+        unsafe {
+            (lock_disp.x.XDestroyWindow)(lock_disp.raw, lock_win);
+            (lock_disp.x.XSync)(lock_disp.raw, 0);
+        }
+        let (_, restored_app, restored_st) = disp
+            .resolve_selection(&Selection::App("TargetApp".into()))
+            .unwrap();
+        assert_eq!(restored_st, StreamStatus::Active);
+        assert_eq!(restored_app.len(), 1);
+        assert_eq!(restored_app[0].id, app_win);
+    }
+
+    #[test]
+    fn window_edge_cases_minimized_hidden_offscreen_partial_odd_inputonly_on_xvfb() {
+        init().unwrap();
+        let Some(xvfb) = spawn_xvfb() else {
+            eprintln!("Xvfb not available; skipping Xvfb window edge-case test");
+            return;
+        };
+        let disp = Display::open_named(Some(&xvfb.display)).unwrap();
+
+        // 1. Minimized (unmapped) window -> WindowMinimized / AppMinimized -> restore brings back Active.
+        let win = create_test_window(&disp, 100, 80, 360, 260, "EdgeApp");
+        unsafe {
+            (disp.x.XUnmapWindow)(disp.raw, win);
+            (disp.x.XSync)(disp.raw, 0);
+        }
+        let (_, eff, st) = disp.resolve_selection(&Selection::Window(win)).unwrap();
+        assert!(eff.is_empty());
+        assert!(matches!(st, StreamStatus::WindowMinimized { id, .. } if id == win));
+        let (_, app_eff, app_st) = disp
+            .resolve_selection(&Selection::App("EdgeApp".into()))
+            .unwrap();
+        assert!(app_eff.is_empty());
+        assert_eq!(app_st, StreamStatus::AppMinimized { app: "EdgeApp".into() });
+
+        disp.restore_window(win, false).unwrap();
+        let (_, eff, st) = disp.resolve_selection(&Selection::Window(win)).unwrap();
+        assert_eq!(eff.len(), 1);
+        assert_eq!(eff[0].id, win);
+        assert_eq!(st, StreamStatus::Active);
+
+        // 2. Mapped window with EWMH _NET_WM_STATE_HIDDEN (compositing WM thumbnail mode) -> hidden.
+        let hidden_atom = disp.atom("_NET_WM_STATE_HIDDEN");
+        let state_atom = disp.atom("_NET_WM_STATE");
+        let atom_type = disp.atom("ATOM");
+        unsafe {
+            let val = hidden_atom as libc::c_ulong;
+            (disp.x.XChangeProperty)(
+                disp.raw,
+                win,
+                state_atom,
+                atom_type,
+                32,
+                xlib::PropModeReplace,
+                (&val as *const libc::c_ulong).cast(),
+                1,
+            );
+            (disp.x.XSync)(disp.raw, 0);
+        }
+        let (_, eff, st) = disp.resolve_selection(&Selection::Window(win)).unwrap();
+        assert!(eff.is_empty(), "_NET_WM_STATE_HIDDEN window must not be streamed");
+        assert!(matches!(st, StreamStatus::WindowMinimized { id, .. } if id == win));
+        unsafe {
+            (disp.x.XDeleteProperty)(disp.raw, win, state_atom);
+            (disp.x.XSync)(disp.raw, 0);
+        }
+
+        // 3. Mapped window with ICCCM WM_STATE = IconicState (3) -> hidden.
+        let wm_state_atom = disp.atom("WM_STATE");
+        unsafe {
+            let vals: [libc::c_ulong; 2] = [3, 0]; // IconicState
+            (disp.x.XChangeProperty)(
+                disp.raw,
+                win,
+                wm_state_atom,
+                wm_state_atom,
+                32,
+                xlib::PropModeReplace,
+                vals.as_ptr().cast(),
+                2,
+            );
+            (disp.x.XSync)(disp.raw, 0);
+        }
+        let (_, eff, st) = disp.resolve_selection(&Selection::Window(win)).unwrap();
+        assert!(eff.is_empty(), "IconicState window must not be streamed");
+        assert!(matches!(st, StreamStatus::WindowMinimized { id, .. } if id == win));
+        unsafe {
+            (disp.x.XDeleteProperty)(disp.raw, win, wm_state_atom);
+            (disp.x.XSync)(disp.raw, 0);
+        }
+
+        // 4. Completely off-screen window (e.g. parked at (5000, 5000) or (-10000, -10000)).
+        let parked = create_test_window(&disp, -10000, -10000, 400, 300, "EdgeApp");
+        // With 1 visible window + 1 parked off-screen window of the same app, ONLY the visible
+        // window is selected (prevents parked helpers from blowing up viewer bounding box!).
+        let (_, app_eff, app_st) = disp
+            .resolve_selection(&Selection::App("EdgeApp".into()))
+            .unwrap();
+        assert_eq!(app_st, StreamStatus::Active);
+        assert_eq!(app_eff.len(), 1);
+        assert_eq!(app_eff[0].id, win);
+
+        // When the ONLY window is moved completely off-screen, it reports WindowMinimized/AppMinimized,
+        // and restore_window brings it back onto the visible screen!
+        unsafe {
+            (disp.x.XDestroyWindow)(disp.raw, parked);
+            (disp.x.XMoveWindow)(disp.raw, win, 5000, 5000);
+            (disp.x.XSync)(disp.raw, 0);
+        }
+        let (_, eff, st) = disp.resolve_selection(&Selection::Window(win)).unwrap();
+        assert!(eff.is_empty(), "completely off-screen window must be excluded from active sources");
+        assert!(matches!(st, StreamStatus::WindowMinimized { id, .. } if id == win));
+        disp.restore_window(win, false).unwrap();
+        let (_, eff, st) = disp.resolve_selection(&Selection::Window(win)).unwrap();
+        assert_eq!(st, StreamStatus::Active);
+        assert_eq!(eff.len(), 1);
+        assert!(eff[0].x >= 0 && eff[0].y >= 0, "restored window must be on-screen: {:?}", eff[0]);
+
+        // 5. Partially off-screen window (negative X) is visible and captures cleanly via XComposite.
+        unsafe {
+            (disp.x.XMoveResizeWindow)(disp.raw, win, -150, 40, 400, 300);
+            (disp.x.XSync)(disp.raw, 0);
+        }
+        let (_, eff, st) = disp.resolve_selection(&Selection::Window(win)).unwrap();
+        assert_eq!(st, StreamStatus::Active);
+        assert_eq!(eff.len(), 1);
+        assert_eq!((eff[0].x, eff[0].width, eff[0].height), (-150, 400, 300));
+        {
+            let mut cap = Capture::new_on_display(Some(&xvfb.display), &eff[0], None, false)
+                .expect("partially off-screen XComposite capture must succeed");
+            let frame = cap.frame().expect("partially off-screen frame capture must succeed");
+            match frame {
+                CapturedFrame::Cpu(v) => assert_eq!((v.width(), v.height()), (400, 300)),
+                CapturedFrame::Gpu(_) => (),
+            }
+        }
+
+        // 6. Odd-dimension window (321x241) captures cleanly with even 320x240 output frame.
+        unsafe {
+            (disp.x.XMoveResizeWindow)(disp.raw, win, 20, 20, 321, 241);
+            (disp.x.XSync)(disp.raw, 0);
+        }
+        let (_, eff, st) = disp.resolve_selection(&Selection::Window(win)).unwrap();
+        assert_eq!(st, StreamStatus::Active);
+        assert_eq!((eff[0].width, eff[0].height), (321, 241));
+        {
+            let mut cap = Capture::new_on_display(Some(&xvfb.display), &eff[0], None, false)
+                .expect("odd-dimension XComposite capture must succeed");
+            let frame = cap.frame().expect("odd-dimension frame capture must succeed");
+            match frame {
+                CapturedFrame::Cpu(v) => assert_eq!((v.width(), v.height()), (320, 240)),
+                CapturedFrame::Gpu(_) => (),
+            }
+        }
+
+        // 7. InputOnly window must NEVER appear in sources, must NOT crash Capture::new (no null
+        //    visual dereference!), and must NOT trigger false AppMinimized.
+        let input_only = unsafe {
+            let mut attrs: xlib::XSetWindowAttributes = std::mem::zeroed();
+            let w = (disp.x.XCreateWindow)(
+                disp.raw,
+                disp.root(),
+                10,
+                10,
+                200,
+                200,
+                0,
+                0,
+                xlib::InputOnly as u32,
+                ptr::null_mut(),
+                0,
+                &mut attrs,
+            );
+            let cname = CString::new("OnlyInputApp").unwrap();
+            let mut hint = xlib::XClassHint {
+                res_name: cname.as_ptr().cast_mut(),
+                res_class: cname.as_ptr().cast_mut(),
+            };
+            (disp.x.XSetClassHint)(disp.raw, w, &mut hint);
+            (disp.x.XMapWindow)(disp.raw, w);
+            (disp.x.XSync)(disp.raw, 0);
+            w
+        };
+        let (_, io_eff, io_st) = disp
+            .resolve_selection(&Selection::App("OnlyInputApp".into()))
+            .unwrap();
+        assert!(io_eff.is_empty());
+        assert_eq!(
+            io_st,
+            StreamStatus::WaitingForApp {
+                app: "OnlyInputApp".into()
+            }
+        );
+        let bogus_io_src = Source {
+            id: input_only,
+            title: "OnlyInputApp".into(),
+            app: "OnlyInputApp".into(),
+            kind: "window".into(),
+            x: 10,
+            y: 10,
+            width: 200,
+            height: 200,
+            parent: None,
+            primary: false,
+            refresh_hz: None,
+        };
+        assert!(
+            Capture::new_on_display(Some(&xvfb.display), &bogus_io_src, None, false).is_err(),
+            "Capture::new on InputOnly window must return clean Err without dereferencing null visual"
+        );
+
+        // 8. Destroyed window -> WindowClosed & clean Err from Capture::new.
+        let stale_src = eff[0].clone();
+        unsafe {
+            (disp.x.XDestroyWindow)(disp.raw, win);
+            (disp.x.XDestroyWindow)(disp.raw, input_only);
+            (disp.x.XSync)(disp.raw, 0);
+        }
+        let (_, closed_eff, closed_st) = disp.resolve_selection(&Selection::Window(win)).unwrap();
+        assert!(closed_eff.is_empty());
+        assert_eq!(closed_st, StreamStatus::WindowClosed { id: win });
+        assert!(
+            Capture::new_on_display(Some(&xvfb.display), &stale_src, None, false).is_err(),
+            "Capture::new on destroyed window must return clean Err"
+        );
     }
 }

@@ -763,6 +763,201 @@ pub fn match_app_indices(items: &[(&str, &str)], query: &str) -> Vec<usize> {
     Vec::new()
 }
 
+/// Well-known X11 / Wayland screen locker identifiers.
+pub const KNOWN_SCREEN_LOCKERS: &[&str] = &[
+    "i3lock",
+    "slock",
+    "xsecurelock",
+    "xscreensaver",
+    "light-locker",
+    "physlock",
+    "alock",
+    "xtrlock",
+    "betterlockscreen",
+    "gnome-screensaver",
+    "mate-screensaver",
+    "xfce4-screensaver",
+    "cinnamon-screensaver",
+    "kscreenlocker",
+    "swaylock",
+    "hyprlock",
+];
+
+fn matches_locker_token(token: &str, locker: &str) -> bool {
+    token == locker
+        || token
+            .strip_prefix(locker)
+            .is_some_and(|rest| rest.starts_with('_') || rest.starts_with('-'))
+}
+
+/// Identify whether a window's `WM_CLASS` (NUL-separated), title, or process `comm` matches a
+/// known screen locker.
+pub fn match_screen_locker(class: &str, title: &str, comm: Option<&str>) -> Option<&'static str> {
+    let class_lower = class.to_ascii_lowercase();
+    let title_lower = title.to_ascii_lowercase();
+    let comm_lower = comm.map(|c| c.trim().to_ascii_lowercase());
+    for &locker in KNOWN_SCREEN_LOCKERS {
+        if class_lower
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .any(|p| matches_locker_token(p, locker))
+        {
+            return Some(locker);
+        }
+        if let Some(ref c) = comm_lower
+            && matches_locker_token(c, locker)
+        {
+            return Some(locker);
+        }
+        if !title_lower.is_empty()
+            && title_lower
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .filter(|t| !t.is_empty())
+                .any(|t| matches_locker_token(t, locker))
+        {
+            return Some(locker);
+        }
+    }
+    None
+}
+
+/// Return true if `(x, y, w, h)` has a non-empty intersection with at least one visible rectangle
+/// in `bounds` (using `i64` arithmetic to avoid overflow on extreme parked coordinates).
+/// If `bounds` is empty, returns `true`.
+pub fn rect_intersects_any(x: i32, y: i32, w: u32, h: u32, bounds: &[(i32, i32, u32, u32)]) -> bool {
+    if w == 0 || h == 0 {
+        return false;
+    }
+    if bounds.is_empty() {
+        return true;
+    }
+    let x0 = i64::from(x);
+    let y0 = i64::from(y);
+    let x1 = x0 + i64::from(w);
+    let y1 = y0 + i64::from(h);
+    bounds.iter().any(|&(bx, by, bw, bh)| {
+        if bw == 0 || bh == 0 {
+            return false;
+        }
+        let bx0 = i64::from(bx);
+        let by0 = i64::from(by);
+        let bx1 = bx0 + i64::from(bw);
+        let by1 = by0 + i64::from(bh);
+        x0 < bx1 && x1 > bx0 && y0 < by1 && y1 > by0
+    })
+}
+
+/// Compute a centered, size-clamped on-screen rectangle inside `target` `(tx, ty, tw, th)` for
+/// restoring an off-screen window.
+pub fn place_window_inside_bounds(
+    ww: u32,
+    wh: u32,
+    target: (i32, i32, u32, u32),
+) -> (i32, i32, u32, u32) {
+    let (tx, ty, tw, th) = target;
+    let tw = tw.max(2);
+    let th = th.max(2);
+    let new_w = ww.clamp(2, tw);
+    let new_h = wh.clamp(2, th);
+    let new_x = tx.saturating_add(((tw - new_w) / 2) as i32);
+    let new_y = ty.saturating_add(((th - new_h) / 2) as i32);
+    (new_x, new_y, new_w, new_h)
+}
+
+/// Pick the best display source (`screen` or `layout`) to stream temporarily while the host screen
+/// is locked during `--app`, `--window`, or disconnected `--screen` sessions.
+pub fn pick_lock_screen_source(all_sources: &[Source], hint_sources: &[Source]) -> Option<Source> {
+    let screens: Vec<&Source> = all_sources.iter().filter(|s| s.kind == "screen").collect();
+    if let Some(hint) = hint_sources.first()
+        && !screens.is_empty()
+    {
+        let cx = i64::from(hint.x) + i64::from(hint.width) / 2;
+        let cy = i64::from(hint.y) + i64::from(hint.height) / 2;
+        if let Some(containing) = screens.iter().find(|m| {
+            cx >= i64::from(m.x)
+                && cy >= i64::from(m.y)
+                && cx < i64::from(m.x) + i64::from(m.width)
+                && cy < i64::from(m.y) + i64::from(m.height)
+        }) {
+            return Some((*containing).clone());
+        }
+        // If center is off-screen (e.g. partially off-screen window), pick screen with largest overlap.
+        let hx0 = i64::from(hint.x);
+        let hy0 = i64::from(hint.y);
+        let hx1 = hx0 + i64::from(hint.width);
+        let hy1 = hy0 + i64::from(hint.height);
+        if let Some(best) = screens
+            .iter()
+            .filter_map(|m| {
+                let ox0 = hx0.max(i64::from(m.x));
+                let oy0 = hy0.max(i64::from(m.y));
+                let ox1 = hx1.min(i64::from(m.x) + i64::from(m.width));
+                let oy1 = hy1.min(i64::from(m.y) + i64::from(m.height));
+                (ox1 > ox0 && oy1 > oy0).then_some(((ox1 - ox0) as u64 * (oy1 - oy0) as u64, *m))
+            })
+            .max_by_key(|(area, _)| *area)
+            .map(|(_, m)| m)
+        {
+            return Some(best.clone());
+        }
+    }
+    if let Some(primary) = screens.iter().find(|m| m.primary) {
+        return Some((*primary).clone());
+    }
+    if let Some(first) = screens.first() {
+        return Some((*first).clone());
+    }
+    all_sources.iter().find(|s| s.kind == "layout").cloned()
+}
+
+/// Pure, unified host selection and stream status resolver combining logical selection
+/// (`App`, `Window`, `Screen`, `Layout`), screen-lock state, and DPMS sleep state.
+///
+/// Security & UX invariant:
+/// - While `locker` is `Some(_)`, `--app` and `--window` (and disconnected `--screen`) NEVER leak
+///   underlying application pixels; instead they temporarily substitute the display showing the
+///   lock screen so the viewer can see and unlock the host, and automatically snap back to the
+///   logical selection the moment the host unlocks.
+pub fn resolve_effective_selection(
+    selection: &Selection,
+    all_sources: &[Source],
+    selected: Vec<Source>,
+    locker: Option<String>,
+    display_asleep: bool,
+    unlocked_empty_status: StreamStatus,
+) -> (Vec<Source>, StreamStatus) {
+    if let Some(locker_name) = locker {
+        let effective_sources = if matches!(selection, Selection::Layout | Selection::Screen(_))
+            && !selected.is_empty()
+        {
+            selected
+        } else {
+            pick_lock_screen_source(all_sources, &selected)
+                .into_iter()
+                .collect()
+        };
+        let status = if display_asleep {
+            StreamStatus::DisplayAsleep
+        } else {
+            StreamStatus::ScreenLocked {
+                locker: locker_name,
+            }
+        };
+        return (effective_sources, status);
+    }
+    if display_asleep {
+        if !selected.is_empty() {
+            return (selected, StreamStatus::DisplayAsleep);
+        }
+        return (Vec::new(), unlocked_empty_status);
+    }
+    if !selected.is_empty() {
+        (selected, StreamStatus::Active)
+    } else {
+        (Vec::new(), unlocked_empty_status)
+    }
+}
+
 /// Extract sorted, case-insensitively deduplicated open application names from window sources.
 pub fn extract_open_apps(sources: &[Source]) -> Vec<String> {
     let mut apps: Vec<String> = Vec::new();
@@ -771,7 +966,11 @@ pub fn extract_open_apps(sources: &[Source]) -> Vec<String> {
             continue;
         }
         let app = s.app.trim();
-        if app.is_empty() || app.eq_ignore_ascii_case("IrohView") || app.eq_ignore_ascii_case("iroh-view") {
+        if app.is_empty()
+            || app.eq_ignore_ascii_case("IrohView")
+            || app.eq_ignore_ascii_case("iroh-view")
+            || match_screen_locker(app, &s.title, None).is_some()
+        {
             continue;
         }
         if !apps.iter().any(|existing| existing.eq_ignore_ascii_case(app)) {
@@ -1635,5 +1834,239 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy_src.refresh_hz, None);
+    }
+
+    #[test]
+    fn match_screen_locker_identifies_lockers_without_false_positives() {
+        assert_eq!(match_screen_locker("i3lock\0i3lock", "", None), Some("i3lock"));
+        assert_eq!(match_screen_locker("i3lock-color", "", None), Some("i3lock"));
+        assert_eq!(
+            match_screen_locker("kscreenlocker_greet\0kscreenlocker_greet", "", None),
+            Some("kscreenlocker")
+        );
+        assert_eq!(match_screen_locker("", "xsecurelock", None), Some("xsecurelock"));
+        assert_eq!(match_screen_locker("", "", Some("slock\n")), Some("slock"));
+        assert_eq!(match_screen_locker("swaylock", "", None), Some("swaylock"));
+        assert_eq!(match_screen_locker("hyprlock", "", None), Some("hyprlock"));
+
+        // Must NOT false-positive on normal applications or titles containing substrings.
+        assert_eq!(match_screen_locker("firefox\0Firefox", "Clock - Firefox", None), None);
+        assert_eq!(match_screen_locker("calock\0Calock", "analock", None), None);
+        assert_eq!(match_screen_locker("konsole\0konsole", "bash", Some("konsole")), None);
+    }
+
+    #[test]
+    fn rect_intersects_any_and_place_window_inside_bounds_handle_offscreen_edges() {
+        let dual = vec![(0, 0, 1920, 1080), (1920, 0, 1920, 1440)];
+        // Visible & partially off-screen (1px overlap counts as visible).
+        assert!(rect_intersects_any(100, 100, 800, 600, &dual));
+        assert!(rect_intersects_any(-799, 100, 800, 600, &dual));
+        assert!(rect_intersects_any(3839, 1439, 400, 300, &dual));
+        // Touching edge with 0px overlap is strictly off-screen.
+        assert!(!rect_intersects_any(-800, 100, 800, 600, &dual));
+        assert!(!rect_intersects_any(3840, 0, 800, 600, &dual));
+        assert!(!rect_intersects_any(0, -600, 800, 600, &dual));
+        // Dead space below shorter left monitor (y >= 1080, x < 1920).
+        assert!(!rect_intersects_any(100, 1100, 800, 300, &dual));
+        // Extreme parked coordinates must not overflow.
+        assert!(!rect_intersects_any(-100_000, -100_000, 800, 600, &dual));
+        assert!(!rect_intersects_any(i32::MAX - 10, 0, 800, 600, &dual));
+        // Zero-size window is never visible; empty bounds safely defaults to true.
+        assert!(!rect_intersects_any(100, 100, 0, 600, &dual));
+        assert!(rect_intersects_any(100, 100, 800, 600, &[]));
+
+        // Placement centers normal windows and clamps oversized windows into the target monitor.
+        assert_eq!(
+            place_window_inside_bounds(800, 600, (1920, 0, 1920, 1080)),
+            (2480, 240, 800, 600)
+        );
+        assert_eq!(
+            place_window_inside_bounds(4000, 3000, (0, 0, 1920, 1080)),
+            (0, 0, 1920, 1080)
+        );
+    }
+
+    #[test]
+    fn resolve_effective_selection_hands_off_app_and_window_to_lock_screen_and_restores_on_unlock() {
+        let mk = |id: u64, kind: &str, title: &str, app: &str, x: i32, y: i32, w: u32, h: u32, primary: bool| Source {
+            id,
+            title: title.into(),
+            app: app.into(),
+            kind: kind.into(),
+            x,
+            y,
+            width: w,
+            height: h,
+            parent: None,
+            primary,
+            refresh_hz: Some(60),
+        };
+        let layout = mk(1, "layout", "Full screen layout", "", 0, 0, 3840, 1080, false);
+        let mon0 = mk(10, "screen", "DP-0", "", 0, 0, 1920, 1080, true);
+        let mon1 = mk(11, "screen", "DP-1", "", 1920, 0, 1920, 1080, false);
+        let win_on_mon1 = mk(100, "window", "Firefox", "firefox", 2100, 150, 1000, 700, false);
+        let all = vec![layout.clone(), mon0.clone(), mon1.clone(), win_on_mon1.clone()];
+
+        // 1. Unlocked --app streams the app window.
+        let (eff, st) = resolve_effective_selection(
+            &Selection::App("firefox".into()),
+            &all,
+            vec![win_on_mon1.clone()],
+            None,
+            false,
+            StreamStatus::WaitingForApp { app: "firefox".into() },
+        );
+        assert_eq!(eff, vec![win_on_mon1.clone()]);
+        assert_eq!(st, StreamStatus::Active);
+
+        // 2. Locked --app MUST NOT leak app window; substitutes the monitor containing the app!
+        let (eff, st) = resolve_effective_selection(
+            &Selection::App("firefox".into()),
+            &all,
+            vec![win_on_mon1.clone()],
+            Some("i3lock".into()),
+            false,
+            StreamStatus::Active,
+        );
+        assert_eq!(eff, vec![mon1.clone()]);
+        assert_eq!(st, StreamStatus::ScreenLocked { locker: "i3lock".into() });
+
+        // 3. Locked --window while window is minimized falls back to primary monitor so user can unlock.
+        let (eff, st) = resolve_effective_selection(
+            &Selection::Window(100),
+            &all,
+            Vec::new(),
+            Some("kscreenlocker".into()),
+            false,
+            StreamStatus::WindowMinimized { id: 100, title: "Firefox".into() },
+        );
+        assert_eq!(eff, vec![mon0.clone()]);
+        assert_eq!(st, StreamStatus::ScreenLocked { locker: "kscreenlocker".into() });
+
+        // 4. Locked + DPMS asleep on --app still substitutes lock display (never leaks app) and reports DisplayAsleep.
+        let (eff, st) = resolve_effective_selection(
+            &Selection::App("firefox".into()),
+            &all,
+            vec![win_on_mon1.clone()],
+            Some("i3lock".into()),
+            true,
+            StreamStatus::Active,
+        );
+        assert_eq!(eff, vec![mon1.clone()]);
+        assert_eq!(st, StreamStatus::DisplayAsleep);
+
+        // 5. Locked on disconnected --screen falls back to primary monitor so user can still unlock.
+        let (eff, st) = resolve_effective_selection(
+            &Selection::Screen("HDMI-9".into()),
+            &all,
+            Vec::new(),
+            Some("i3lock".into()),
+            false,
+            StreamStatus::ScreenUnavailable { name: "HDMI-9".into() },
+        );
+        assert_eq!(eff, vec![mon0.clone()]);
+        assert_eq!(st, StreamStatus::ScreenLocked { locker: "i3lock".into() });
+
+        // 6. Unlocked again on disconnected --screen restores ScreenUnavailable.
+        let (eff, st) = resolve_effective_selection(
+            &Selection::Screen("HDMI-9".into()),
+            &all,
+            Vec::new(),
+            None,
+            false,
+            StreamStatus::ScreenUnavailable { name: "HDMI-9".into() },
+        );
+        assert!(eff.is_empty());
+        assert_eq!(st, StreamStatus::ScreenUnavailable { name: "HDMI-9".into() });
+    }
+
+    #[test]
+    fn resolve_effective_selection_randomized_invariants_never_leak_windows_while_locked() {
+        let mk = |id: u64, kind: &str, title: &str, app: &str, x: i32, primary: bool| Source {
+            id,
+            title: title.into(),
+            app: app.into(),
+            kind: kind.into(),
+            x,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            parent: None,
+            primary,
+            refresh_hz: Some(60),
+        };
+        let layout = mk(1, "layout", "Full screen layout", "", 0, false);
+        let mon0 = mk(10, "screen", "DP-0", "", 0, true);
+        let mon1 = mk(11, "screen", "DP-1", "", 1920, false);
+        let win = mk(100, "window", "App", "app", 2000, false);
+        let all = vec![layout.clone(), mon0.clone(), mon1.clone(), win.clone()];
+
+        let mut seed: u64 = 0x10c4_5c2e_cafe_9876;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for step in 0..1000 {
+            let selection = match next() % 4 {
+                0 => Selection::App("app".into()),
+                1 => Selection::Window(100),
+                2 => Selection::Screen(if next() % 2 == 0 { "DP-0" } else { "HDMI-OFF" }.into()),
+                _ => Selection::Layout,
+            };
+            let locked = (next() % 2) == 0;
+            let asleep = (next() % 3) == 0;
+            let has_match = (next() % 2) == 0;
+            let selected = if !has_match {
+                Vec::new()
+            } else {
+                match &selection {
+                    Selection::App(_) | Selection::Window(_) => vec![win.clone()],
+                    Selection::Screen(n) if n == "DP-0" => vec![mon0.clone()],
+                    Selection::Screen(_) => Vec::new(),
+                    Selection::Layout => vec![layout.clone()],
+                }
+            };
+            let empty_st = match &selection {
+                Selection::App(a) => StreamStatus::AppMinimized { app: a.clone() },
+                Selection::Window(id) => StreamStatus::WindowMinimized { id: *id, title: "App".into() },
+                Selection::Screen(n) => StreamStatus::ScreenUnavailable { name: n.clone() },
+                Selection::Layout => StreamStatus::ScreenUnavailable { name: "layout".into() },
+            };
+            let (eff, st) = resolve_effective_selection(
+                &selection,
+                &all,
+                selected.clone(),
+                locked.then(|| "i3lock".into()),
+                asleep,
+                empty_st.clone(),
+            );
+            if locked {
+                assert!(
+                    eff.iter().all(|s| s.kind != "window"),
+                    "step {step}: leaked window source while locked: {eff:?}"
+                );
+                assert!(
+                    !eff.is_empty(),
+                    "step {step}: locked session must provide a display source to unlock"
+                );
+                if asleep {
+                    assert_eq!(st, StreamStatus::DisplayAsleep);
+                } else {
+                    assert!(matches!(st, StreamStatus::ScreenLocked { .. }));
+                }
+            } else {
+                assert_eq!(eff, selected, "step {step}: unlocked selection mismatch");
+                if selected.is_empty() {
+                    assert_eq!(st, empty_st);
+                } else if asleep {
+                    assert_eq!(st, StreamStatus::DisplayAsleep);
+                } else {
+                    assert_eq!(st, StreamStatus::Active);
+                }
+            }
+        }
     }
 }

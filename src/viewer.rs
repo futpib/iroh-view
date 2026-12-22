@@ -3057,12 +3057,15 @@ fn ui(
                         }
                     }
                     sources = selected;
-                    if let [single] = sources.as_slice() {
-                        if single.kind == "screen" {
-                            active_selection = Selection::Screen(single.title.clone());
-                        } else if single.kind == "layout" {
-                            active_selection = Selection::Layout;
-                        }
+                    // Only normalize symbolic screen aliases (`--screen primary` / `--screen 1`)
+                    // to the concrete monitor name; never overwrite `--app` or `--window` when the
+                    // host temporarily substitutes a display source during a lock screen.
+                    if !matches!(host_status, StreamStatus::ScreenLocked { .. })
+                        && matches!(active_selection, Selection::Screen(_))
+                        && let [single] = sources.as_slice()
+                        && single.kind == "screen"
+                    {
+                        active_selection = Selection::Screen(single.title.clone());
                     }
                     for (id, canvas) in &mut canvases {
                         canvas.set_sources(

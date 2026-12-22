@@ -1330,8 +1330,10 @@ impl Encoder {
             } else if is_mf_encoder(name) {
                 encoder.set_format(Pixel::NV12);
                 options.set("rate_control", "cbr");
-                options.set("low_latency", "1");
-                options.set("scenario", "live_streaming");
+                options.set("scenario", "display_remoting");
+                // Require a hardware MFT so CPU-only hosts/VMs fall back to zero-latency
+                // libx264 instead of Microsoft's multi-frame-buffering software MFT.
+                options.set("hw_encoding", "1");
             } else if is_qsv_encoder(name) {
                 encoder.set_format(target_sw_pixel);
                 options.set("preset", "veryfast");

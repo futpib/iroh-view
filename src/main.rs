@@ -46,6 +46,8 @@ mod win32_gamepad;
 mod win32_host;
 mod win32_keymap;
 #[cfg(windows)]
+mod win32_service;
+#[cfg(windows)]
 mod win32_viewer;
 mod window_event;
 #[cfg(unix)]
@@ -76,6 +78,7 @@ struct Cli {
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
     "host",
+    "service",
     "sources",
     "view",
     "config",
@@ -288,6 +291,57 @@ enum ConfigCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum ServiceCommand {
+    /// Install (or update) and start the Windows LocalSystem service (`IrohViewService`) so
+    /// `iroh-view host` runs with SYSTEM privileges in the interactive desktop session and can
+    /// stream and control UAC prompts, the Winlogon lock screen, and elevated windows.
+    Install {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        no_relay: bool,
+        #[arg(long, conflicts_with = "no_mirror_guard")]
+        mirror_guard: bool,
+        #[arg(long, conflicts_with = "mirror_guard")]
+        no_mirror_guard: bool,
+    },
+    /// Stop and remove the Windows `IrohViewService` service.
+    Uninstall,
+    /// Print the current status of the Windows `IrohViewService` service.
+    Status,
+    /// Internal entrypoint invoked by the Windows Service Control Manager.
+    #[command(hide = true)]
+    Run {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        no_relay: bool,
+        #[arg(long, conflicts_with = "no_mirror_guard")]
+        mirror_guard: bool,
+        #[arg(long, conflicts_with = "mirror_guard")]
+        no_mirror_guard: bool,
+    },
+    /// Internal ephemeral SCM launcher used for one-shot SSH elevation into the console session.
+    #[command(hide = true)]
+    OneshotLauncher {
+        #[arg(long)]
+        service_name: String,
+        #[arg(long)]
+        pipe: String,
+        #[arg(long)]
+        no_relay: bool,
+    },
+    /// Internal one-shot SYSTEM host spawned inside the active interactive console session.
+    #[command(hide = true)]
+    OneshotHost {
+        #[arg(long)]
+        pipe: String,
+        #[arg(long)]
+        no_relay: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum Command {
     /// Publish this graphical session to clients authenticated by the OS or SSH.
     Host {
@@ -304,6 +358,11 @@ enum Command {
         /// Disable the hall-of-mirrors guard on this host.
         #[arg(long, conflicts_with = "mirror_guard")]
         no_mirror_guard: bool,
+    },
+    /// Manage the Windows LocalSystem host service (enables streaming & controlling UAC prompts).
+    Service {
+        #[command(subcommand)]
+        action: ServiceCommand,
     },
     /// List windows and monitors in a local or remote graphical session.
     Sources {
@@ -374,6 +433,14 @@ fn main() -> Result<()> {
     if let Command::Config { action } = cli.command {
         return run_config_command(action, cli.config.as_deref(), cli.no_config);
     }
+    if let Command::Service { action } = &cli.command
+        && !matches!(action, ServiceCommand::OneshotHost { .. })
+    {
+        if let Command::Service { action } = cli.command {
+            return run_service_command(action);
+        }
+        unreachable!();
+    }
     let cfg = if matches!(
         cli.command,
         Command::Host { .. } | Command::Sources { .. } | Command::View(_)
@@ -383,13 +450,17 @@ fn main() -> Result<()> {
         config::Config::default()
     };
     let command = cli.command;
-    if matches!(command, Command::Host { .. })
-        || matches!(command, Command::Bootstrap { ref session, local, .. } if connection::needs_oneshot_host(session, local))
-    {
+    if matches!(command, Command::Host { .. }) {
         #[cfg(unix)]
         desktop::prepare_host()?;
         #[cfg(windows)]
         win32_desktop::prepare_host()?;
+    } else if matches!(command, Command::Bootstrap { ref session, local, .. } if connection::needs_oneshot_host(session, local))
+    {
+        #[cfg(unix)]
+        desktop::prepare_host()?;
+        #[cfg(windows)]
+        win32_desktop::enable_per_monitor_dpi_awareness();
     }
     #[cfg(unix)]
     if let Err(e) = x11::init() {
@@ -414,6 +485,47 @@ fn main() -> Result<()> {
         rt.worker_threads(2);
     }
     rt.build()?.block_on(run(command, cfg))
+}
+
+fn run_service_command(action: ServiceCommand) -> Result<()> {
+    #[cfg(windows)]
+    {
+        match action {
+            ServiceCommand::Install {
+                session,
+                no_relay,
+                mirror_guard,
+                no_mirror_guard,
+            } => win32_service::install(
+                session,
+                no_relay,
+                cli_tri_state(mirror_guard, no_mirror_guard),
+            ),
+            ServiceCommand::Uninstall => win32_service::uninstall(),
+            ServiceCommand::Status => win32_service::status(),
+            ServiceCommand::Run {
+                session,
+                no_relay,
+                mirror_guard,
+                no_mirror_guard,
+            } => win32_service::run_service(
+                session,
+                no_relay,
+                cli_tri_state(mirror_guard, no_mirror_guard),
+            ),
+            ServiceCommand::OneshotLauncher {
+                service_name,
+                pipe,
+                no_relay,
+            } => win32_service::run_oneshot_launcher(service_name, pipe, no_relay),
+            ServiceCommand::OneshotHost { .. } => unreachable!("handled in async runtime"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = action;
+        anyhow::bail!("`iroh-view service` is only supported on Windows hosts");
+    }
 }
 
 fn run_config_command(
@@ -730,6 +842,20 @@ async fn run(command: Command, cfg: config::Config) -> Result<()> {
             }
         }
         Command::Config { .. } => unreachable!("handled before runtime startup"),
+        Command::Service {
+            action: ServiceCommand::OneshotHost { pipe, no_relay },
+        } => {
+            #[cfg(windows)]
+            {
+                host::run_oneshot_over_pipe(&pipe, no_relay).await
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (pipe, no_relay);
+                anyhow::bail!("`iroh-view service` is only supported on Windows hosts");
+            }
+        }
+        Command::Service { .. } => unreachable!("handled before runtime startup"),
         Command::Sources { target } => {
             let (resolved, _) = cfg.resolve_target(&target);
             let mut peer = connection::connect(&resolved).await?;
@@ -1342,6 +1468,39 @@ audio = false
         assert!(resolve_gp(
             &["iroh-view", "ssh:alice@vm", "--gamepad"],
             &cfg_off
+        ));
+    }
+
+    #[test]
+    fn service_subcommand_parses_without_default_view_insertion() {
+        let parsed = Cli::try_parse_default([
+            "iroh-view",
+            "service",
+            "install",
+            "--session",
+            "main",
+            "--no-relay",
+        ])
+        .unwrap()
+        .command;
+        assert!(matches!(
+            parsed,
+            Command::Service {
+                action: ServiceCommand::Install {
+                    session: Some(ref s),
+                    no_relay: true,
+                    ..
+                }
+            } if s == "main"
+        ));
+        let parsed_status = Cli::try_parse_default(["iroh-view", "service", "status"])
+            .unwrap()
+            .command;
+        assert!(matches!(
+            parsed_status,
+            Command::Service {
+                action: ServiceCommand::Status
+            }
         ));
     }
 }

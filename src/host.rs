@@ -736,6 +736,93 @@ pub async fn run_oneshot(
     Ok(())
 }
 
+/// Windows-only variant of [`run_oneshot`] launched into the active interactive console session
+/// (`WinSta0\Default`, Session 1+) as `NT AUTHORITY\SYSTEM` by an ephemeral SCM launcher during
+/// an SSH one-shot bootstrap. Reads the authenticated viewer's [`BootstrapRequest`] over a
+/// single-use user-scoped Named Pipe, replies with the fresh one-shot Iroh [`BootstrapReply`],
+/// serves that one connection (with full UAC / Winlogon streaming & input), and exits as soon as
+/// the viewer disconnects.
+#[cfg(windows)]
+pub async fn run_oneshot_over_pipe(pipe_path: &str, no_relay: bool) -> Result<()> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let deadline_pipe = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut pipe = loop {
+        match ClientOptions::new().open(pipe_path) {
+            Ok(c) => break c,
+            Err(e) if e.raw_os_error() == Some(231 /* ERROR_PIPE_BUSY */) => {
+                if tokio::time::Instant::now() >= deadline_pipe {
+                    return Err(anyhow::anyhow!("timed out connecting to oneshot pipe {pipe_path}: {e}"));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!("failed to open oneshot pipe {pipe_path}: {e}"));
+            }
+        }
+    };
+
+    let request: BootstrapRequest =
+        tokio::time::timeout(Duration::from_secs(15), read_message(&mut pipe)).await??;
+    let display = HostSession::open()?;
+    let display_name = display.name();
+    let display_kind = display.display_kind_label();
+    drop(display);
+
+    let endpoint = connection::endpoint(no_relay).await?;
+    if !no_relay {
+        let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.online()).await;
+    }
+    let reply = BootstrapReply::new(endpoint.addr(), "oneshot".into());
+    write_message(&mut pipe, &reply).await?;
+    drop(pipe);
+
+    let authorized_client = request.client;
+    eprintln!(
+        "One-shot SYSTEM host ready; {display_kind} {display_name}; version {APP_VERSION}; endpoint {}; waiting for {authorized_client}",
+        endpoint.id()
+    );
+
+    let shutdown = oneshot_shutdown_signal();
+    tokio::pin!(shutdown);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let authorized_conn = loop {
+        tokio::select! {
+            _ = &mut shutdown => break None,
+            _ = tokio::time::sleep_until(deadline) => {
+                eprintln!("One-shot SYSTEM host timed out waiting for viewer {authorized_client}");
+                break None;
+            }
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break None };
+                let conn = match tokio::time::timeout(Duration::from_secs(10), incoming).await {
+                    Ok(Ok(c)) => c,
+                    _ => continue,
+                };
+                if conn.remote_id() != authorized_client {
+                    conn.close(1u32.into(), b"SSH or local bootstrap required");
+                    continue;
+                }
+                break Some(conn);
+            }
+        }
+    };
+
+    if let Some(conn) = authorized_conn {
+        tokio::select! {
+            result = serve(conn, request.app_version, request.capabilities) => {
+                if let Err(e) = result {
+                    eprintln!("client: {e:#}");
+                }
+            }
+            _ = &mut shutdown => (),
+        }
+    }
+    endpoint.close().await;
+    Ok(())
+}
+
 enum Output {
     Control(ServerMessage),
     Frame(MediaFrame, Instant, Instant),
@@ -2184,19 +2271,27 @@ fn capture(
                 Ok(f) => f,
                 Err(e) => {
                     track.capture_failures += 1;
-                    ensure!(
-                        track.capture_failures < effective_fps.max(10),
-                        "capture {} failed repeatedly: {e:#}",
-                        track.source.title
-                    );
-                    if track.capture_failures == 3 {
-                        let status = StreamStatus::CaptureRetrying {
-                            detail: format!("{}: {e:#}", track.source.title),
-                        };
-                        if reported_status.as_ref() != Some(&status) {
-                            reported_status = Some(status.clone());
-                            let _ = tx.try_send(Output::Control(ServerMessage::Status(status)));
+                    let screen_locked =
+                        matches!(selection_status, StreamStatus::ScreenLocked { .. });
+                    if !screen_locked {
+                        ensure!(
+                            track.capture_failures < effective_fps.max(10),
+                            "capture {} failed repeatedly: {e:#}",
+                            track.source.title
+                        );
+                        if track.capture_failures == 3 {
+                            let status = StreamStatus::CaptureRetrying {
+                                detail: format!("{}: {e:#}", track.source.title),
+                            };
+                            if reported_status.as_ref() != Some(&status) {
+                                reported_status = Some(status.clone());
+                                let _ = tx.try_send(Output::Control(ServerMessage::Status(status)));
+                            }
                         }
+                    } else {
+                        // Never tear down a live session while a secure desktop / screen locker
+                        // (such as Windows UAC or Winlogon) temporarily blocks capture.
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                     if trace_enabled {
                         eprintln!("capture {id}: {e:#}");

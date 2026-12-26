@@ -494,6 +494,29 @@ pub async fn bootstrap_stdio(session: &str, no_relay: bool, local: bool) -> Resu
             }
         }
         if live_pipe.is_none() {
+            // When SSH lands in Session 0 (or we're not yet running as SYSTEM), try launching a
+            // one-shot SYSTEM host in the active interactive console session via an ephemeral
+            // LocalSystem service (zero persistent daemon, full UAC/Winlogon streaming & control).
+            if !crate::win32_desktop::is_interactive_desktop()
+                || !crate::win32_desktop::is_running_as_system()
+            {
+                match crate::win32_service::bootstrap_oneshot_via_ephemeral_service(
+                    &request, no_relay,
+                )
+                .await
+                {
+                    Ok(reply) => {
+                        write_message(&mut tokio::io::stdout(), &reply).await?;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "Note: one-shot console-session UAC launch unavailable ({e:#}); falling back to in-process one-shot"
+                        );
+                        crate::win32_desktop::prepare_host()?;
+                    }
+                }
+            }
             return crate::host::run_oneshot(
                 request.client,
                 request.app_version,

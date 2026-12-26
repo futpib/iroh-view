@@ -17,7 +17,10 @@ use crate::{
         Input, Selection, Source, StreamStatus, TouchPhase, match_app_indices,
         pick_lock_screen_source, place_window_inside_bounds,
     },
-    win32_desktop::{enable_per_monitor_dpi_awareness, to_wide_null},
+    win32_desktop::{
+        InputDesktopState, ThreadDesktopTracker, enable_per_monitor_dpi_awareness,
+        is_input_desktop_secure, to_wide_null,
+    },
     win32_keymap::{Win32KeyAction, keysym_to_win32},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -61,9 +64,6 @@ use windows::{
         System::{
             LibraryLoader::GetModuleHandleW,
             Power::{ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
-            StationsAndDesktops::{
-                CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
-            },
             Threading::{
                 OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
                 QueryFullProcessImageNameW,
@@ -323,38 +323,7 @@ impl Win32Display {
     }
 
     pub fn is_screen_locked(&self) -> bool {
-        unsafe {
-            match OpenInputDesktop(
-                Default::default(),
-                false,
-                windows::Win32::System::StationsAndDesktops::DESKTOP_ACCESS_FLAGS(0x0001),
-            ) {
-                Ok(hdesk) => {
-                    let mut buf = [0u16; 128];
-                    let mut needed = 0u32;
-                    let ok = GetUserObjectInformationW(
-                        windows::Win32::Foundation::HANDLE(hdesk.0),
-                        UOI_NAME,
-                        Some(buf.as_mut_ptr().cast()),
-                        (buf.len() * 2) as u32,
-                        Some(&mut needed),
-                    )
-                    .is_ok();
-                    let _ = CloseDesktop(hdesk);
-                    if !ok {
-                        return false;
-                    }
-                    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                    let name = String::from_utf16_lossy(&buf[..len]);
-                    !name.eq_ignore_ascii_case("Default")
-                }
-                Err(_) => {
-                    // OpenInputDesktop fails with ACCESS_DENIED when on the Winlogon secure
-                    // desktop (lock screen or UAC prompt) in an interactive session.
-                    crate::win32_desktop::is_interactive_desktop()
-                }
-            }
-        }
+        is_input_desktop_secure()
     }
 
     pub fn resolve_selection(
@@ -1133,12 +1102,27 @@ enum Win32CaptureKind {
         gdi: GdiCaptureState,
         hwnd: HWND,
     },
+    /// Active desktop is currently inaccessible (e.g., UAC / Winlogon secure desktop without
+    /// `NT AUTHORITY\SYSTEM`, or mid-desktop-switch fade). Keeps the stream alive without
+    /// losing DXGI preference and recovers automatically as soon as the desktop is accessible.
+    SecureDesktopWait {
+        width: u32,
+        height: u32,
+    },
 }
 
 unsafe impl Send for Win32CaptureKind {}
 
 pub struct Win32Capture {
     kind: Win32CaptureKind,
+    desktop: ThreadDesktopTracker,
+    prefer_dxgi: bool,
+    force_dxgi: bool,
+    last_dxgi_retry: Instant,
+    last_desktop_poll: Instant,
+    last_reopen_try: Instant,
+    last_frame: Option<ff::frame::Video>,
+    secure_desktop_warned: bool,
     cursor_metadata: bool,
     cursor_tracker: Option<CursorTracker>,
     source: Source,
@@ -1157,56 +1141,204 @@ impl Win32Capture {
         enable_per_monitor_dpi_awareness();
         let force_gdi = requested.eq_ignore_ascii_case("gdi");
         let force_dxgi = requested.eq_ignore_ascii_case("dxgi");
+        let prefer_dxgi = !force_gdi && (source.kind == "screen" || source.kind == "layout");
+        let desktop = ThreadDesktopTracker::new();
+        let now = Instant::now();
 
-        let kind = if source.kind == "window" {
-            let hwnd = HWND(source.id as usize as *mut _);
-            let gdi = GdiCaptureState::new(source.width, source.height)?;
-            Win32CaptureKind::GdiWindow { gdi, hwnd }
-        } else if !force_gdi && (source.kind == "screen" || source.kind == "layout") {
-            match DxgiOutputDupl::open_for_rect(source.x, source.y, source.width, source.height) {
-                Ok(dupl) => Win32CaptureKind::Dxgi {
-                    dupl,
-                    cursor_buf: Vec::new(),
-                    pending_cursor: CursorPoll::default(),
-                    last_shape: None,
-                    last_dirty: true,
-                },
-                Err(e) if force_dxgi => return Err(e),
+        let mut cap = Self {
+            kind: Win32CaptureKind::SecureDesktopWait {
+                width: source.width,
+                height: source.height,
+            },
+            desktop,
+            prefer_dxgi,
+            force_dxgi,
+            last_dxgi_retry: now,
+            last_desktop_poll: now,
+            last_reopen_try: now,
+            last_frame: None,
+            secure_desktop_warned: false,
+            cursor_metadata,
+            cursor_tracker: None,
+            source: source.clone(),
+            fps: fps.max(1),
+        };
+
+        match cap.desktop.sync() {
+            InputDesktopState::SecureDesktopDenied => {
+                cap.warn_secure_desktop_once();
+                return Ok(cap);
+            }
+            InputDesktopState::Attached { .. } => {}
+        }
+
+        cap.open_initial_backend()?;
+        Ok(cap)
+    }
+
+    fn open_initial_backend(&mut self) -> Result<()> {
+        if self.source.kind == "window" {
+            let hwnd = HWND(self.source.id as usize as *mut _);
+            let gdi = GdiCaptureState::new(self.source.width, self.source.height)?;
+            self.kind = Win32CaptureKind::GdiWindow { gdi, hwnd };
+        } else if self.prefer_dxgi {
+            match DxgiOutputDupl::open_for_rect(
+                self.source.x,
+                self.source.y,
+                self.source.width,
+                self.source.height,
+            ) {
+                Ok(dupl) => {
+                    self.kind = Win32CaptureKind::Dxgi {
+                        dupl,
+                        cursor_buf: Vec::new(),
+                        pending_cursor: CursorPoll::default(),
+                        last_shape: None,
+                        last_dirty: true,
+                    };
+                }
+                Err(e) if self.force_dxgi => return Err(e),
                 Err(e) => {
-                    eprintln!("DXGI Desktop Duplication unavailable ({e:#}); falling back to GDI BitBlt");
-                    Win32CaptureKind::GdiScreen {
-                        gdi: GdiCaptureState::new(source.width, source.height)?,
-                        x: source.x,
-                        y: source.y,
-                        width: source.width,
-                        height: source.height,
-                    }
+                    eprintln!(
+                        "DXGI Desktop Duplication unavailable ({e:#}); falling back to GDI BitBlt"
+                    );
+                    self.last_dxgi_retry = Instant::now();
+                    self.kind = Win32CaptureKind::GdiScreen {
+                        gdi: GdiCaptureState::new(self.source.width, self.source.height)?,
+                        x: self.source.x,
+                        y: self.source.y,
+                        width: self.source.width,
+                        height: self.source.height,
+                    };
                 }
             }
         } else {
-            // Layout (multi-monitor virtual desktop) or forced GDI
-            Win32CaptureKind::GdiScreen {
-                gdi: GdiCaptureState::new(source.width, source.height)?,
-                x: source.x,
-                y: source.y,
-                width: source.width,
-                height: source.height,
+            self.kind = Win32CaptureKind::GdiScreen {
+                gdi: GdiCaptureState::new(self.source.width, self.source.height)?,
+                x: self.source.x,
+                y: self.source.y,
+                width: self.source.width,
+                height: self.source.height,
+            };
+        }
+
+        self.sync_cursor_tracker();
+        Ok(())
+    }
+
+    fn sync_cursor_tracker(&mut self) {
+        if self.cursor_metadata && !matches!(self.kind, Win32CaptureKind::Dxgi { .. }) {
+            if self.cursor_tracker.is_none() {
+                self.cursor_tracker = CursorTracker::open().ok();
             }
-        };
+        } else if matches!(self.kind, Win32CaptureKind::Dxgi { .. }) {
+            self.cursor_tracker = None;
+        }
+    }
 
-        let cursor_tracker = if cursor_metadata && !matches!(kind, Win32CaptureKind::Dxgi { .. }) {
-            CursorTracker::open().ok()
-        } else {
-            None
-        };
+    fn warn_secure_desktop_once(&mut self) {
+        if !self.secure_desktop_warned {
+            self.secure_desktop_warned = true;
+            eprintln!(
+                "Secure desktop (UAC / Winlogon) active; holding stream until desktop returns \
+                 (run `iroh-view service install` as Administrator to stream & control UAC prompts)"
+            );
+        }
+    }
 
-        Ok(Self {
-            kind,
-            cursor_metadata,
-            cursor_tracker,
-            source: source.clone(),
-            fps: fps.max(1),
-        })
+    fn enter_secure_wait(&mut self) {
+        self.kind = Win32CaptureKind::SecureDesktopWait {
+            width: self.source.width,
+            height: self.source.height,
+        };
+    }
+
+    /// Drop any existing desktop-bound handles and attempt to reopen the preferred capture
+    /// backend on the thread's current Win32 desktop (`Default` or `Winlogon`).
+    fn reopen_on_current_desktop(&mut self) {
+        self.enter_secure_wait();
+        self.last_reopen_try = Instant::now();
+        if self.source.kind == "window" {
+            let hwnd = HWND(self.source.id as usize as *mut _);
+            if let Ok(gdi) = GdiCaptureState::new(self.source.width, self.source.height) {
+                self.kind = Win32CaptureKind::GdiWindow { gdi, hwnd };
+            }
+        } else if self.prefer_dxgi {
+            match DxgiOutputDupl::open_for_rect(
+                self.source.x,
+                self.source.y,
+                self.source.width,
+                self.source.height,
+            ) {
+                Ok(dupl) => {
+                    self.kind = Win32CaptureKind::Dxgi {
+                        dupl,
+                        cursor_buf: Vec::new(),
+                        pending_cursor: CursorPoll::default(),
+                        last_shape: None,
+                        last_dirty: true,
+                    };
+                }
+                Err(_) => {
+                    self.last_dxgi_retry = Instant::now();
+                    if !self.force_dxgi
+                        && let Ok(gdi) = GdiCaptureState::new(self.source.width, self.source.height)
+                    {
+                        self.kind = Win32CaptureKind::GdiScreen {
+                            gdi,
+                            x: self.source.x,
+                            y: self.source.y,
+                            width: self.source.width,
+                            height: self.source.height,
+                        };
+                    }
+                }
+            }
+        } else if let Ok(gdi) = GdiCaptureState::new(self.source.width, self.source.height) {
+            self.kind = Win32CaptureKind::GdiScreen {
+                gdi,
+                x: self.source.x,
+                y: self.source.y,
+                width: self.source.width,
+                height: self.source.height,
+            };
+        }
+        self.sync_cursor_tracker();
+    }
+
+    fn cache_frame(&mut self, frame: &ff::frame::Video) {
+        let mut cached = ff::frame::Video::empty();
+        unsafe {
+            if ff::ffi::av_frame_ref(cached.as_mut_ptr(), frame.as_ptr()) >= 0 {
+                self.last_frame = Some(cached);
+            }
+        }
+    }
+
+    fn cached_or_blank_frame(&self) -> Result<CapturedFrame> {
+        if let Some(cached) = &self.last_frame {
+            let mut out = ff::frame::Video::empty();
+            unsafe {
+                if ff::ffi::av_frame_ref(out.as_mut_ptr(), cached.as_ptr()) >= 0 {
+                    return Ok(CapturedFrame::Cpu(out));
+                }
+            }
+        }
+        let w = (self.source.width & !1).max(2);
+        let h = (self.source.height & !1).max(2);
+        let mut frame = ff::frame::Video::new(ff::format::Pixel::BGRA, w, h);
+        let stride = frame.stride(0);
+        let data = frame.data_mut(0);
+        for y in 0..h as usize {
+            let row = &mut data[y * stride..y * stride + (w as usize) * 4];
+            for px in row.chunks_exact_mut(4) {
+                px[0] = 22;
+                px[1] = 18;
+                px[2] = 18;
+                px[3] = 255;
+            }
+        }
+        Ok(CapturedFrame::Cpu(frame))
     }
 
     pub fn name(&self) -> &'static str {
@@ -1214,6 +1346,7 @@ impl Win32Capture {
             Win32CaptureKind::Dxgi { .. } => "DXGI Desktop Duplication",
             Win32CaptureKind::GdiScreen { .. } => "Win32 GDI BitBlt",
             Win32CaptureKind::GdiWindow { .. } => "Win32 PrintWindow",
+            Win32CaptureKind::SecureDesktopWait { .. } => "Win32 Secure Desktop (waiting)",
         }
     }
 
@@ -1226,12 +1359,59 @@ impl Win32Capture {
                 Some((w, h))
             }
             Win32CaptureKind::Dxgi { dupl, .. } => Some((dupl.width & !1, dupl.height & !1)),
-            Win32CaptureKind::GdiScreen { width, height, .. } => Some((*width & !1, *height & !1)),
+            Win32CaptureKind::GdiScreen { width, height, .. }
+            | Win32CaptureKind::SecureDesktopWait { width, height } => Some((*width & !1, *height & !1)),
         }
     }
 
     pub fn frame(&mut self) -> Result<CapturedFrame> {
-        match &mut self.kind {
+        // Always check whether the active Win32 input desktop changed (e.g. UAC / Winlogon).
+        // When running as NT AUTHORITY\SYSTEM, this attaches our capture thread directly to
+        // WinSta0\Winlogon so DXGI/GDI streams the UAC prompt live; when running as a regular
+        // user, it transitions cleanly to SecureDesktopWait without killing the session.
+        match self.desktop.sync() {
+            InputDesktopState::SecureDesktopDenied => {
+                self.warn_secure_desktop_once();
+                self.enter_secure_wait();
+                std::thread::sleep(Duration::from_millis(50));
+                return self.cached_or_blank_frame();
+            }
+            InputDesktopState::Attached { name, switched } => {
+                self.secure_desktop_warned = false;
+                if switched {
+                    eprintln!("Capture thread switched to Win32 desktop '{name}'");
+                    self.reopen_on_current_desktop();
+                } else if matches!(self.kind, Win32CaptureKind::SecureDesktopWait { .. }) {
+                    if self.last_reopen_try.elapsed() >= Duration::from_millis(150) {
+                        self.reopen_on_current_desktop();
+                    }
+                } else if matches!(self.kind, Win32CaptureKind::GdiScreen { .. })
+                    && self.prefer_dxgi
+                    && self.last_dxgi_retry.elapsed() >= Duration::from_millis(500)
+                {
+                    self.last_dxgi_retry = Instant::now();
+                    if let Ok(dupl) = DxgiOutputDupl::open_for_rect(
+                        self.source.x,
+                        self.source.y,
+                        self.source.width,
+                        self.source.height,
+                    ) {
+                        eprintln!("Recovered DXGI Desktop Duplication on desktop '{name}'");
+                        self.kind = Win32CaptureKind::Dxgi {
+                            dupl,
+                            cursor_buf: Vec::new(),
+                            pending_cursor: CursorPoll::default(),
+                            last_shape: None,
+                            last_dirty: true,
+                        };
+                        self.sync_cursor_tracker();
+                    }
+                }
+            }
+        }
+
+        let timeout_ms = (1000 / self.fps.max(1)).clamp(4, 33);
+        let outcome = match &mut self.kind {
             Win32CaptureKind::Dxgi {
                 dupl,
                 cursor_buf,
@@ -1239,14 +1419,13 @@ impl Win32Capture {
                 last_shape,
                 last_dirty,
             } => {
-                let timeout_ms = (1000 / self.fps.max(1)).clamp(4, 33);
                 match dupl.acquire(timeout_ms, self.cursor_metadata, pending_cursor, cursor_buf) {
                     Ok((Some(frame), dirty)) => {
                         *last_dirty = dirty;
                         if let Some(s) = &pending_cursor.shape {
                             *last_shape = Some(s.clone());
                         }
-                        Ok(CapturedFrame::Cpu(frame))
+                        Ok(Some(frame))
                     }
                     Ok((None, _)) => {
                         *last_dirty = false;
@@ -1261,59 +1440,25 @@ impl Win32Capture {
                                     "av_frame_ref cached DXGI frame failed"
                                 );
                             }
-                            Ok(CapturedFrame::Cpu(out))
+                            Ok(Some(out))
                         } else {
-                            // First frame before any desktop present: snapshot via GDI once.
-                            let mut gdi = GdiCaptureState::new(self.source.width, self.source.height)?;
-                            let f = gdi.capture_screen_rect(
-                                self.source.x,
-                                self.source.y,
-                                self.source.width,
-                                self.source.height,
-                            )?;
-                            Ok(CapturedFrame::Cpu(f))
-                        }
-                    }
-                    Err(e) => {
-                        // DXGI_ERROR_ACCESS_LOST (e.g. UAC / mode change): try recreating once,
-                        // otherwise seamlessly fall back to GDI BitBlt.
-                        if let Ok(new_dupl) = DxgiOutputDupl::open_for_rect(
-                            self.source.x,
-                            self.source.y,
-                            self.source.width,
-                            self.source.height,
-                        ) {
-                            *dupl = new_dupl;
-                            let mut gdi = GdiCaptureState::new(self.source.width, self.source.height)?;
-                            let f = gdi.capture_screen_rect(
-                                self.source.x,
-                                self.source.y,
-                                self.source.width,
-                                self.source.height,
-                            )?;
-                            Ok(CapturedFrame::Cpu(f))
-                        } else {
-                            eprintln!("DXGI capture lost ({e:#}); switching to Win32 GDI fallback");
-                            let mut gdi = GdiCaptureState::new(self.source.width, self.source.height)?;
-                            let f = gdi.capture_screen_rect(
-                                self.source.x,
-                                self.source.y,
-                                self.source.width,
-                                self.source.height,
-                            )?;
-                            self.kind = Win32CaptureKind::GdiScreen {
-                                gdi,
-                                x: self.source.x,
-                                y: self.source.y,
-                                width: self.source.width,
-                                height: self.source.height,
-                            };
-                            if self.cursor_metadata && self.cursor_tracker.is_none() {
-                                self.cursor_tracker = CursorTracker::open().ok();
+                            // First frame on a fresh desktop before any DWM present: snapshot via GDI.
+                            let snap = GdiCaptureState::new(self.source.width, self.source.height)
+                                .and_then(|mut gdi| {
+                                    gdi.capture_screen_rect(
+                                        self.source.x,
+                                        self.source.y,
+                                        self.source.width,
+                                        self.source.height,
+                                    )
+                                });
+                            match snap {
+                                Ok(f) => Ok(Some(f)),
+                                Err(_) => Ok(None),
                             }
-                            Ok(CapturedFrame::Cpu(f))
                         }
                     }
+                    Err(e) => Err(e),
                 }
             }
             Win32CaptureKind::GdiScreen {
@@ -1322,21 +1467,88 @@ impl Win32Capture {
                 y,
                 width,
                 height,
-            } => Ok(CapturedFrame::Cpu(
-                gdi.capture_screen_rect(*x, *y, *width, *height)?,
-            )),
-            Win32CaptureKind::GdiWindow { gdi, hwnd } => {
-                Ok(CapturedFrame::Cpu(gdi.capture_window(*hwnd)?))
+            } => gdi.capture_screen_rect(*x, *y, *width, *height).map(Some),
+            Win32CaptureKind::GdiWindow { gdi, hwnd } => gdi.capture_window(*hwnd).map(Some),
+            Win32CaptureKind::SecureDesktopWait { .. } => {
+                std::thread::sleep(Duration::from_millis(50));
+                return self.cached_or_blank_frame();
+            }
+        };
+
+        match outcome {
+            Ok(Some(frame)) => {
+                self.cache_frame(&frame);
+                Ok(CapturedFrame::Cpu(frame))
+            }
+            Ok(None) => self.cached_or_blank_frame(),
+            Err(e) => {
+                // Capture failed (typically DXGI_ERROR_ACCESS_LOST or GDI ERROR_INVALID_HANDLE
+                // during a UAC / Winlogon desktop transition or display mode change). Drop old
+                // desktop handles, re-sync the thread desktop, and recover without killing the
+                // stream or permanently discarding DXGI.
+                self.enter_secure_wait();
+                match self.desktop.sync() {
+                    InputDesktopState::SecureDesktopDenied => {
+                        self.warn_secure_desktop_once();
+                        std::thread::sleep(Duration::from_millis(50));
+                        self.cached_or_blank_frame()
+                    }
+                    InputDesktopState::Attached { name, switched } => {
+                        if switched {
+                            eprintln!(
+                                "Capture recovered after desktop switch to '{name}' ({e:#})"
+                            );
+                        }
+                        self.reopen_on_current_desktop();
+                        if let Win32CaptureKind::GdiScreen {
+                            gdi,
+                            x,
+                            y,
+                            width,
+                            height,
+                        } = &mut self.kind
+                            && let Ok(f) = gdi.capture_screen_rect(*x, *y, *width, *height)
+                        {
+                            self.cache_frame(&f);
+                            return Ok(CapturedFrame::Cpu(f));
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                        self.cached_or_blank_frame()
+                    }
+                }
             }
         }
     }
 
     pub fn take_damage(&mut self) -> Option<DamagePoll> {
+        let now = Instant::now();
         match &self.kind {
-            Win32CaptureKind::Dxgi { last_dirty, .. } => Some(DamagePoll {
-                dirty: *last_dirty,
-                settling: false,
-            }),
+            Win32CaptureKind::Dxgi { last_dirty, .. } => {
+                let mut dirty = *last_dirty;
+                if !dirty && now.duration_since(self.last_desktop_poll) >= Duration::from_millis(100) {
+                    self.last_desktop_poll = now;
+                    if self.desktop.input_desktop_differs() {
+                        dirty = true;
+                    }
+                }
+                Some(DamagePoll {
+                    dirty,
+                    settling: false,
+                })
+            }
+            Win32CaptureKind::SecureDesktopWait { .. } => {
+                let mut dirty = false;
+                if now.duration_since(self.last_desktop_poll) >= Duration::from_millis(100) {
+                    self.last_desktop_poll = now;
+                    if matches!(self.desktop.sync(), InputDesktopState::Attached { .. }) {
+                        dirty = true;
+                    }
+                }
+                Some(DamagePoll {
+                    dirty,
+                    settling: false,
+                })
+            }
             Win32CaptureKind::GdiScreen { .. } | Win32CaptureKind::GdiWindow { .. } => None,
         }
     }
@@ -1366,6 +1578,7 @@ impl Win32Capture {
                     None
                 }
             }
+            Win32CaptureKind::SecureDesktopWait { .. } => None,
             _ => self
                 .cursor_tracker
                 .as_mut()
@@ -1390,6 +1603,9 @@ struct ActiveTouch {
 }
 
 pub struct Win32InputSink {
+    desktop: ThreadDesktopTracker,
+    screen_locked: bool,
+    last_desktop_sync: Instant,
     pressed_keys: HashSet<u64>,
     pressed_buttons: HashSet<u32>,
     touch_initialized: bool,
@@ -1400,7 +1616,12 @@ pub struct Win32InputSink {
 impl Win32InputSink {
     pub fn open() -> Result<Self> {
         enable_per_monitor_dpi_awareness();
+        let mut desktop = ThreadDesktopTracker::new();
+        let _ = desktop.sync();
         Ok(Self {
+            desktop,
+            screen_locked: false,
+            last_desktop_sync: Instant::now(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             touch_initialized: false,
@@ -1409,17 +1630,43 @@ impl Win32InputSink {
         })
     }
 
-    pub fn set_stream_status(&mut self, _status: &StreamStatus) {}
+    pub fn set_stream_status(&mut self, status: &StreamStatus) {
+        self.screen_locked = matches!(status, StreamStatus::ScreenLocked { .. });
+        let _ = self.desktop.sync();
+        self.last_desktop_sync = Instant::now();
+    }
+
+    fn sync_desktop_if_needed(&mut self, force: bool) -> bool {
+        if force
+            || self.screen_locked
+            || self.last_desktop_sync.elapsed() >= Duration::from_millis(200)
+        {
+            self.last_desktop_sync = Instant::now();
+            matches!(
+                self.desktop.sync(),
+                InputDesktopState::Attached { switched: true, .. }
+            )
+        } else {
+            false
+        }
+    }
 
     fn send_inputs(&mut self, inputs: &[INPUT]) {
         if inputs.is_empty() {
             return;
         }
-        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
-        if sent == 0 && !self.warned_access_denied {
+        self.sync_desktop_if_needed(false);
+        let mut sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 && self.sync_desktop_if_needed(true) {
+            sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        }
+        if sent > 0 {
+            self.warned_access_denied = false;
+        } else if !self.warned_access_denied {
             self.warned_access_denied = true;
             eprintln!(
-                "Note: Win32 SendInput returned 0 (target window may be elevated/UAC or on secure desktop)"
+                "Note: Win32 SendInput returned 0 (target window may be elevated/UAC or on secure desktop; \
+                 run `iroh-view service install` as Administrator to control UAC/elevated windows)"
             );
         }
     }
@@ -1574,6 +1821,7 @@ impl Win32InputSink {
         if self.touches.is_empty() {
             return;
         }
+        self.sync_desktop_if_needed(false);
         if !self.touch_initialized {
             unsafe {
                 if InitializeTouchInjection(16, TOUCH_FEEDBACK_DEFAULT).is_ok() {

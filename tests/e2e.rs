@@ -1324,3 +1324,161 @@ fn e2e_x11_and_wayland_cross_display_matrix() {
     let st_w2x: Value = serde_json::from_str(&fs::read_to_string(&stats_w2x).unwrap()).unwrap();
     assert!(st_w2x["rendered"].as_u64().unwrap_or(0) > 0, "Wayland->X11 rendered 0: {st_w2x}");
 }
+
+/// Multiple concurrent viewers connecting to a single persistent `iroh-view host`:
+/// - Viewers 1 & 2 watch the same `--layout` with compatible settings -> share one live capture +
+///   encoder (`Source ready (shared):`).
+/// - Viewer 3 watches `--layout` with a divergent quality/bitrate -> splits cleanly onto its own
+///   encoder without interrupting Viewers 1 & 2.
+/// - Viewer 4 watches a distinct fixture `--window` simultaneously -> independent source track
+///   with clean refcounted teardown when each viewer exits.
+#[test]
+fn e2e_concurrent_multi_viewer_sharing_divergence_and_distinct_sources_on_xvfb() {
+    let Some(xvfb) = spawn_xvfb() else {
+        eprintln!("Xvfb not installed; skipping concurrent multi-viewer e2e test");
+        return;
+    };
+    let runtime = private_runtime_dir();
+    let stats_dir = tempfile::tempdir().unwrap();
+
+    // Animated fixture window so we have both `--layout` and a distinct `--window` target.
+    let _fixture = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(["fixture", "--stress"])
+            .env("DISPLAY", &xvfb.display)
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    std::thread::sleep(Duration::from_millis(350));
+
+    let host_log = stats_dir.path().join("host.log");
+    let host_stderr = fs::File::create(&host_log).unwrap();
+    let mut host = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(["host", "--session", "multi", "--no-relay"])
+            .env("DISPLAY", &xvfb.display)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("XDG_SESSION_TYPE", "x11")
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(host_stderr))
+            .spawn()
+            .unwrap(),
+    );
+
+    // Wait for published host socket to come up.
+    let sock_path = runtime.path().join("iroh-view/multi.sock");
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    while !sock_path.exists() && Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        sock_path.exists(),
+        "host failed to publish socket; log={}",
+        fs::read_to_string(&host_log).unwrap_or_default()
+    );
+
+    // Discover the fixture window ID via `sources`.
+    let sources_out = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+        .args(["sources", "local", "--session", "multi", "--no-relay"])
+        .env("DISPLAY", &xvfb.display)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("XDG_SESSION_TYPE", "x11")
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    assert!(
+        sources_out.status.success(),
+        "sources failed: {}",
+        String::from_utf8_lossy(&sources_out.stderr)
+    );
+    let sources_json: Value = serde_json::from_slice(&sources_out.stdout).unwrap();
+    let fixture_win_id = sources_json["Sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"].as_str() == Some("window"))
+        .and_then(|s| s["id"].as_u64())
+        .expect("expected fixture window in host sources");
+
+    let spawn_viewer = |name: &str, extra_args: &[&str]| -> (std::process::Child, PathBuf) {
+        let stats_path = stats_dir.path().join(format!("{name}.json"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_iroh-view"));
+        cmd.args([
+            "view",
+            "local",
+            "--session",
+            "multi",
+            "--no-relay",
+            "--duration",
+            "3",
+            "--no-audio",
+            "--no-input",
+            "--encoder",
+            "libx264",
+        ])
+        .args(extra_args)
+        .arg("--stats")
+        .arg(&stats_path)
+        .env("DISPLAY", &xvfb.display)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("XDG_SESSION_TYPE", "x11")
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        (cmd.spawn().unwrap(), stats_path)
+    };
+
+    // Viewer 1: --layout, balanced, 8000 kbps
+    let (v1, s1) = spawn_viewer("v1", &["--layout", "--quality", "balanced", "--bitrate", "8000"]);
+    // Brief stagger so Viewer 1 establishes the shared track before Viewer 2 attaches, and so
+    // Viewer 2 presents frames before Viewer 3's window maps on top of it on the same Xvfb.
+    std::thread::sleep(Duration::from_millis(450));
+    // Viewer 2: identical --layout, balanced, 8000 kbps -> must share Viewer 1's encoder!
+    let (v2, s2) = spawn_viewer("v2", &["--layout", "--quality", "balanced", "--bitrate", "8000"]);
+    std::thread::sleep(Duration::from_millis(600));
+    // Viewer 3: divergent quality & bitrate on --layout -> splits cleanly onto its own encoder!
+    let (v3, s3) = spawn_viewer("v3", &["--layout", "--quality", "fast", "--bitrate", "2000"]);
+    std::thread::sleep(Duration::from_millis(450));
+    // Viewer 4: distinct fixture window source concurrently!
+    let win_arg = fixture_win_id.to_string();
+    let (v4, s4) = spawn_viewer("v4", &["--window", &win_arg, "--quality", "balanced"]);
+
+    for (label, child, stats_path) in [("v1", v1, s1), ("v2", v2, s2), ("v3", v3, s3), ("v4", v4, s4)] {
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{label} failed: stderr={}\nhost_log={}",
+            String::from_utf8_lossy(&out.stderr),
+            fs::read_to_string(&host_log).unwrap_or_default()
+        );
+        let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
+        assert!(
+            stats["frames"].as_u64().unwrap_or(0) > 0,
+            "{label} decoded 0 frames: {stats}"
+        );
+        assert!(
+            stats["rendered"].as_u64().unwrap_or(0) > 0,
+            "{label} rendered 0 frames: {stats}"
+        );
+    }
+
+    // Tear down host cleanly and verify the shared-encoder path was hit for Viewer 2.
+    let _ = host.0.kill();
+    let _ = host.0.wait();
+    let log = fs::read_to_string(&host_log).unwrap_or_default();
+    assert!(
+        log.contains("Source ready (shared):"),
+        "expected Viewer 2 to share Viewer 1's live capture+encoder; host log:\n{log}"
+    );
+}

@@ -20,6 +20,7 @@ mod gamepad;
 mod graphics;
 mod host;
 mod hotkeys;
+mod hub;
 mod metrics;
 mod mirror_guard;
 mod overlay;

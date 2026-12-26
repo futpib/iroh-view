@@ -1790,11 +1790,19 @@ impl SharedTrack {
                             match capture.frame() {
                                 Ok((captured, kms_paused_transition)) => {
                                     if warmup > 0 {
-                                        let _ = shared_cap.warmup_frames.try_update(
-                                            Ordering::AcqRel,
-                                            Ordering::Acquire,
-                                            |w| Some(w.saturating_sub(1)),
-                                        );
+                                        let mut cur =
+                                            shared_cap.warmup_frames.load(Ordering::Acquire);
+                                        while cur > 0 {
+                                            match shared_cap.warmup_frames.compare_exchange_weak(
+                                                cur,
+                                                cur - 1,
+                                                Ordering::AcqRel,
+                                                Ordering::Acquire,
+                                            ) {
+                                                Ok(_) => break,
+                                                Err(actual) => cur = actual,
+                                            }
+                                        }
                                     }
                                     last_captured_at = capture_start;
                                     if let Some(paused) = kms_paused_transition {

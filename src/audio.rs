@@ -547,9 +547,136 @@ impl Drop for VirtualMic {
     }
 }
 
+/// Known Windows virtual audio cable render endpoint names (lowercase substrings) that route
+/// playback into a paired virtual recording device without ever playing over physical speakers.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const KNOWN_VIRTUAL_MIC_RENDER_NAMES: &[&str] = &[
+    "cable input",
+    "vb-audio virtual cable",
+    "voicemeeter input",
+    "voicemeeter aux input",
+    "voicemeeter vaio",
+    "line 1 (virtual audio cable)",
+    "virtual audio cable",
+    "steam streaming microphone",
+];
+
+/// Pick the target render endpoint index for a Windows virtual microphone cable from
+/// `(id, friendly_name)` pairs.
+///
+/// - When `requested` (`IROH_VIEW_VIRTUAL_MIC_DEVICE`) is set, matches exact ID/name first, then
+///   case-insensitive substring, and errors if not found (never silently falling back to speakers).
+/// - When `requested` is `None`, auto-detects a known virtual audio cable render endpoint.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn select_virtual_mic_endpoint(
+    endpoints: &[(String, String)],
+    requested: Option<&str>,
+) -> Result<usize> {
+    if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let q = raw.to_ascii_lowercase();
+        if let Some(idx) = endpoints
+            .iter()
+            .position(|(id, name)| id.eq_ignore_ascii_case(raw) || name.eq_ignore_ascii_case(raw))
+        {
+            return Ok(idx);
+        }
+        if let Some(idx) = endpoints.iter().position(|(id, name)| {
+            name.to_ascii_lowercase().contains(&q) || id.to_ascii_lowercase().contains(&q)
+        }) {
+            return Ok(idx);
+        }
+        let available: Vec<&str> = endpoints.iter().map(|(_, n)| n.as_str()).collect();
+        anyhow::bail!(
+            "virtual microphone device '{raw}' not found among active Windows render endpoints: [{}]",
+            available.join(", ")
+        );
+    }
+
+    for pattern in KNOWN_VIRTUAL_MIC_RENDER_NAMES {
+        // Prefer standard 2ch/mono virtual cable inputs over specialty 16-channel endpoints
+        // (e.g. VB-Cable Pack 45 exposes both `Speakers (VB-Audio Virtual Cable)` and
+        // `CABLE In 16 Ch (VB-Audio Virtual Cable)`).
+        if let Some(idx) = endpoints.iter().position(|(_, name)| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains(pattern) && !lower.contains("16 ch") && !lower.contains("16ch")
+        }) {
+            return Ok(idx);
+        }
+    }
+    for pattern in KNOWN_VIRTUAL_MIC_RENDER_NAMES {
+        if let Some(idx) = endpoints
+            .iter()
+            .position(|(_, name)| name.to_ascii_lowercase().contains(pattern))
+        {
+            return Ok(idx);
+        }
+    }
+
+    anyhow::bail!(
+        "virtual microphone on Windows requires a virtual audio cable (e.g. VB-Cable) \
+         or IROH_VIEW_VIRTUAL_MIC_DEVICE"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_virtual_mic_endpoint_auto_detects_cable_and_never_falls_back_to_speakers() {
+        let speakers_only = vec![
+            (
+                "{0.0.0.00000000}.{1111}".into(),
+                "Speakers (High Definition Audio Device)".into(),
+            ),
+            (
+                "{0.0.0.00000000}.{2222}".into(),
+                "Headphones (USB Audio)".into(),
+            ),
+        ];
+        assert!(
+            select_virtual_mic_endpoint(&speakers_only, None).is_err(),
+            "must never auto-select physical speakers for virtual mic"
+        );
+
+        let with_cable = vec![
+            (
+                "{0.0.0.00000000}.{1111}".into(),
+                "Speakers (High Definition Audio Device)".into(),
+            ),
+            (
+                "{0.0.0.00000000}.{3333}".into(),
+                "CABLE Input (VB-Audio Virtual Cable)".into(),
+            ),
+        ];
+        assert_eq!(select_virtual_mic_endpoint(&with_cable, None).unwrap(), 1);
+        assert_eq!(
+            select_virtual_mic_endpoint(&with_cable, Some("vb-audio")).unwrap(),
+            1
+        );
+        assert_eq!(
+            select_virtual_mic_endpoint(&with_cable, Some("{0.0.0.00000000}.{3333}")).unwrap(),
+            1
+        );
+        assert!(select_virtual_mic_endpoint(&with_cable, Some("NonExistent")).is_err());
+
+        // VB-Cable Pack 45 exposes both 16-ch and standard stereo endpoints; prefer the standard one.
+        let vbcable45 = vec![
+            (
+                "{0.0.0.00000000}.{1111}".into(),
+                "Speakers (High Definition Audio Device)".into(),
+            ),
+            (
+                "{0.0.0.00000000}.{4444}".into(),
+                "CABLE In 16 Ch (VB-Audio Virtual Cable)".into(),
+            ),
+            (
+                "{0.0.0.00000000}.{5555}".into(),
+                "Speakers (VB-Audio Virtual Cable)".into(),
+            ),
+        ];
+        assert_eq!(select_virtual_mic_endpoint(&vbcable45, None).unwrap(), 2);
+    }
 
     fn peak_of(pcm: &[i16]) -> u16 {
         pcm.iter().fold(0u16, |acc, &s| acc.max(s.unsigned_abs()))

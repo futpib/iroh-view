@@ -30,6 +30,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     ptr,
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 use windows::{
@@ -82,9 +83,10 @@ use windows::{
                     VIRTUAL_KEY, VK_ESCAPE, VK_LBUTTON,
                 },
                 Pointer::{
-                    InitializeTouchInjection, InjectTouchInput, POINTER_FLAG_DOWN,
-                    POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP,
-                    POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_TOUCH_INFO, TOUCH_FEEDBACK_DEFAULT,
+                    InitializeTouchInjection, InjectTouchInput, POINTER_FLAG_CANCELED,
+                    POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
+                    POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_TOUCH_INFO,
+                    TOUCH_FEEDBACK_DEFAULT,
                 },
             },
             WindowsAndMessaging::{
@@ -870,6 +872,225 @@ impl DxgiOutputDupl {
     }
 }
 
+type SharedDxgiKey = (String, i32, i32, u32, u32);
+
+struct SharedDxgiInner {
+    key: SharedDxgiKey,
+    dupl: DxgiOutputDupl,
+    frame_gen: u64,
+    last_poll: Instant,
+    cursor_gen: u64,
+    last_cursor_pos: Option<(i32, i32, bool)>,
+    last_cursor_shape: Option<CursorShapeData>,
+    cursor_buf: Vec<u8>,
+    poisoned: bool,
+}
+
+fn shared_dxgi_registry() -> &'static Mutex<HashMap<SharedDxgiKey, Weak<Mutex<SharedDxgiInner>>>> {
+    static REG: OnceLock<Mutex<HashMap<SharedDxgiKey, Weak<Mutex<SharedDxgiInner>>>>> =
+        OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Process-wide shared wrapper around [`DxgiOutputDupl`] keyed by `(desktop, x, y, w, h)`.
+///
+/// Windows allows only one `IDXGIOutputDuplication` per output per process. Sharing it via
+/// zero-copy `av_frame_ref` lets multiple concurrent viewers with divergent encoders/bitrates
+/// stay on full DXGI Desktop Duplication instead of falling back to GDI BitBlt.
+struct SharedDxgiDupl {
+    inner: Arc<Mutex<SharedDxgiInner>>,
+    width: u32,
+    height: u32,
+    seen_frame_gen: u64,
+    seen_cursor_gen: u64,
+}
+
+impl SharedDxgiDupl {
+    fn open_for_rect(
+        desktop_name: &str,
+        target_x: i32,
+        target_y: i32,
+        target_w: u32,
+        target_h: u32,
+    ) -> Result<Self> {
+        let key: SharedDxgiKey = (
+            desktop_name.to_owned(),
+            target_x,
+            target_y,
+            target_w,
+            target_h,
+        );
+        {
+            let mut reg = shared_dxgi_registry().lock().unwrap();
+            if let Some(weak) = reg.get(&key)
+                && let Some(existing) = weak.upgrade()
+            {
+                let guard = existing.lock().unwrap();
+                if !guard.poisoned {
+                    let width = guard.dupl.width;
+                    let height = guard.dupl.height;
+                    drop(guard);
+                    return Ok(Self {
+                        inner: existing,
+                        width,
+                        height,
+                        seen_frame_gen: 0,
+                        seen_cursor_gen: 0,
+                    });
+                }
+            }
+            reg.remove(&key);
+        }
+
+        let dupl = DxgiOutputDupl::open_for_rect(target_x, target_y, target_w, target_h)?;
+        let width = dupl.width;
+        let height = dupl.height;
+        let inner = Arc::new(Mutex::new(SharedDxgiInner {
+            key: key.clone(),
+            dupl,
+            frame_gen: 0,
+            last_poll: Instant::now() - Duration::from_secs(1),
+            cursor_gen: 0,
+            last_cursor_pos: None,
+            last_cursor_shape: None,
+            cursor_buf: Vec::new(),
+            poisoned: false,
+        }));
+        shared_dxgi_registry()
+            .lock()
+            .unwrap()
+            .insert(key, Arc::downgrade(&inner));
+        Ok(Self {
+            inner,
+            width,
+            height,
+            seen_frame_gen: 0,
+            seen_cursor_gen: 0,
+        })
+    }
+
+    fn acquire(
+        &mut self,
+        timeout_ms: u32,
+        cursor_metadata: bool,
+        cursor_out: &mut CursorPoll,
+    ) -> Result<(Option<ff::frame::Video>, bool)> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.poisoned {
+            bail!("DXGI_ERROR_ACCESS_LOST");
+        }
+
+        // Fast path: another concurrent viewer already captured a fresher DXGI frame.
+        if inner.frame_gen > self.seen_frame_gen {
+            self.seen_frame_gen = inner.frame_gen;
+            if cursor_metadata && inner.cursor_gen > self.seen_cursor_gen {
+                self.seen_cursor_gen = inner.cursor_gen;
+                cursor_out.pos = inner.last_cursor_pos;
+                cursor_out.shape = inner.last_cursor_shape.clone();
+            }
+            if let Some(cached) = &inner.dupl.last_frame {
+                let mut out = ff::frame::Video::empty();
+                unsafe {
+                    ensure!(
+                        ff::ffi::av_frame_ref(out.as_mut_ptr(), cached.as_ptr()) >= 0,
+                        "av_frame_ref shared DXGI frame failed"
+                    );
+                }
+                return Ok((Some(out), true));
+            }
+        }
+
+        // Avoid redundant AcquireNextFrame calls within the same ~2 ms slice when shared.
+        if Arc::strong_count(&self.inner) > 1
+            && inner.dupl.has_frame
+            && inner.last_poll.elapsed() < Duration::from_millis(2)
+        {
+            if cursor_metadata && inner.cursor_gen > self.seen_cursor_gen {
+                self.seen_cursor_gen = inner.cursor_gen;
+                cursor_out.pos = inner.last_cursor_pos;
+                cursor_out.shape = inner.last_cursor_shape.clone();
+            }
+            return Ok((None, false));
+        }
+
+        let mut tmp_cursor = CursorPoll::default();
+        let inner_ref = &mut *inner;
+        match inner_ref.dupl.acquire(
+            timeout_ms,
+            cursor_metadata,
+            &mut tmp_cursor,
+            &mut inner_ref.cursor_buf,
+        ) {
+            Ok((frame_opt, dirty)) => {
+                inner_ref.last_poll = Instant::now();
+                if tmp_cursor.pos.is_some() || tmp_cursor.shape.is_some() {
+                    if let Some(pos) = tmp_cursor.pos {
+                        inner_ref.last_cursor_pos = Some(pos);
+                    }
+                    if let Some(ref shape) = tmp_cursor.shape {
+                        inner_ref.last_cursor_shape = Some(shape.clone());
+                    }
+                    inner_ref.cursor_gen = inner_ref.cursor_gen.wrapping_add(1);
+                }
+                if cursor_metadata {
+                    if inner_ref.cursor_gen > self.seen_cursor_gen {
+                        self.seen_cursor_gen = inner_ref.cursor_gen;
+                        cursor_out.pos = inner_ref.last_cursor_pos;
+                        cursor_out.shape = inner_ref.last_cursor_shape.clone();
+                    } else {
+                        if tmp_cursor.pos.is_some() {
+                            cursor_out.pos = tmp_cursor.pos;
+                        }
+                        if tmp_cursor.shape.is_some() {
+                            cursor_out.shape = tmp_cursor.shape;
+                        }
+                    }
+                }
+                if dirty {
+                    inner_ref.frame_gen = inner_ref.frame_gen.wrapping_add(1);
+                    self.seen_frame_gen = inner_ref.frame_gen;
+                }
+                Ok((frame_opt, dirty))
+            }
+            Err(e) => {
+                inner_ref.poisoned = true;
+                let key = inner_ref.key.clone();
+                drop(inner);
+                shared_dxgi_registry().lock().unwrap().remove(&key);
+                Err(e)
+            }
+        }
+    }
+
+    fn cached_frame(&self) -> Result<Option<ff::frame::Video>> {
+        let inner = self.inner.lock().unwrap();
+        if let Some(cached) = &inner.dupl.last_frame {
+            let mut out = ff::frame::Video::empty();
+            unsafe {
+                ensure!(
+                    ff::ffi::av_frame_ref(out.as_mut_ptr(), cached.as_ptr()) >= 0,
+                    "av_frame_ref cached DXGI frame failed"
+                );
+            }
+            Ok(Some(out))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl Drop for SharedDxgiInner {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = shared_dxgi_registry().try_lock() {
+            if let Some(w) = reg.get(&self.key)
+                && w.strong_count() == 0
+            {
+                reg.remove(&self.key);
+            }
+        }
+    }
+}
+
 fn dxgi_pointer_to_shape(buf: &[u8], info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO) -> CursorShapeData {
     let w = info.Width as usize;
     let pitch = info.Pitch as usize;
@@ -1085,8 +1306,7 @@ impl Drop for GdiCaptureState {
 
 enum Win32CaptureKind {
     Dxgi {
-        dupl: DxgiOutputDupl,
-        cursor_buf: Vec<u8>,
+        dupl: SharedDxgiDupl,
         pending_cursor: CursorPoll,
         last_shape: Option<CursorShapeData>,
         last_dirty: bool,
@@ -1116,6 +1336,7 @@ unsafe impl Send for Win32CaptureKind {}
 pub struct Win32Capture {
     kind: Win32CaptureKind,
     desktop: ThreadDesktopTracker,
+    current_desktop_name: String,
     prefer_dxgi: bool,
     force_dxgi: bool,
     last_dxgi_retry: Instant,
@@ -1151,6 +1372,7 @@ impl Win32Capture {
                 height: source.height,
             },
             desktop,
+            current_desktop_name: "Default".into(),
             prefer_dxgi,
             force_dxgi,
             last_dxgi_retry: now,
@@ -1169,7 +1391,9 @@ impl Win32Capture {
                 cap.warn_secure_desktop_once();
                 return Ok(cap);
             }
-            InputDesktopState::Attached { .. } => {}
+            InputDesktopState::Attached { name, .. } => {
+                cap.current_desktop_name = name;
+            }
         }
 
         cap.open_initial_backend()?;
@@ -1182,7 +1406,8 @@ impl Win32Capture {
             let gdi = GdiCaptureState::new(self.source.width, self.source.height)?;
             self.kind = Win32CaptureKind::GdiWindow { gdi, hwnd };
         } else if self.prefer_dxgi {
-            match DxgiOutputDupl::open_for_rect(
+            match SharedDxgiDupl::open_for_rect(
+                &self.current_desktop_name,
                 self.source.x,
                 self.source.y,
                 self.source.width,
@@ -1191,7 +1416,6 @@ impl Win32Capture {
                 Ok(dupl) => {
                     self.kind = Win32CaptureKind::Dxgi {
                         dupl,
-                        cursor_buf: Vec::new(),
                         pending_cursor: CursorPoll::default(),
                         last_shape: None,
                         last_dirty: true,
@@ -1264,7 +1488,8 @@ impl Win32Capture {
                 self.kind = Win32CaptureKind::GdiWindow { gdi, hwnd };
             }
         } else if self.prefer_dxgi {
-            match DxgiOutputDupl::open_for_rect(
+            match SharedDxgiDupl::open_for_rect(
+                &self.current_desktop_name,
                 self.source.x,
                 self.source.y,
                 self.source.width,
@@ -1273,7 +1498,6 @@ impl Win32Capture {
                 Ok(dupl) => {
                     self.kind = Win32CaptureKind::Dxgi {
                         dupl,
-                        cursor_buf: Vec::new(),
                         pending_cursor: CursorPoll::default(),
                         last_shape: None,
                         last_dirty: true,
@@ -1378,6 +1602,7 @@ impl Win32Capture {
             }
             InputDesktopState::Attached { name, switched } => {
                 self.secure_desktop_warned = false;
+                self.current_desktop_name = name.clone();
                 if switched {
                     eprintln!("Capture thread switched to Win32 desktop '{name}'");
                     self.reopen_on_current_desktop();
@@ -1390,7 +1615,8 @@ impl Win32Capture {
                     && self.last_dxgi_retry.elapsed() >= Duration::from_millis(500)
                 {
                     self.last_dxgi_retry = Instant::now();
-                    if let Ok(dupl) = DxgiOutputDupl::open_for_rect(
+                    if let Ok(dupl) = SharedDxgiDupl::open_for_rect(
+                        &self.current_desktop_name,
                         self.source.x,
                         self.source.y,
                         self.source.width,
@@ -1399,7 +1625,6 @@ impl Win32Capture {
                         eprintln!("Recovered DXGI Desktop Duplication on desktop '{name}'");
                         self.kind = Win32CaptureKind::Dxgi {
                             dupl,
-                            cursor_buf: Vec::new(),
                             pending_cursor: CursorPoll::default(),
                             last_shape: None,
                             last_dirty: true,
@@ -1414,12 +1639,11 @@ impl Win32Capture {
         let outcome = match &mut self.kind {
             Win32CaptureKind::Dxgi {
                 dupl,
-                cursor_buf,
                 pending_cursor,
                 last_shape,
                 last_dirty,
             } => {
-                match dupl.acquire(timeout_ms, self.cursor_metadata, pending_cursor, cursor_buf) {
+                match dupl.acquire(timeout_ms, self.cursor_metadata, pending_cursor) {
                     Ok((Some(frame), dirty)) => {
                         *last_dirty = dirty;
                         if let Some(s) = &pending_cursor.shape {
@@ -1432,14 +1656,7 @@ impl Win32Capture {
                         if let Some(s) = &pending_cursor.shape {
                             *last_shape = Some(s.clone());
                         }
-                        if let Some(cached) = &dupl.last_frame {
-                            let mut out = ff::frame::Video::empty();
-                            unsafe {
-                                ensure!(
-                                    ff::ffi::av_frame_ref(out.as_mut_ptr(), cached.as_ptr()) >= 0,
-                                    "av_frame_ref cached DXGI frame failed"
-                                );
-                            }
+                        if let Some(out) = dupl.cached_frame()? {
                             Ok(Some(out))
                         } else {
                             // First frame on a fresh desktop before any DWM present: snapshot via GDI.
@@ -1591,6 +1808,14 @@ impl Win32Capture {
 // Input Injection (`Win32InputSink`)
 // ============================================================================
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TouchContactState {
+    Down,
+    Active,
+    Up,
+    Canceled,
+}
+
 struct ActiveTouch {
     x: i32,
     y: i32,
@@ -1598,8 +1823,7 @@ struct ActiveTouch {
     minor: u32,
     orientation: i32,
     pressure: u16,
-    is_new: bool,
-    is_up: bool,
+    state: TouchContactState,
 }
 
 pub struct Win32InputSink {
@@ -1835,14 +2059,22 @@ impl Win32InputSink {
         let mut contacts: Vec<POINTER_TOUCH_INFO> = Vec::with_capacity(self.touches.len());
         let mut to_remove = Vec::new();
         for (&id, t) in self.touches.iter_mut() {
-            let flags = if t.is_up {
-                to_remove.push(id);
-                POINTER_FLAG_UP
-            } else if t.is_new {
-                t.is_new = false;
-                POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
-            } else {
-                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+            let flags = match t.state {
+                TouchContactState::Canceled => {
+                    to_remove.push(id);
+                    POINTER_FLAG_UP | POINTER_FLAG_CANCELED
+                }
+                TouchContactState::Up => {
+                    to_remove.push(id);
+                    POINTER_FLAG_UP
+                }
+                TouchContactState::Down => {
+                    t.state = TouchContactState::Active;
+                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                }
+                TouchContactState::Active => {
+                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                }
             };
             let rx = (t.major.max(4) / 2) as i32;
             let ry = (t.minor.max(4) / 2) as i32;
@@ -1960,8 +2192,7 @@ impl Win32InputSink {
                             minor: minor.unwrap_or(10),
                             orientation: orientation.unwrap_or(0),
                             pressure: pressure.unwrap_or(512),
-                            is_new: true,
-                            is_up: false,
+                            state: TouchContactState::Down,
                         },
                     );
                 }
@@ -1984,10 +2215,16 @@ impl Win32InputSink {
                         }
                     }
                 }
-                TouchPhase::Up | TouchPhase::Cancel => {
+                TouchPhase::Up => {
                     if let Some(t) = self.touches.get_mut(id) {
-                        t.is_up = true;
+                        t.state = TouchContactState::Up;
                     }
+                }
+                TouchPhase::Cancel => {
+                    for t in self.touches.values_mut() {
+                        t.state = TouchContactState::Canceled;
+                    }
+                    self.flush_touch_frame();
                 }
                 TouchPhase::Frame => self.flush_touch_frame(),
             },
@@ -2001,7 +2238,7 @@ impl Win32InputSink {
                     self.inject_button(btn, false);
                 }
                 for t in self.touches.values_mut() {
-                    t.is_up = true;
+                    t.state = TouchContactState::Canceled;
                 }
                 self.flush_touch_frame();
             }

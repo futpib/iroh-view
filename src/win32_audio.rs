@@ -4,28 +4,23 @@
 #![cfg(windows)]
 
 use crate::{
-    audio::{AudioEncoder, SilenceGate},
+    audio::{AudioEncoder, SilenceGate, select_virtual_mic_endpoint},
     protocol::MediaFrame,
 };
-use anyhow::{Context, Result, bail};
-use std::{
-    collections::VecDeque,
-    ptr,
-    time::Duration,
-};
-use windows::{
-    Win32::{
-        Foundation::RPC_E_CHANGED_MODE,
-        Media::Audio::{
-            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
-            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
-            IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-            WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole, eRender,
-        },
-        System::Com::{
-            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-        },
+use anyhow::{Context, Result};
+use std::{collections::VecDeque, ptr, time::Duration};
+use windows::Win32::{
+    Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+    Foundation::RPC_E_CHANGED_MODE,
+    Media::Audio::{
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE,
+        IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+        MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole, eRender,
+    },
+    System::Com::{
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize, STGM_READ,
     },
 };
 
@@ -86,6 +81,57 @@ fn default_endpoint(capture: bool) -> Result<IMMDevice> {
         enumerator
             .GetDefaultAudioEndpoint(flow, eConsole)
             .context("GetDefaultAudioEndpoint failed")
+    }
+}
+
+fn endpoint_id(device: &IMMDevice) -> String {
+    unsafe {
+        let Ok(pwstr) = device.GetId() else {
+            return String::new();
+        };
+        let s = pwstr.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(pwstr.0.cast()));
+        s
+    }
+}
+
+fn endpoint_friendly_name(device: &IMMDevice) -> String {
+    unsafe {
+        let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
+            return String::new();
+        };
+        let Ok(val) = store.GetValue(&PKEY_Device_FriendlyName) else {
+            return String::new();
+        };
+        val.to_string()
+    }
+}
+
+fn find_virtual_mic_render_endpoint(requested: Option<&str>) -> Result<(IMMDevice, String)> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .context("CoCreateInstance(MMDeviceEnumerator) failed")?;
+        let collection = enumerator
+            .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+            .context("EnumAudioEndpoints(eRender) failed")?;
+        let count = collection
+            .GetCount()
+            .context("IMMDeviceCollection::GetCount failed")?;
+
+        let mut devices = Vec::with_capacity(count as usize);
+        let mut meta = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            if let Ok(dev) = collection.Item(i) {
+                let id = endpoint_id(&dev);
+                let name = endpoint_friendly_name(&dev);
+                meta.push((id, name));
+                devices.push(dev);
+            }
+        }
+        let idx = select_virtual_mic_endpoint(&meta, requested)?;
+        let friendly = meta[idx].1.clone();
+        Ok((devices.swap_remove(idx), friendly))
     }
 }
 
@@ -212,9 +258,17 @@ struct WasapiRenderStream {
 unsafe impl Send for WasapiRenderStream {}
 
 impl WasapiRenderStream {
-    fn open(channels: u16) -> Result<Self> {
+    fn open_default(channels: u16) -> Result<Self> {
         let com = ComGuard::init()?;
         let device = default_endpoint(false)?;
+        Self::open_with_com(com, device, channels)
+    }
+
+    fn open_device_with_com(com: ComGuard, device: IMMDevice, channels: u16) -> Result<Self> {
+        Self::open_with_com(com, device, channels)
+    }
+
+    fn open_with_com(com: ComGuard, device: IMMDevice, channels: u16) -> Result<Self> {
         unsafe {
             let audio_client: IAudioClient = device
                 .Activate(CLSCTX_ALL, None)
@@ -339,7 +393,7 @@ pub struct Playback {
 impl Playback {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            stream: WasapiRenderStream::open(2)?,
+            stream: WasapiRenderStream::open_default(2)?,
             decoder: opus::Decoder::new(48000, opus::Channels::Stereo)?,
             pcm: [0i16; 1920],
         })
@@ -386,32 +440,38 @@ pub struct VirtualMic {
     stream: WasapiRenderStream,
     decoder: opus::Decoder,
     pcm: [i16; 960],
+    stereo_scratch: [i16; 1920],
     source_name: String,
     description: String,
 }
 
 impl VirtualMic {
     pub fn new() -> Result<Self> {
-        // Windows does not provide a built-in user-mode virtual microphone like PulseAudio's
-        // module-null-sink; require an explicit virtual cable / target opt-in env var so we never
-        // accidentally loop viewer mic audio out of the host's default speakers.
-        let target = std::env::var("IROH_VIEW_VIRTUAL_MIC_DEVICE")
+        let requested = std::env::var("IROH_VIEW_VIRTUAL_MIC_DEVICE")
             .ok()
-            .filter(|v| !v.is_empty());
-        let Some(target) = target else {
-            bail!(
-                "virtual microphone on Windows requires a virtual audio cable (e.g. VB-Cable) \
-                 configured via IROH_VIEW_VIRTUAL_MIC_DEVICE"
-            );
+            .filter(|v| !v.trim().is_empty());
+        let com = ComGuard::init()?;
+        let (device, friendly_name) = find_virtual_mic_render_endpoint(requested.as_deref())?;
+        // Prefer mono 48 kHz; if the virtual cable driver rejects 1-channel shared mode, fall
+        // back seamlessly to stereo 48 kHz and duplicate each mono sample.
+        let device_retry = device.clone();
+        let stream = match WasapiRenderStream::open_device_with_com(com, device, 1) {
+            Ok(s) => s,
+            Err(_) => {
+                let com2 = ComGuard::init()?;
+                WasapiRenderStream::open_device_with_com(com2, device_retry, 2).with_context(
+                    || format!("failed to open WASAPI virtual mic render device '{friendly_name}'"),
+                )?
+            }
         };
-        let stream = WasapiRenderStream::open(1)?;
         let decoder = opus::Decoder::new(48000, opus::Channels::Mono)?;
         Ok(Self {
             stream,
             decoder,
             pcm: [0i16; 960],
-            source_name: target.clone(),
-            description: format!("IrohView Virtual Mic ({target})"),
+            stereo_scratch: [0i16; 1920],
+            source_name: friendly_name.clone(),
+            description: format!("IrohView Virtual Mic ({friendly_name})"),
         })
     }
 
@@ -426,11 +486,68 @@ impl VirtualMic {
     pub fn play(&mut self, frame: &MediaFrame) -> Result<()> {
         let n = self.decoder.decode(&frame.data, &mut self.pcm, false)?;
         let sample_count = n.min(self.pcm.len());
-        self.stream.write_samples(&self.pcm[..sample_count])
+        if self.stream.channels == 2 {
+            for (i, &s) in self.pcm[..sample_count].iter().enumerate() {
+                self.stereo_scratch[i * 2] = s;
+                self.stereo_scratch[i * 2 + 1] = s;
+            }
+            self.stream
+                .write_samples(&self.stereo_scratch[..sample_count * 2])
+        } else {
+            self.stream.write_samples(&self.pcm[..sample_count])
+        }
     }
 
     pub fn on_idle(&mut self) {
         self.stream.flush();
         let _ = self.decoder.reset_state();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_virtual_mic_routes_audio_to_cable_output_when_installed() {
+        let Ok(mut vmic) = VirtualMic::new() else {
+            eprintln!("No virtual audio cable installed; skipping live VirtualMic audio test");
+            return;
+        };
+        assert!(
+            !vmic.source_name().is_empty(),
+            "VirtualMic must report matched render endpoint name"
+        );
+        let Ok(mut cap) = WasapiCaptureStream::open(false, 1) else {
+            eprintln!("No default capture endpoint; skipping live VirtualMic loopback verification");
+            return;
+        };
+
+        // Feed 300 ms of 440 Hz mono Opus frames into VirtualMic -> CABLE Input and verify
+        // real non-zero signal arrives at the default capture device (CABLE Output).
+        let mut enc = AudioEncoder::new(opus::Channels::Mono, SilenceGate::new(false)).unwrap();
+        let mut pcm = [0i16; 480];
+        let mut captured = [0i16; 480];
+        let mut max_peak = 0u16;
+        for frame_idx in 0..30usize {
+            for (i, sample) in pcm.iter_mut().enumerate() {
+                let t = ((frame_idx * 480 + i) as f64) / 48_000.0;
+                *sample = ((t * 440.0 * std::f64::consts::TAU).sin() * 16_000.0) as i16;
+            }
+            if let Some(pkt) = enc.encode_pcm(&pcm, 16_000).unwrap() {
+                vmic.play(&pkt).unwrap();
+            }
+            if frame_idx >= 5 && cap.read_samples(&mut captured).is_ok() {
+                let peak = captured
+                    .iter()
+                    .fold(0u16, |acc, &s| acc.max(s.unsigned_abs()));
+                max_peak = max_peak.max(peak);
+            }
+        }
+        assert!(
+            max_peak > 500,
+            "expected non-zero 440 Hz tone through virtual cable '{}', got peak={max_peak}",
+            vmic.source_name()
+        );
     }
 }

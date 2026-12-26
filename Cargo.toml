@@ -2,6 +2,10 @@
 name = "iroh-view"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
+
+[lints.clippy]
+incompatible_msrv = "deny"
 
 [dependencies]
 anyhow = "1.0.105"

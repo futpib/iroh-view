@@ -2535,6 +2535,7 @@ async fn serve(
     let mic_allowed = mic_capable && request.input;
     let mut mic_session: Option<HostMicSession> = None;
     let mut mic_reassembler = Reassembler::default();
+    let mut last_logged_status = StreamStatus::Active;
     let min_fec = request.fec;
     let explicit_intra_refresh = request.intra_refresh;
     let mut fec = request.fec;
@@ -2834,28 +2835,46 @@ async fn serve(
                         }
                     }
                     ClientMessage::Clipboard { text } => {
-                        if clipboard_input_allowed
-                            && text.len() <= MAX_CLIPBOARD_BYTES
-                            && let Some(worker) = &clipboard_worker
-                        {
+                        if !clipboard_input_allowed {
+                            eprintln!(
+                                "Viewer {client}: remote clipboard write ignored (disabled or read-only session)"
+                            );
+                        } else if text.len() > MAX_CLIPBOARD_BYTES {
+                            eprintln!(
+                                "Viewer {client}: remote clipboard write ignored ({} bytes exceeds {} byte limit)",
+                                text.len(),
+                                MAX_CLIPBOARD_BYTES
+                            );
+                        } else if let Some(worker) = &clipboard_worker {
                             host_clipboard_filter
                                 .lock()
                                 .unwrap()
                                 .record_remote_write(&text);
                             worker.set_text(text.into_inner());
+                        } else {
+                            eprintln!(
+                                "Viewer {client}: remote clipboard write ignored (host clipboard unavailable)"
+                            );
                         }
                     }
                     ClientMessage::SetMic { enabled } => {
                         if !mic_capable {
+                            eprintln!(
+                                "Viewer {client}: virtual microphone request ignored (capability not negotiated)"
+                            );
                             continue;
                         }
                         if enabled {
                             if !mic_allowed {
+                                let detail = "session is read-only (--no-input)";
+                                eprintln!(
+                                    "Viewer {client}: virtual microphone unavailable ({detail})"
+                                );
                                 write_message(
                                     &mut send,
                                     &ServerMessage::MicStatus {
                                         active: false,
-                                        detail: "session is read-only (--no-input)".into(),
+                                        detail: detail.into(),
                                     },
                                 )
                                 .await?;
@@ -2913,6 +2932,9 @@ async fn serve(
                                 }
                                 Err(e) => {
                                     let detail = format!("{e:#}");
+                                    eprintln!(
+                                        "Viewer {client}: virtual microphone unavailable ({detail})"
+                                    );
                                     write_message(
                                         &mut send,
                                         &ServerMessage::MicStatus {
@@ -3012,8 +3034,12 @@ async fn serve(
                                 true
                             }
                             ServerMessage::Status(status) => {
-                                if !matches!(status, StreamStatus::Active) {
-                                    eprintln!("Viewer {client}: stream status: {status:?}");
+                                if last_logged_status != *status {
+                                    last_logged_status = status.clone();
+                                    eprintln!(
+                                        "Viewer {client}: stream status: {}",
+                                        status.log_summary()
+                                    );
                                 }
                                 caps.has(cap::STATUS)
                             }
@@ -3023,7 +3049,16 @@ async fn serve(
                                 caps.has(cap::CURSOR)
                             }
                             ServerMessage::Clipboard { .. } => clipboard_requested,
-                            ServerMessage::MicStatus { .. } => mic_capable,
+                            ServerMessage::MicStatus { active, detail } => {
+                                if *active {
+                                    eprintln!("Viewer {client}: virtual microphone active ({detail})");
+                                } else if !detail.is_empty() {
+                                    eprintln!(
+                                        "Viewer {client}: virtual microphone unavailable ({detail})"
+                                    );
+                                }
+                                mic_capable
+                            }
                             ServerMessage::GamepadRumble { .. } => caps.has(cap::GAMEPAD),
                         };
                         if send_allowed {

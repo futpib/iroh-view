@@ -2988,7 +2988,7 @@ fn ui(
     let mut hold_cheatsheet_was_active = false;
     let mut first_frame_at: Option<Instant> = None;
     let mut post_connect_banner_was_active = false;
-    let mut toast: Option<(String, String, Accent, Instant)> = None;
+    let mut toast: Option<Toast> = None;
     let mut host_status = StreamStatus::Active;
     let mut last_auto_wake: Option<Instant> = None;
     let mut last_stalled_secs: Option<u64> = None;
@@ -3040,6 +3040,7 @@ fn ui(
                 }
                 ServerMessage::Status(status) => {
                     if host_status != status {
+                        eprintln!("Host status: {}", status.log_summary());
                         host_status = status;
                         if !matches!(host_status, StreamStatus::Active) {
                             stream_guard.touch(Instant::now());
@@ -3103,12 +3104,12 @@ fn ui(
                             } else {
                                 format!("Remote source: {detail} (Ctrl+Alt+Shift+U to mute)")
                             };
-                            toast = Some((
-                                "MICROPHONE LIVE (LOCAL -> REMOTE)".into(),
+                            show_toast(
+                                &mut toast,
+                                "MICROPHONE LIVE (LOCAL -> REMOTE)",
                                 sub,
                                 Accent::Coral,
-                                Instant::now(),
-                            ));
+                            );
                         }
                     } else if mic_capture.is_some() {
                         mic_gate.set_enabled(false);
@@ -3117,16 +3118,21 @@ fn ui(
                         for canvas in canvases.values() {
                             canvas.set_status_title(dir, false);
                         }
-                        toast = Some((
-                            "MICROPHONE UNAVAILABLE ON HOST".into(),
+                        show_toast(
+                            &mut toast,
+                            "MICROPHONE UNAVAILABLE ON HOST",
                             if detail.is_empty() {
                                 "Host stopped virtual microphone".into()
                             } else {
                                 detail
                             },
                             Accent::Amber,
-                            Instant::now(),
-                        ));
+                        );
+                    } else if !detail.is_empty() {
+                        eprintln!(
+                            "{}",
+                            Toast::format_log("MICROPHONE UNAVAILABLE ON HOST", &detail)
+                        );
                     }
                 }
                 ServerMessage::GamepadRumble {
@@ -3295,15 +3301,15 @@ fn ui(
                 && canvas.window.grab_input().is_ok()
             {
                 grab_canvas = Some(id);
-                toast = Some((
-                    "INPUT GRABBED".into(),
+                show_toast(
+                    &mut toast,
+                    "INPUT GRABBED",
                     format!(
                         "System hotkeys -> remote  |  {} to release",
                         hotkey_state.config.grab_shortcut_hint()
                     ),
                     Accent::Blue,
-                    Instant::now(),
-                ));
+                );
                 canvas.dirty = true;
             }
         }
@@ -4053,7 +4059,7 @@ fn ui(
                     auto_pick_pending = false;
                     modal = ModalOverlay::None;
                     stream_guard.touch(Instant::now());
-                    toast = Some(selection_toast(&selection, &monitors));
+                    show_selection_toast(&mut toast, &selection, &monitors);
                 }
                 CardAction::ToggleMic => {
                     if mic_capture.is_some() {
@@ -4064,26 +4070,26 @@ fn ui(
                         for canvas in canvases.values() {
                             canvas.set_status_title(dir, false);
                         }
-                        toast = Some((
-                            "MICROPHONE MUTED".into(),
-                            "Viewer microphone capture closed".into(),
+                        show_toast(
+                            &mut toast,
+                            "MICROPHONE MUTED",
+                            "Viewer microphone capture closed",
                             Accent::Blue,
-                            Instant::now(),
-                        ));
+                        );
                     } else if !mic_supported {
-                        toast = Some((
-                            "MICROPHONE UNAVAILABLE".into(),
-                            "Remote host does not support microphone forwarding".into(),
+                        show_toast(
+                            &mut toast,
+                            "MICROPHONE UNAVAILABLE",
+                            "Remote host does not support microphone forwarding",
                             Accent::Amber,
-                            Instant::now(),
-                        ));
+                        );
                     } else if !input_allowed {
-                        toast = Some((
-                            "MICROPHONE BLOCKED".into(),
-                            "Read-only session (--no-input) blocks viewer -> remote mic".into(),
+                        show_toast(
+                            &mut toast,
+                            "MICROPHONE BLOCKED",
+                            "Read-only session (--no-input) blocks viewer -> remote mic",
                             Accent::Amber,
-                            Instant::now(),
-                        ));
+                        );
                     } else {
                         match ViewerMicCapture::start(mic_tx.clone(), mic_gate.clone()) {
                             Ok(cap_handle) => {
@@ -4094,22 +4100,21 @@ fn ui(
                                 for canvas in canvases.values() {
                                     canvas.set_status_title(dir, true);
                                 }
-                                toast = Some((
-                                    "MICROPHONE LIVE (LOCAL -> REMOTE)".into(),
-                                    "Streaming viewer mic to host (Ctrl+Alt+Shift+U to mute)".into(),
+                                show_toast(
+                                    &mut toast,
+                                    "MICROPHONE LIVE (LOCAL -> REMOTE)",
+                                    "Streaming viewer mic to host (Ctrl+Alt+Shift+U to mute)",
                                     Accent::Coral,
-                                    Instant::now(),
-                                ));
+                                );
                             }
                             Err(e) => {
                                 mic_gate.set_enabled(false);
-                                eprintln!("Microphone capture unavailable ({e:#})");
-                                toast = Some((
-                                    "MICROPHONE UNAVAILABLE".into(),
+                                show_toast(
+                                    &mut toast,
+                                    "MICROPHONE UNAVAILABLE",
                                     format!("{e:#}"),
                                     Accent::Amber,
-                                    Instant::now(),
-                                ));
+                                );
                             }
                         }
                     }
@@ -4172,19 +4177,19 @@ fn ui(
                 CardAction::SendRemoteKeys { label, keysyms } => {
                     modal = ModalOverlay::None;
                     if !input_allowed {
-                        toast = Some((
-                            "INPUT DISABLED".into(),
-                            "Read-only session (--no-input) blocks sending keys".into(),
+                        show_toast(
+                            &mut toast,
+                            "INPUT DISABLED",
+                            "Read-only session (--no-input) blocks sending keys",
                             Accent::Amber,
-                            Instant::now(),
-                        ));
+                        );
                     } else if !input_active {
-                        toast = Some((
-                            "INPUT PAUSED".into(),
-                            "Resume input forwarding before sending keys to remote".into(),
+                        show_toast(
+                            &mut toast,
+                            "INPUT PAUSED",
+                            "Resume input forwarding before sending keys to remote",
                             Accent::Amber,
-                            Instant::now(),
-                        ));
+                        );
                     } else if let Some(target_source) = focused
                         .filter(|id| sources.iter().any(|s| s.id == *id))
                         .or_else(|| sources.first().map(|s| s.id))
@@ -4194,19 +4199,14 @@ fn ui(
                         {
                             let _ = commands.try_send(ClientMessage::Input(input_ev));
                         }
-                        toast = Some((
-                            "SENT TO REMOTE".into(),
-                            label,
-                            Accent::Blue,
-                            Instant::now(),
-                        ));
+                        show_toast(&mut toast, "SENT TO REMOTE", label, Accent::Blue);
                     } else {
-                        toast = Some((
-                            "NO REMOTE SOURCE".into(),
-                            "Wait for remote video before sending keys".into(),
+                        show_toast(
+                            &mut toast,
+                            "NO REMOTE SOURCE",
+                            "Wait for remote video before sending keys",
                             Accent::Amber,
-                            Instant::now(),
-                        ));
+                        );
                     }
                 }
                 CardAction::ToggleFullscreen => {
@@ -4217,32 +4217,32 @@ fn ui(
                     for canvas in canvases.values_mut() {
                         canvas.window.set_fullscreen(fullscreen);
                     }
-                    toast = Some((
+                    show_toast(
+                        &mut toast,
                         if fullscreen {
-                            "FULLSCREEN: ON".into()
+                            "FULLSCREEN: ON"
                         } else {
-                            "FULLSCREEN: OFF".into()
+                            "FULLSCREEN: OFF"
                         },
-                        String::new(),
+                        "",
                         Accent::Blue,
-                        Instant::now(),
-                    ));
+                    );
                 }
                 CardAction::ToggleGrab => {
                     if !input_allowed {
-                        toast = Some((
-                            "INPUT READ-ONLY".into(),
-                            "Started with --no-input (or local screen without --input)".into(),
+                        show_toast(
+                            &mut toast,
+                            "INPUT READ-ONLY",
+                            "Started with --no-input (or local screen without --input)",
                             Accent::Amber,
-                            Instant::now(),
-                        ));
+                        );
                     } else if !hotkey_state.config.is_enabled() {
-                        toast = Some((
-                            "CANNOT GRAB INPUT".into(),
-                            "Hotkeys are disabled; enable hotkeys so you can ungrab".into(),
+                        show_toast(
+                            &mut toast,
+                            "CANNOT GRAB INPUT",
+                            "Hotkeys are disabled; enable hotkeys so you can ungrab",
                             Accent::Amber,
-                            Instant::now(),
-                        ));
+                        );
                     } else if grab_canvas.is_some() || grab_desired {
                         grab_desired = false;
                         if let Some(gid) = grab_canvas.take()
@@ -4253,15 +4253,15 @@ fn ui(
                         if input_active {
                             let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
                         }
-                        toast = Some((
-                            "INPUT RELEASED".into(),
+                        show_toast(
+                            &mut toast,
+                            "INPUT RELEASED",
                             format!(
                                 "Local system hotkeys restored  |  {} to grab",
                                 hotkey_state.config.grab_shortcut_hint()
                             ),
                             Accent::Amber,
-                            Instant::now(),
-                        ));
+                        );
                     } else {
                         input_active = true;
                         let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
@@ -4275,24 +4275,24 @@ fn ui(
                                 Ok(()) => {
                                     grab_desired = true;
                                     grab_canvas = Some(id);
-                                    toast = Some((
-                                        "INPUT GRABBED".into(),
+                                    show_toast(
+                                        &mut toast,
+                                        "INPUT GRABBED",
                                         format!(
                                             "System hotkeys -> remote  |  {} to release",
                                             hotkey_state.config.grab_shortcut_hint()
                                         ),
                                         Accent::Blue,
-                                        Instant::now(),
-                                    ));
+                                    );
                                 }
                                 Err(e) => {
                                     grab_desired = false;
-                                    toast = Some((
-                                        "INPUT GRAB FAILED".into(),
+                                    show_toast(
+                                        &mut toast,
+                                        "INPUT GRAB FAILED",
                                         format!("{e:#}"),
                                         Accent::Amber,
-                                        Instant::now(),
-                                    ));
+                                    );
                                 }
                             }
                         }
@@ -4300,12 +4300,12 @@ fn ui(
                 }
                 CardAction::ToggleInput => {
                     if !input_allowed {
-                        toast = Some((
-                            "INPUT READ-ONLY".into(),
-                            "Started with --no-input (or local screen without --input)".into(),
+                        show_toast(
+                            &mut toast,
+                            "INPUT READ-ONLY",
+                            "Started with --no-input (or local screen without --input)",
                             Accent::Amber,
-                            Instant::now(),
-                        ));
+                        );
                     } else {
                         input_active = !input_active;
                         if !input_active {
@@ -4317,20 +4317,20 @@ fn ui(
                             }
                             let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
                         }
-                        toast = Some((
+                        show_toast(
+                            &mut toast,
                             if input_active {
-                                "INPUT FORWARDING: ON".into()
+                                "INPUT FORWARDING: ON"
                             } else {
-                                "INPUT FORWARDING: PAUSED".into()
+                                "INPUT FORWARDING: PAUSED"
                             },
-                            String::new(),
+                            "",
                             if input_active {
                                 Accent::Blue
                             } else {
                                 Accent::Amber
                             },
-                            Instant::now(),
-                        ));
+                        );
                     }
                 }
                 CardAction::ToggleClipboardSend => {
@@ -4344,29 +4344,29 @@ fn ui(
                             for canvas in canvases.values() {
                                 canvas.set_status_title(dir, mic_capture.is_some());
                             }
-                            toast = Some(if enabled {
-                                (
-                                    "CLIPBOARD: TWO-WAY (LOCAL <-> REMOTE)".into(),
-                                    "Local clipboard syncs to remote this session only (Ctrl+Alt+Shift+C to stop)".into(),
+                            if enabled {
+                                show_toast(
+                                    &mut toast,
+                                    "CLIPBOARD: TWO-WAY (LOCAL <-> REMOTE)",
+                                    "Local clipboard syncs to remote this session only (Ctrl+Alt+Shift+C to stop)",
                                     Accent::Amber,
-                                    Instant::now(),
-                                )
+                                );
                             } else {
-                                (
-                                    "CLIPBOARD: REMOTE -> LOCAL ONLY".into(),
-                                    "Safe default restored; local clipboard will not be sent to remote".into(),
+                                show_toast(
+                                    &mut toast,
+                                    "CLIPBOARD: REMOTE -> LOCAL ONLY",
+                                    "Safe default restored; local clipboard will not be sent to remote",
                                     Accent::Blue,
-                                    Instant::now(),
-                                )
-                            });
+                                );
+                            }
                         }
                         Err(reason) => {
-                            toast = Some((
-                                "CLIPBOARD SEND UNAVAILABLE".into(),
-                                reason.into(),
+                            show_toast(
+                                &mut toast,
+                                "CLIPBOARD SEND UNAVAILABLE",
+                                reason,
                                 Accent::Amber,
-                                Instant::now(),
-                            ));
+                            );
                         }
                     }
                 }
@@ -4388,58 +4388,58 @@ fn ui(
                                             "Sent {bytes} bytes (one-shot; continuous local->remote remains OFF)"
                                         )
                                     };
-                                    toast = Some((
-                                        "CLIPBOARD SENT TO REMOTE".into(),
+                                    show_toast(
+                                        &mut toast,
+                                        "CLIPBOARD SENT TO REMOTE",
                                         sub,
                                         Accent::Blue,
-                                        Instant::now(),
-                                    ));
+                                    );
                                 }
                                 Err(OneShotError::Disabled) => {
-                                    toast = Some((
-                                        "CLIPBOARD DISABLED".into(),
-                                        "Clipboard sync is disabled for this session".into(),
+                                    show_toast(
+                                        &mut toast,
+                                        "CLIPBOARD DISABLED",
+                                        "Clipboard sync is disabled for this session",
                                         Accent::Amber,
-                                        Instant::now(),
-                                    ));
+                                    );
                                 }
                                 Err(OneShotError::ReadOnly) => {
-                                    toast = Some((
-                                        "CLIPBOARD SEND BLOCKED".into(),
-                                        "Session is read-only (--no-input)".into(),
+                                    show_toast(
+                                        &mut toast,
+                                        "CLIPBOARD SEND BLOCKED",
+                                        "Session is read-only (--no-input)",
                                         Accent::Amber,
-                                        Instant::now(),
-                                    ));
+                                    );
                                 }
                                 Err(OneShotError::Empty) => {
-                                    toast = Some((
-                                        "CLIPBOARD EMPTY OR NON-TEXT".into(),
-                                        "Only UTF-8 text is supported (images/files ignored)".into(),
+                                    show_toast(
+                                        &mut toast,
+                                        "CLIPBOARD EMPTY OR NON-TEXT",
+                                        "Only UTF-8 text is supported (images/files ignored)",
                                         Accent::Amber,
-                                        Instant::now(),
-                                    ));
+                                    );
                                 }
                                 Err(OneShotError::TooLarge { bytes, max }) => {
-                                    toast = Some((
-                                        "CLIPBOARD TOO LARGE".into(),
+                                    show_toast(
+                                        &mut toast,
+                                        "CLIPBOARD TOO LARGE",
                                         format!(
                                             "{} KB exceeds {} KB limit",
                                             bytes.div_ceil(1024),
                                             max / 1024
                                         ),
                                         Accent::Amber,
-                                        Instant::now(),
-                                    ));
+                                    );
                                 }
                             }
                         }
-                        Err(_) => {
-                            toast = Some((
-                                "CLIPBOARD READ FAILED".into(),
-                                "Could not read local desktop clipboard".into(),
+                        Err(e) => {
+                            show_toast(
+                                &mut toast,
+                                "CLIPBOARD READ FAILED",
+                                format!("Could not read local desktop clipboard: {e:#}"),
                                 Accent::Amber,
-                                Instant::now(),
-                            ));
+                            );
                         }
                     }
                 }
@@ -4506,11 +4506,10 @@ fn ui(
                         } else {
                             detail
                         };
-                        toast = Some((
-                            "AUTO-SELECTED DISPLAY".into(),
+                        toast = Some(Toast::new_unlogged(
+                            "AUTO-SELECTED DISPLAY",
                             hint,
                             Accent::Blue,
-                            Instant::now(),
                         ));
                     }
                     for canvas in canvases.values_mut() {
@@ -4649,7 +4648,7 @@ fn ui(
         }
         if toast
             .as_ref()
-            .is_some_and(|(_, _, _, at)| at.elapsed() >= TOAST_DURATION)
+            .is_some_and(|t| t.at.elapsed() >= TOAST_DURATION)
         {
             toast = None;
             for canvas in canvases.values_mut() {
@@ -4667,6 +4666,15 @@ fn ui(
         }
         let stalled_secs = stream_guard.stalled_secs(sources.is_empty(), &host_status, now);
         if stalled_secs != last_stalled_secs {
+            match (last_stalled_secs, stalled_secs) {
+                (None, Some(secs)) => {
+                    eprintln!("WARNING: video stream stalled ({secs}s without frames)");
+                }
+                (Some(_), None) => {
+                    eprintln!("Video stream resumed");
+                }
+                _ => {}
+            }
             last_stalled_secs = stalled_secs;
             for canvas in canvases.values_mut() {
                 canvas.dirty = true;
@@ -4707,15 +4715,15 @@ fn ui(
                 }),
             }
         };
-        let top_banner = if let Some((ref title, ref sub, accent, _)) = toast {
+        let top_banner = if let Some(ref t) = toast {
             Some(OverlaySpec::TopBanner {
-                title: title.clone(),
-                lines: if sub.is_empty() {
+                title: t.title.clone(),
+                lines: if t.detail.is_empty() {
                     Vec::new()
                 } else {
-                    vec![sub.clone()]
+                    vec![t.detail.clone()]
                 },
-                accent,
+                accent: t.accent,
             })
         } else if post_connect_banner_active
             && !matches!(host_status, StreamStatus::ScreenLocked { .. })
@@ -4790,8 +4798,8 @@ fn ui(
         if let Some(hold_rem) = hotkey_state.next_hold_deadline() {
             timeout = timeout.min(hold_rem);
         }
-        if let Some((_, _, _, at)) = &toast {
-            timeout = timeout.min(TOAST_DURATION.saturating_sub(at.elapsed()));
+        if let Some(t) = &toast {
+            timeout = timeout.min(TOAST_DURATION.saturating_sub(t.at.elapsed()));
         }
         if post_connect_banner_active
             && let Some(first) = first_frame_at
@@ -4862,11 +4870,59 @@ fn ui(
     Ok(stats)
 }
 
+struct Toast {
+    title: String,
+    detail: String,
+    accent: Accent,
+    at: Instant,
+}
+
+impl Toast {
+    fn new_unlogged(title: impl Into<String>, detail: impl Into<String>, accent: Accent) -> Self {
+        Self {
+            title: title.into(),
+            detail: detail.into(),
+            accent,
+            at: Instant::now(),
+        }
+    }
+
+    fn format_log(title: &str, detail: &str) -> String {
+        if detail.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title}: {detail}")
+        }
+    }
+}
+
+fn show_toast(
+    slot: &mut Option<Toast>,
+    title: impl Into<String>,
+    detail: impl Into<String>,
+    accent: Accent,
+) {
+    let title = title.into();
+    let detail = detail.into();
+    eprintln!("{}", Toast::format_log(&title, &detail));
+    *slot = Some(Toast {
+        title,
+        detail,
+        accent,
+        at: Instant::now(),
+    });
+}
+
+fn show_selection_toast(slot: &mut Option<Toast>, selection: &Selection, monitors: &[Source]) {
+    let (title, detail) = selection_toast_text(selection, monitors);
+    show_toast(slot, title, detail, Accent::Blue);
+}
+
 fn hotkey_to_card_action(
     action: HotkeyAction,
     monitors: &[Source],
     active_selection: &Selection,
-    toast: &mut Option<(String, String, Accent, Instant)>,
+    toast: &mut Option<Toast>,
 ) -> Option<CardAction> {
     match action {
         HotkeyAction::SwitchMonitor(index) => {
@@ -4875,24 +4931,24 @@ fn hotkey_to_card_action(
                     m.title.clone(),
                 )))
             } else {
-                *toast = Some((
+                show_toast(
+                    toast,
                     format!("MONITOR {} UNAVAILABLE", index + 1),
                     format!("Host reports {} connected monitor(s)", monitors.len()),
                     Accent::Amber,
-                    Instant::now(),
-                ));
+                );
                 None
             }
         }
         HotkeyAction::SwitchLayout => Some(CardAction::SwitchSelection(Selection::Layout)),
         HotkeyAction::CycleMonitor(delta) => {
             if monitors.is_empty() {
-                *toast = Some((
-                    "NO MONITORS AVAILABLE".into(),
-                    "Host reported no RandR monitors".into(),
+                show_toast(
+                    toast,
+                    "NO MONITORS AVAILABLE",
+                    "Host reported no RandR monitors",
                     Accent::Amber,
-                    Instant::now(),
-                ));
+                );
                 return None;
             }
             let current = match active_selection {
@@ -4929,23 +4985,16 @@ fn hotkey_to_card_action(
     }
 }
 
-fn selection_toast(selection: &Selection, monitors: &[Source]) -> (String, String, Accent, Instant) {
+fn selection_toast_text(selection: &Selection, monitors: &[Source]) -> (String, String) {
     match selection {
         Selection::Screen(name) => {
             if let Some((i, m)) = monitors.iter().enumerate().find(|(_, m)| m.title == *name) {
                 (
                     format!("DISPLAY: {}  [{}/{}]", m.title, i + 1, monitors.len()),
                     format!("{}x{} at ({}, {})", m.width, m.height, m.x, m.y),
-                    Accent::Blue,
-                    Instant::now(),
                 )
             } else {
-                (
-                    format!("DISPLAY: {name}"),
-                    String::new(),
-                    Accent::Blue,
-                    Instant::now(),
-                )
+                (format!("DISPLAY: {name}"), String::new())
             }
         }
         Selection::Layout => {
@@ -4954,20 +5003,10 @@ fn selection_toast(selection: &Selection, monitors: &[Source]) -> (String, Strin
             } else {
                 "Full X11 desktop layout".into()
             };
-            ("FULL LAYOUT".into(), sub, Accent::Blue, Instant::now())
+            ("FULL LAYOUT".into(), sub)
         }
-        Selection::Window(id) => (
-            format!("WINDOW 0x{id:x}"),
-            String::new(),
-            Accent::Blue,
-            Instant::now(),
-        ),
-        Selection::App(app) => (
-            format!("APP: {app}"),
-            String::new(),
-            Accent::Blue,
-            Instant::now(),
-        ),
+        Selection::Window(id) => (format!("WINDOW 0x{id:x}"), String::new()),
+        Selection::App(app) => (format!("APP: {app}"), String::new()),
     }
 }
 
@@ -5671,5 +5710,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn toast_log_formatting_preserves_full_detail() {
+        assert_eq!(
+            Toast::format_log("FULLSCREEN: ON", ""),
+            "FULLSCREEN: ON"
+        );
+        assert_eq!(
+            Toast::format_log(
+                "MICROPHONE UNAVAILABLE ON HOST",
+                "no virtual microphone output device found (install VB-Cable)"
+            ),
+            "MICROPHONE UNAVAILABLE ON HOST: no virtual microphone output device found (install VB-Cable)"
+        );
+
+        let mut slot = None;
+        show_toast(
+            &mut slot,
+            "MICROPHONE UNAVAILABLE ON HOST",
+            "exact error text",
+            Accent::Amber,
+        );
+        let t = slot.expect("toast stored");
+        assert_eq!(t.title, "MICROPHONE UNAVAILABLE ON HOST");
+        assert_eq!(t.detail, "exact error text");
+        assert_eq!(t.accent, Accent::Amber);
     }
 }

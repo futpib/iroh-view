@@ -672,6 +672,44 @@ pub enum StreamStatus {
     MirrorGuardPaused,
 }
 
+impl StreamStatus {
+    /// Concise human-readable description suitable for viewer and host stderr logs.
+    pub fn log_summary(&self) -> String {
+        match self {
+            Self::Active => "active".into(),
+            Self::WindowMinimized { id, title } => {
+                if title.is_empty() {
+                    format!("window minimized or hidden (0x{id:x})")
+                } else {
+                    format!("window minimized or hidden: {title} (0x{id:x})")
+                }
+            }
+            Self::WindowClosed { id } => format!("window closed (0x{id:x})"),
+            Self::AppMinimized { app } => format!("application minimized or hidden: {app}"),
+            Self::WaitingForApp { app } => format!("waiting for application: {app}"),
+            Self::ScreenUnavailable { name } => format!("display unavailable: {name}"),
+            Self::ScreenLocked { locker } => {
+                if locker.is_empty() {
+                    "screen locked".into()
+                } else {
+                    format!("screen locked ({locker})")
+                }
+            }
+            Self::DisplayAsleep => "display asleep (DPMS)".into(),
+            Self::CaptureRetrying { detail } => {
+                if detail.is_empty() {
+                    "capture paused (retrying)".into()
+                } else {
+                    format!("capture paused (retrying): {detail}")
+                }
+            }
+            Self::MirrorGuardPaused => {
+                "mirror guard paused capture (viewer overlaps remote display)".into()
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerMessage {
     Performance(Vec<crate::metrics::HostTiming>),
@@ -2143,5 +2181,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stream_status_log_summary_is_human_readable_for_every_variant() {
+        assert_eq!(StreamStatus::Active.log_summary(), "active");
+        assert_eq!(
+            StreamStatus::WindowMinimized {
+                id: 0x42,
+                title: "ChatGPT".into()
+            }
+            .log_summary(),
+            "window minimized or hidden: ChatGPT (0x42)"
+        );
+        assert_eq!(
+            StreamStatus::WindowMinimized {
+                id: 0x42,
+                title: String::new()
+            }
+            .log_summary(),
+            "window minimized or hidden (0x42)"
+        );
+        assert_eq!(
+            StreamStatus::WindowClosed { id: 0x7 }.log_summary(),
+            "window closed (0x7)"
+        );
+        assert_eq!(
+            StreamStatus::AppMinimized {
+                app: "Firefox".into()
+            }
+            .log_summary(),
+            "application minimized or hidden: Firefox"
+        );
+        assert_eq!(
+            StreamStatus::WaitingForApp {
+                app: "Firefox".into()
+            }
+            .log_summary(),
+            "waiting for application: Firefox"
+        );
+        assert_eq!(
+            StreamStatus::ScreenUnavailable {
+                name: "DP-1".into()
+            }
+            .log_summary(),
+            "display unavailable: DP-1"
+        );
+        assert_eq!(
+            StreamStatus::ScreenLocked {
+                locker: "i3lock".into()
+            }
+            .log_summary(),
+            "screen locked (i3lock)"
+        );
+        assert_eq!(
+            StreamStatus::ScreenLocked {
+                locker: String::new()
+            }
+            .log_summary(),
+            "screen locked"
+        );
+        assert_eq!(
+            StreamStatus::DisplayAsleep.log_summary(),
+            "display asleep (DPMS)"
+        );
+        assert_eq!(
+            StreamStatus::CaptureRetrying {
+                detail: "DXGI_ERROR_ACCESS_LOST".into()
+            }
+            .log_summary(),
+            "capture paused (retrying): DXGI_ERROR_ACCESS_LOST"
+        );
+        assert_eq!(
+            StreamStatus::CaptureRetrying {
+                detail: String::new()
+            }
+            .log_summary(),
+            "capture paused (retrying)"
+        );
+        assert!(
+            StreamStatus::MirrorGuardPaused
+                .log_summary()
+                .contains("mirror guard")
+        );
     }
 }

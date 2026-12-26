@@ -40,9 +40,10 @@ Install `iroh-view` on both machines, then connect:
 # Stream a remote machine (auto-starts a one-shot host over SSH and auto-picks the best monitor)
 iroh-view alice@workstation
 
-# Or explicitly using ssh: / iroh-ssh:
+# Or explicitly using ssh: / iroh-ssh: / pigeons:
 iroh-view view ssh:alice@workstation
 iroh-view view iroh-ssh:alice@ENDPOINT_ID
+iroh-view view pigeons:alice@ENDPOINT_ID
 ```
 
 Common ways to pick what to view:

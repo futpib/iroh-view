@@ -80,7 +80,7 @@ pub enum ConfiguredSelection {
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ViewConfig {
-    /// Default destination (`local`, `ssh:user@host`, `iroh-ssh:user@ID`, or a `[targets.<name>]` key).
+    /// Default destination (`local`, `ssh:user@host`, `iroh-ssh:user@ID`, `pigeons:user@ID`, or a `[targets.<name>]` key).
     pub destination: Option<String>,
     pub session: Option<String>,
     pub remote_binary: Option<String>,
@@ -411,8 +411,9 @@ impl Config {
                 !name.is_empty()
                     && name != "local"
                     && !name.starts_with("ssh:")
-                    && !name.starts_with("iroh-ssh:"),
-                "invalid target preset name {name:?}; cannot be empty, 'local', or start with 'ssh:' / 'iroh-ssh:'"
+                    && !name.starts_with("iroh-ssh:")
+                    && !name.starts_with("pigeons:"),
+                "invalid target preset name {name:?}; cannot be empty, 'local', or start with 'ssh:' / 'iroh-ssh:' / 'pigeons:'"
             );
             target.validate(name)?;
         }
@@ -645,7 +646,7 @@ pub fn starter_template() -> &'static str {
 # escape_key = "ScrollLock"
 
 [view]
-# Default target when omitted on the CLI ("local", "ssh:user@host", "iroh-ssh:user@ID", or a preset name below)
+# Default target when omitted on the CLI ("local", "ssh:user@host", "iroh-ssh:user@ID", "pigeons:user@ID", or a preset name below)
 # destination = "local"
 # session = "auto"
 # remote_binary = "iroh-view"

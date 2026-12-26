@@ -28,7 +28,7 @@ use tokio::process::{Child, Command};
 
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct Target {
-    /// local, user@host, ssh:user@host, iroh-ssh:user@ENDPOINT_ID, or a [targets.<name>] preset from config.toml
+    /// local, user@host, ssh:user@host, iroh-ssh:user@ENDPOINT_ID, pigeons:user@ENDPOINT_ID, or a [targets.<name>] preset from config.toml
     pub destination: Option<String>,
     /// Published graphical session name; required when more than one live session is published (default: auto, starting a one-shot host if none is running).
     #[arg(long)]
@@ -623,11 +623,11 @@ fn build_bootstrap_command(
         }
         Ok((command, Duration::from_secs(30), "local"))
     } else {
-        let (iroh, destination) = parse_ssh_destination(&target.destination)?;
+        let (transport, destination) = parse_ssh_destination(&target.destination)?;
         let mut command = Command::new("ssh");
         command.args(["-T", "-a", "-o", "ClearAllForwardings=yes"]);
-        if iroh {
-            command.args(["-o", "ProxyCommand=iroh-ssh proxy %h"]);
+        if let Some(proxy) = transport.proxy_command() {
+            command.args(["-o", proxy]);
         }
         for option in &target.ssh_option {
             command.arg("-o").arg(option);
@@ -717,19 +717,40 @@ pub async fn connect(target: &ResolvedTarget) -> Result<Peer> {
     })
 }
 
-pub(crate) fn parse_ssh_destination(raw: &str) -> Result<(bool, &str)> {
-    let (iroh, destination) = if let Some(d) = raw.strip_prefix("iroh-ssh:") {
-        (true, d)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SshTransport {
+    Direct,
+    IrohSsh,
+    Pigeons,
+}
+
+impl SshTransport {
+    fn proxy_command(self) -> Option<&'static str> {
+        match self {
+            Self::Direct => None,
+            Self::IrohSsh => Some("ProxyCommand=iroh-ssh proxy %h"),
+            Self::Pigeons => Some("ProxyCommand=pigeons fly --stdio %h"),
+        }
+    }
+}
+
+pub(crate) fn parse_ssh_destination(raw: &str) -> Result<(SshTransport, &str)> {
+    let (transport, destination) = if let Some(d) = raw.strip_prefix("iroh-ssh:") {
+        (SshTransport::IrohSsh, d)
+    } else if let Some(d) = raw.strip_prefix("pigeons:") {
+        (SshTransport::Pigeons, d)
     } else if let Some(d) = raw.strip_prefix("ssh:") {
-        (false, d)
+        (SshTransport::Direct, d)
     } else if let Some((user, host)) = raw.split_once('@')
         && !user.is_empty()
         && !host.is_empty()
         && !user.contains(':')
     {
-        (false, raw)
+        (SshTransport::Direct, raw)
     } else {
-        bail!("target must be local, user@host, ssh:user@host, or iroh-ssh:user@ENDPOINT_ID")
+        bail!(
+            "target must be local, user@host, ssh:user@host, iroh-ssh:user@ENDPOINT_ID, or pigeons:user@ENDPOINT_ID"
+        )
     };
     ensure!(
         !destination.starts_with('-')
@@ -739,19 +760,29 @@ pub(crate) fn parse_ssh_destination(raw: &str) -> Result<(bool, &str)> {
                 .all(|b| b.is_ascii_alphanumeric() || b"@._-:[]".contains(&b)),
         "invalid SSH destination"
     );
-    Ok((iroh, destination))
+    Ok((transport, destination))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn parses_ssh_iroh_ssh_and_bare_user_at_host_destinations() {
-        assert_eq!(parse_ssh_destination("ssh:alice@host").unwrap(), (false, "alice@host"));
-        assert_eq!(parse_ssh_destination("alice@host").unwrap(), (false, "alice@host"));
+    fn parses_ssh_iroh_ssh_pigeons_and_bare_user_at_host_destinations() {
+        assert_eq!(
+            parse_ssh_destination("ssh:alice@host").unwrap(),
+            (SshTransport::Direct, "alice@host")
+        );
+        assert_eq!(
+            parse_ssh_destination("alice@host").unwrap(),
+            (SshTransport::Direct, "alice@host")
+        );
         assert_eq!(
             parse_ssh_destination("iroh-ssh:alice@endpoint123").unwrap(),
-            (true, "alice@endpoint123")
+            (SshTransport::IrohSsh, "alice@endpoint123")
+        );
+        assert_eq!(
+            parse_ssh_destination("pigeons:alice@endpoint123").unwrap(),
+            (SshTransport::Pigeons, "alice@endpoint123")
         );
         assert!(parse_ssh_destination("unknown-preset").is_err());
         assert!(parse_ssh_destination("http:alice@host").is_err());
@@ -887,6 +918,28 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(args.contains(&"ProxyCommand=iroh-ssh proxy %h".to_owned()));
+        assert_eq!(
+            args.last().unwrap(),
+            "iroh-view bootstrap --session desk"
+        );
+
+        let pigeons_target = ResolvedTarget {
+            destination: "pigeons:alice@endpoint123".into(),
+            session: Some("desk".into()),
+            remote_binary: "iroh-view".into(),
+            ssh_option: Vec::new(),
+            no_relay: false,
+        };
+        let (cmd, _, label) =
+            build_bootstrap_command(&pigeons_target, false, "desk", false).unwrap();
+        assert_eq!(label, "SSH");
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"ProxyCommand=pigeons fly --stdio %h".to_owned()));
+        assert!(args.contains(&"alice@endpoint123".to_owned()));
         assert_eq!(
             args.last().unwrap(),
             "iroh-view bootstrap --session desk"

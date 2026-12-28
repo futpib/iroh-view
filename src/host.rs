@@ -7,9 +7,11 @@ use crate::{
     connection,
     hub::{
         EncodeKey, HubOutput as Output, InputArbiter, MicClaim, SharedAudioHub,
-        SharedClipboardHub, SharedMicHub, SingleFlightMap, ViewerId, bitrate_bucket_kbps,
+        SharedClipboardHub, SharedMicHub, SharedWebcamHub, SingleFlightMap, ViewerId, WebcamClaim,
+        bitrate_bucket_kbps,
     },
     protocol::*,
+    webcam,
 };
 use anyhow::{Context, Result, ensure};
 use iroh::{EndpointId, endpoint::Connection};
@@ -224,6 +226,54 @@ impl Drop for HostMicSession {
 struct ActiveHostMic {
     session: HostMicSession,
     _claim: MicClaim,
+}
+
+struct HostWebcamSession {
+    tx: Option<std::sync::mpsc::SyncSender<MediaFrame>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    device_name: String,
+    description: String,
+}
+
+impl HostWebcamSession {
+    fn start(client: EndpointId, width: u32, height: u32, fps: u32) -> Result<Self> {
+        let mut vcam = webcam::VirtualWebcam::new(width, height, fps)?;
+        let device_name = vcam.device_name().to_owned();
+        let description = vcam.description().to_owned();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<MediaFrame>(4);
+        let thread = std::thread::Builder::new()
+            .name("webcam-playback".into())
+            .spawn(move || {
+                while let Ok(frame) = rx.recv() {
+                    if let Err(e) = vcam.push(&frame) {
+                        eprintln!("Viewer {client}: virtual webcam frame decode/write error ({e:#})");
+                    }
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            thread: Some(thread),
+            device_name,
+            description,
+        })
+    }
+}
+
+impl Drop for HostWebcamSession {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Owns an active virtual-webcam session together with its exclusive [`WebcamClaim`].
+/// Field declaration order guarantees `session` (and its PipeWire/`v4l2loopback` `VirtualWebcam`)
+/// is completely torn down BEFORE `_claim` releases ownership back to [`SharedWebcamHub`].
+struct ActiveHostWebcam {
+    session: HostWebcamSession,
+    _claim: WebcamClaim,
 }
 struct ReaderGuard(tokio::task::JoinHandle<()>);
 impl Drop for ReaderGuard {
@@ -878,6 +928,7 @@ struct HostHub {
     audio: SharedAudioHub,
     clipboard: SharedClipboardHub,
     mic: SharedMicHub,
+    webcam: SharedWebcamHub,
     input: InputArbiter,
 }
 
@@ -889,6 +940,7 @@ impl HostHub {
             audio: SharedAudioHub::new(),
             clipboard: SharedClipboardHub::new(),
             mic: SharedMicHub::new(),
+            webcam: SharedWebcamHub::new(),
             input: InputArbiter::new(),
         }
     }
@@ -3228,6 +3280,11 @@ async fn serve(
     let mic_allowed = mic_capable && request.input;
     let mut mic_session: Option<ActiveHostMic> = None;
     let mut mic_reassembler = Reassembler::default();
+    let webcam_capable = caps.has(cap::WEBCAM);
+    let webcam_allowed = webcam_capable && request.input;
+    let mut webcam_session: Option<ActiveHostWebcam> = None;
+    let mut webcam_reassembler = Reassembler::default();
+    let mut webcam_recovery = webcam::WebcamRecoveryGate::default();
     let mut last_logged_status = StreamStatus::Active;
     let min_fec = request.fec;
     let explicit_intra_refresh = request.intra_refresh;
@@ -3671,22 +3728,188 @@ async fn serve(
                             .await?;
                         }
                     }
+                    ClientMessage::SetWebcam {
+                        enabled,
+                        width,
+                        height,
+                        fps,
+                    } => {
+                        if !webcam_capable {
+                            eprintln!(
+                                "Viewer {client}: virtual webcam request ignored (capability not negotiated)"
+                            );
+                            continue;
+                        }
+                        if enabled {
+                            if !webcam_allowed {
+                                let detail = "session is read-only (--no-input)";
+                                eprintln!(
+                                    "Viewer {client}: virtual webcam unavailable ({detail})"
+                                );
+                                write_message(
+                                    &mut send,
+                                    &ServerMessage::WebcamStatus {
+                                        active: false,
+                                        detail: detail.into(),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
+                            if let Some(active) = &webcam_session {
+                                write_message(
+                                    &mut send,
+                                    &ServerMessage::WebcamStatus {
+                                        active: true,
+                                        detail: format!(
+                                            "{} ({})",
+                                            active.session.description, active.session.device_name
+                                        ),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
+                            let claim = match hub.webcam.try_claim(viewer_id, client) {
+                                Ok(claim) => claim,
+                                Err(other_client) => {
+                                    let detail = format!(
+                                        "virtual webcam already in use by viewer {other_client}"
+                                    );
+                                    eprintln!(
+                                        "Viewer {client}: virtual webcam unavailable ({detail})"
+                                    );
+                                    write_message(
+                                        &mut send,
+                                        &ServerMessage::WebcamStatus {
+                                            active: false,
+                                            detail,
+                                        },
+                                    )
+                                    .await?;
+                                    continue;
+                                }
+                            };
+                            let (nw, nh, nfps) = webcam::normalize_webcam_params(width, height, fps);
+                            webcam_reassembler = Reassembler::default();
+                            webcam_recovery = webcam::WebcamRecoveryGate::default();
+                            match tokio::task::spawn_blocking(move || {
+                                HostWebcamSession::start(client, nw, nh, nfps)
+                            })
+                            .await
+                            {
+                                Ok(Ok(session)) => {
+                                    let detail = format!(
+                                        "{} ({}, {}x{}@{}fps)",
+                                        session.description, session.device_name, nw, nh, nfps
+                                    );
+                                    eprintln!("Viewer {client}: virtual webcam active ({detail})");
+                                    webcam_session = Some(ActiveHostWebcam {
+                                        session,
+                                        _claim: claim,
+                                    });
+                                    write_message(
+                                        &mut send,
+                                        &ServerMessage::WebcamStatus {
+                                            active: true,
+                                            detail,
+                                        },
+                                    )
+                                    .await?;
+                                }
+                                Ok(Err(e)) => {
+                                    drop(claim);
+                                    let detail = format!("{e:#}");
+                                    eprintln!(
+                                        "Viewer {client}: virtual webcam unavailable ({detail})"
+                                    );
+                                    write_message(
+                                        &mut send,
+                                        &ServerMessage::WebcamStatus {
+                                            active: false,
+                                            detail,
+                                        },
+                                    )
+                                    .await?;
+                                }
+                                Err(e) => {
+                                    drop(claim);
+                                    let detail = format!("{e:#}");
+                                    eprintln!(
+                                        "Viewer {client}: virtual webcam unavailable ({detail})"
+                                    );
+                                    write_message(
+                                        &mut send,
+                                        &ServerMessage::WebcamStatus {
+                                            active: false,
+                                            detail,
+                                        },
+                                    )
+                                    .await?;
+                                }
+                            }
+                        } else {
+                            if let Some(active) = webcam_session.take() {
+                                let _ = tokio::task::spawn_blocking(move || drop(active)).await;
+                                eprintln!("Viewer {client}: virtual webcam stopped");
+                            }
+                            webcam_reassembler = Reassembler::default();
+                            webcam_recovery = webcam::WebcamRecoveryGate::default();
+                            write_message(
+                                &mut send,
+                                &ServerMessage::WebcamStatus {
+                                    active: false,
+                                    detail: String::new(),
+                                },
+                            )
+                            .await?;
+                        }
+                    }
                     _ => (),
                 }
             }
-            packet = conn.read_datagram(), if mic_allowed => {
+            packet = conn.read_datagram(), if mic_allowed || webcam_allowed => {
                 if let Ok(packet) = packet
-                    && let Some(active) = &mic_session
                     && packet.len() >= HEADER
                 {
                     let channel = MediaChannel::from_wire(u64::from_be_bytes(
                         packet[4..12].try_into().unwrap(),
                     ));
-                    if channel.is_audio()
-                        && let Ok(Some(frame)) = mic_reassembler.push(&packet)
-                        && let Some(mic_tx) = &active.session.tx
+                    if channel.is_audio() {
+                        if let Some(active) = &mic_session
+                            && let Ok(Some(frame)) = mic_reassembler.push(&packet)
+                            && let Some(mic_tx) = &active.session.tx
+                        {
+                            let _ = mic_tx.try_send(frame);
+                        }
+                    } else if channel.is_webcam()
+                        && let Some(active) = &webcam_session
                     {
-                        let _ = mic_tx.try_send(frame);
+                        let now = Instant::now();
+                        let frame_opt = webcam_reassembler.push(&packet).ok().flatten();
+                        let mut need_keyframe = false;
+                        if webcam_reassembler.take_loss_signal().is_some()
+                            && webcam_recovery.on_packet_loss(now)
+                        {
+                            need_keyframe = true;
+                        }
+                        if let Some(frame) = frame_opt {
+                            let decision =
+                                webcam_recovery.observe_frame(frame.sequence, frame.key, now);
+                            if decision.request_keyframe {
+                                need_keyframe = true;
+                            }
+                            if decision.decode
+                                && let Some(cam_tx) = &active.session.tx
+                                && cam_tx.try_send(frame).is_err()
+                                && webcam_recovery.on_decode_error(now)
+                            {
+                                need_keyframe = true;
+                            }
+                        }
+                        if need_keyframe {
+                            let _ = write_message(&mut send, &ServerMessage::WebcamKeyframe).await;
+                        }
                     }
                 }
             }
@@ -3769,6 +3992,17 @@ async fn serve(
                                 }
                                 mic_capable
                             }
+                            ServerMessage::WebcamStatus { active, detail } => {
+                                if *active {
+                                    eprintln!("Viewer {client}: virtual webcam active ({detail})");
+                                } else if !detail.is_empty() {
+                                    eprintln!(
+                                        "Viewer {client}: virtual webcam unavailable ({detail})"
+                                    );
+                                }
+                                webcam_capable
+                            }
+                            ServerMessage::WebcamKeyframe => webcam_capable,
                             ServerMessage::GamepadRumble { .. } => caps.has(cap::GAMEPAD),
                         };
                         if send_allowed {
@@ -3886,6 +4120,9 @@ async fn serve(
     })
     .await;
     if let Some(active) = mic_session.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(active)).await;
+    }
+    if let Some(active) = webcam_session.take() {
         let _ = tokio::task::spawn_blocking(move || drop(active)).await;
     }
     if let Some(lease) = audio_lease.take() {
@@ -4270,9 +4507,12 @@ mod tests {
             capture_thread: Mutex::new(None),
         };
 
+        // Last viewer drops -> atomically marks track dead.
         assert!(track.remove_subscriber_and_mark_dead_if_empty(ViewerId(1)));
         assert!(!track.is_alive());
 
+        // A concurrent viewer attempting to attach to this tearing-down track must be rejected
+        // so `HostTrackHub::subscribe` retries and spawns a fresh live track.
         let (tx2, _rx2) = mpsc::channel(4);
         let (st_tx2, _st_rx2) = std::sync::mpsc::sync_channel(4);
         let err = track.try_add_subscriber(TrackSubscriber {

@@ -879,8 +879,12 @@ hdr = true
             "[view]\nclipboard_send = true\n",
             "[view]\nclipboard_direction = \"two-way\"\n",
             "[view]\nmic = true\n",
+            "[view]\nwebcam = true\n",
+            "[view]\ncamera = true\n",
             "[targets.vm]\ndestination = \"ssh:u@vm\"\nlocal_to_remote = true\n",
             "[targets.vm]\ndestination = \"ssh:u@vm\"\nmic = true\n",
+            "[targets.vm]\ndestination = \"ssh:u@vm\"\nwebcam = true\n",
+            "[targets.vm]\ndestination = \"ssh:u@vm\"\ncamera = true\n",
         ] {
             assert!(
                 Config::parse_toml(forbidden).is_err(),

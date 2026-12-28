@@ -48,7 +48,7 @@ static NEXT_XVFB_OFFSET: AtomicU32 = AtomicU32::new(0);
 
 fn spawn_xvfb() -> Option<XvfbGuard> {
     let base = 300 + (std::process::id() % 30) * 4;
-    for _ in 0..40 {
+    for _ in 0..300 {
         let num = base + NEXT_XVFB_OFFSET.fetch_add(1, Ordering::Relaxed);
         let display = format!(":{num}");
         let sock = format!("/tmp/.X11-unix/X{num}");
@@ -753,6 +753,299 @@ fn e2e_audio_and_optin_mic_virtual_source_over_pipewire_pulse() {
     assert!(
         leaked.is_empty(),
         "virtual microphone leaked after disconnect: {leaked:?}"
+    );
+}
+
+/// Real PipeWire end-to-end test for opt-in viewer webcam (`--webcam` -> host virtual
+/// `"IrohView Webcam"` `Video/Source` node), verifying:
+/// 1. Default OFF (without `--webcam`): zero webcam frames sent, zero virtual webcam nodes created.
+/// 2. Read-only (`--no-input --webcam`): blocked with zero frames sent and zero virtual webcam nodes.
+/// 3. Opt-in (`--input --webcam`): viewer captures from a real PipeWire `Video/Source`, encodes
+///    H.264 over Iroh QUIC, host creates a real PipeWire `"IrohView Webcam"` node, a real PipeWire
+///    consumer (`gst-launch-1.0 pipewiresrc`) receives live decoded frames, and disconnect cleanly
+///    tears down the virtual webcam node with zero leaks.
+#[test]
+fn e2e_optin_webcam_virtual_camera_and_default_rules_over_pipewire() {
+    if !has_command("gst-launch-1.0") || !has_command("pw-cli") {
+        eprintln!("gst-launch-1.0 or pw-cli missing; skipping live webcam e2e test");
+        return;
+    }
+    let Some(xvfb) = spawn_xvfb() else {
+        eprintln!("Xvfb not installed; skipping live webcam e2e test");
+        return;
+    };
+    let orig_rt = std::env::var("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
+    let pw_sock = Path::new(&orig_rt).join("pipewire-0");
+    if !pw_sock.exists() {
+        eprintln!("PipeWire socket missing; skipping live webcam e2e test");
+        return;
+    }
+
+    let list_iroh_webcams = || -> std::collections::BTreeSet<String> {
+        let out = Command::new("pw-cli")
+            .args(["ls", "Node"])
+            .output()
+            .unwrap();
+        let mut names = std::collections::BTreeSet::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("node.name = ") {
+                let name = rest.trim().trim_matches('"');
+                if name.starts_with("iroh_view_webcam_") {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+        names
+    };
+
+    let pid = std::process::id();
+    let test_cam_name = format!("iroh_e2e_cam_{pid}");
+    let sink_props = format!(
+        "p,media.class=Video/Source,media.role=Camera,node.name={test_cam_name},node.description=IrohE2ECam"
+    );
+    let _cam_src = ChildGuard(
+        Command::new("gst-launch-1.0")
+            .args([
+                "-q",
+                "videotestsrc",
+                "is-live=true",
+                "pattern=ball",
+                "!",
+                "video/x-raw,format=I420,width=320,height=240,framerate=30/1",
+                "!",
+                "pipewiresink",
+                &format!("stream-properties={sink_props}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    // Wait for our test PipeWire Video/Source node to register.
+    let wait_deadline = Instant::now() + Duration::from_secs(4);
+    let mut test_cam_ready = false;
+    while Instant::now() < wait_deadline {
+        let out = Command::new("pw-cli").args(["ls", "Node"]).output().unwrap();
+        if String::from_utf8_lossy(&out.stdout).contains(&test_cam_name) {
+            test_cam_ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !test_cam_ready {
+        eprintln!("gst-launch-1.0 pipewiresink did not register test Video/Source; skipping");
+        return;
+    }
+
+    let runtime = private_runtime_dir();
+    let _ = std::os::unix::fs::symlink(&pw_sock, runtime.path().join("pipewire-0"));
+    let pw_lock = Path::new(&orig_rt).join("pipewire-0.lock");
+    if pw_lock.exists() {
+        let _ = std::os::unix::fs::symlink(&pw_lock, runtime.path().join("pipewire-0.lock"));
+    }
+    let stats_dir = tempfile::tempdir().unwrap();
+    let cam_env = format!("pipewire:{test_cam_name}");
+
+    // 1. Default OFF rule: omitting `--webcam` sends 0 frames and creates 0 virtual cameras.
+    let before_default = list_iroh_webcams();
+    let default_stats_path = stats_dir.path().join("webcam_default_off.json");
+    let out_default = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+        .args([
+            "view",
+            "local",
+            "--layout",
+            "--duration",
+            "2",
+            "--input",
+            "--no-audio",
+            "--no-gamepad",
+            "--encoder",
+            "libx264",
+            "--stats",
+        ])
+        .arg(&default_stats_path)
+        .env("DISPLAY", &xvfb.display)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("XDG_SESSION_TYPE", "x11")
+        .env("IROH_VIEW_WEBCAM_SOURCE", &cam_env)
+        .env("IROH_VIEW_VIRTUAL_WEBCAM_DEVICE", "pipewire")
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    assert!(
+        out_default.status.success(),
+        "default-off viewer failed: {}",
+        String::from_utf8_lossy(&out_default.stderr)
+    );
+    let default_stats: Value =
+        serde_json::from_str(&fs::read_to_string(&default_stats_path).unwrap()).unwrap();
+    assert_eq!(
+        default_stats["webcam_frames_sent"].as_u64().unwrap_or(0),
+        0,
+        "default session without --webcam must send 0 webcam frames: {default_stats}"
+    );
+    assert_eq!(
+        default_stats["webcam_packets_sent"].as_u64().unwrap_or(0),
+        0,
+        "default session without --webcam must send 0 webcam packets: {default_stats}"
+    );
+    assert!(
+        list_iroh_webcams().difference(&before_default).next().is_none(),
+        "default session must not create any virtual webcam"
+    );
+
+    // 2. Read-only rule: `--no-input --webcam` blocks webcam forwarding.
+    let ro_stats_path = stats_dir.path().join("webcam_readonly.json");
+    let out_ro = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+        .args([
+            "view",
+            "local",
+            "--layout",
+            "--duration",
+            "2",
+            "--no-input",
+            "--no-audio",
+            "--no-gamepad",
+            "--webcam",
+            "--encoder",
+            "libx264",
+            "--stats",
+        ])
+        .arg(&ro_stats_path)
+        .env("DISPLAY", &xvfb.display)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("XDG_SESSION_TYPE", "x11")
+        .env("IROH_VIEW_WEBCAM_SOURCE", &cam_env)
+        .env("IROH_VIEW_VIRTUAL_WEBCAM_DEVICE", "pipewire")
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    let ro_stderr = String::from_utf8_lossy(&out_ro.stderr);
+    assert!(out_ro.status.success(), "readonly webcam viewer failed: {ro_stderr}");
+    assert!(
+        ro_stderr.contains("WEBCAM BLOCKED"),
+        "expected WEBCAM BLOCKED notice in --no-input session, got stderr: {ro_stderr}"
+    );
+    let ro_stats: Value =
+        serde_json::from_str(&fs::read_to_string(&ro_stats_path).unwrap()).unwrap();
+    assert_eq!(ro_stats["webcam_frames_sent"].as_u64().unwrap_or(0), 0);
+    assert_eq!(ro_stats["webcam_packets_sent"].as_u64().unwrap_or(0), 0);
+
+    // 3. Opt-in live streaming: `--input --webcam` streams H.264 over Iroh QUIC to host's
+    //    PipeWire `"IrohView Webcam"` node, a real `gst-launch-1.0 pipewiresrc` consumer reads
+    //    decoded RGB frames, and disconnect cleanly tears down the virtual camera node.
+    let cams_before = list_iroh_webcams();
+    let live_stats_path = stats_dir.path().join("webcam_live.json");
+    let child = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+        .args([
+            "view",
+            "local",
+            "--layout",
+            "--duration",
+            "5",
+            "--input",
+            "--no-audio",
+            "--no-gamepad",
+            "--webcam",
+            "--encoder",
+            "libx264",
+            "--stats",
+        ])
+        .arg(&live_stats_path)
+        .env("DISPLAY", &xvfb.display)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("XDG_SESSION_TYPE", "x11")
+        .env("IROH_VIEW_WEBCAM_SOURCE", &cam_env)
+        .env("IROH_VIEW_VIRTUAL_WEBCAM_DEVICE", "pipewire")
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Poll for the host's newly created `iroh_view_webcam_*` PipeWire node.
+    let mut created_node: Option<String> = None;
+    let poll_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < poll_deadline {
+        let now_cams = list_iroh_webcams();
+        if let Some(new_node) = now_cams.difference(&cams_before).next() {
+            created_node = Some(new_node.clone());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let created_node = created_node.expect("expected host virtual webcam node in PipeWire");
+
+    // Read real decoded RGB frames out of the host's `IrohView Webcam` node via GStreamer pipewiresrc.
+    let dump_path = stats_dir.path().join("vcam_rgb.raw");
+    let gst_read = Command::new("gst-launch-1.0")
+        .args([
+            "-q",
+            "pipewiresrc",
+            &format!("target-object={created_node}"),
+            "num-buffers=3",
+            "!",
+            "video/x-raw,format=I420,width=320,height=240",
+            "!",
+            "videoconvert",
+            "!",
+            "video/x-raw,format=RGB,width=320,height=240",
+            "!",
+            "filesink",
+            &format!("location={}", dump_path.display()),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        gst_read.status.success(),
+        "pipewiresrc consumer failed reading {created_node}: {}",
+        String::from_utf8_lossy(&gst_read.stderr)
+    );
+    let dumped = fs::read(&dump_path).unwrap();
+    let expected_frame_bytes = 320 * 240 * 3;
+    assert!(
+        dumped.len() >= expected_frame_bytes,
+        "expected >= {expected_frame_bytes} RGB bytes from host virtual webcam, got {}",
+        dumped.len()
+    );
+    assert!(
+        dumped.iter().any(|&b| b > 20),
+        "expected non-black decoded pixels from host virtual webcam"
+    );
+
+    let out_live = child.wait_with_output().unwrap();
+    let live_stderr = String::from_utf8_lossy(&out_live.stderr);
+    assert!(
+        out_live.status.success(),
+        "live webcam viewer failed: {live_stderr}"
+    );
+    let live_stats: Value =
+        serde_json::from_str(&fs::read_to_string(&live_stats_path).unwrap()).unwrap();
+    assert!(
+        live_stats["webcam_frames_sent"].as_u64().unwrap_or(0) > 10,
+        "expected >10 viewer webcam frames over Iroh, got {live_stats}; stderr={live_stderr}"
+    );
+    assert!(
+        live_stats["webcam_packets_sent"].as_u64().unwrap_or(0) > 10,
+        "expected >10 viewer webcam packets over Iroh, got {live_stats}; stderr={live_stderr}"
+    );
+
+    // Virtual host webcam created by this test must be cleanly torn down after disconnect.
+    std::thread::sleep(Duration::from_millis(300));
+    let cams_after = list_iroh_webcams();
+    let leaked: Vec<_> = cams_after.difference(&cams_before).collect();
+    assert!(
+        leaked.is_empty(),
+        "virtual webcam PipeWire node leaked after disconnect: {leaked:?}"
     );
 }
 

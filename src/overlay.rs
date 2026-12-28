@@ -51,6 +51,7 @@ pub enum CardAction {
     ToggleClipboardSend,
     SendClipboardOnce,
     ToggleMic,
+    ToggleWebcam,
     RunHotkey(HotkeyAction),
     ToggleSwitcher,
     ToggleCheatsheet,
@@ -1724,6 +1725,8 @@ pub fn render_switcher_rgba(
     clipboard_can_send: bool,
     mic_live: bool,
     mic_can_send: bool,
+    webcam_live: bool,
+    webcam_can_send: bool,
     hovered: Option<usize>,
     pressed: Option<usize>,
     dpi_scale: f32,
@@ -2079,7 +2082,7 @@ pub fn render_switcher_rgba(
     // Dedicated clipboard & opt-in outbound (local->remote) privacy controls.
     if show_clipboard {
         let clip_y = y + actual_map_h + apps_section_h + px(10.0);
-        let status_color = if mic_live {
+        let status_color = if mic_live || webcam_live {
             Accent::Coral.rgba()
         } else {
             match clipboard_direction {
@@ -2095,7 +2098,17 @@ pub fn render_switcher_rgba(
         } else {
             "MIC: UNAVAILABLE"
         };
-        let status_line = format!("{}  |  {mic_status}", clipboard_direction.status_label());
+        let cam_status = if webcam_live {
+            "CAM: LIVE!"
+        } else if webcam_can_send {
+            "CAM: OFF"
+        } else {
+            "CAM: UNAVAILABLE"
+        };
+        let status_line = format!(
+            "{}  |  {mic_status}  |  {cam_status}",
+            clipboard_direction.status_label()
+        );
         let max_status_chars = (map_w.max(16) / (8 * text_scale).max(1)) as usize;
         let status_clipped: String = status_line.chars().take(max_status_chars).collect();
         draw_text(
@@ -2107,7 +2120,7 @@ pub fn render_switcher_rgba(
             status_color,
         );
         let clip_btn_y = clip_y + 8 * text_scale + px(6.0);
-        let clip_accent = if mic_live {
+        let clip_accent = if mic_live || webcam_live {
             Accent::Coral.rgba()
         } else if clipboard_direction == ClipboardDirection::TwoWay {
             Accent::Amber.rgba()
@@ -2117,9 +2130,9 @@ pub fn render_switcher_rgba(
         let clip_buttons = [
             CardButton {
                 label: match clipboard_direction {
-                    ClipboardDirection::TwoWay => "[C] CLIP->REMOTE: ON!".into(),
+                    ClipboardDirection::TwoWay => "[C] CLIP: 2-WAY!".into(),
                     ClipboardDirection::RemoteToLocalOnly if clipboard_can_send => {
-                        "[C] CLIP->REMOTE: OFF".into()
+                        "[C] CLIP->HOST: OFF".into()
                     }
                     ClipboardDirection::RemoteToLocalOnly => "[C] CLIP: READ-ONLY".into(),
                     ClipboardDirection::Disabled => "[C] CLIP: OFF".into(),
@@ -2128,20 +2141,31 @@ pub fn render_switcher_rgba(
                 primary: clipboard_direction == ClipboardDirection::TwoWay,
             },
             CardButton {
-                label: "[V] SEND CLIP ONCE".into(),
+                label: "[V] SEND CLIP".into(),
                 action: CardAction::SendClipboardOnce,
                 primary: false,
             },
             CardButton {
                 label: if mic_live {
-                    "[U] MIC->REMOTE: LIVE!".into()
+                    "[U] MIC: LIVE!".into()
                 } else if mic_can_send {
-                    "[U] MIC->REMOTE: OFF".into()
-                } else {
                     "[U] MIC: OFF".into()
+                } else {
+                    "[U] MIC: N/A".into()
                 },
                 action: CardAction::ToggleMic,
                 primary: mic_live,
+            },
+            CardButton {
+                label: if webcam_live {
+                    "[W] CAM: LIVE!".into()
+                } else if webcam_can_send {
+                    "[W] CAM: OFF".into()
+                } else {
+                    "[W] CAM: N/A".into()
+                },
+                action: CardAction::ToggleWebcam,
+                primary: webcam_live,
             },
         ];
         draw_button_row(
@@ -2792,12 +2816,14 @@ mod tests {
             true,
             false,
             true,
+            false,
+            true,
             None,
             None,
             2.0,
         );
-        // 2 monitor tiles + 4 footer buttons + 2 app chips + 3 outbound controls (2 clip + 1 mic) = 11 targets
-        assert_eq!(sw_hits.len(), 11);
+        // 2 monitor tiles + 4 footer buttons + 2 app chips + 4 outbound controls (2 clip + 1 mic + 1 cam) = 12 targets
+        assert_eq!(sw_hits.len(), 12);
         assert_eq!(
             sw_hits[0].action,
             CardAction::SwitchSelection(Selection::Screen("DP-0".into()))
@@ -2818,6 +2844,7 @@ mod tests {
         assert_eq!(sw_hits[8].action, CardAction::ToggleClipboardSend);
         assert_eq!(sw_hits[9].action, CardAction::SendClipboardOnce);
         assert_eq!(sw_hits[10].action, CardAction::ToggleMic);
+        assert_eq!(sw_hits[11].action, CardAction::ToggleWebcam);
         assert!(sw_hits[0].x + sw_hits[0].width <= sw_hits[1].x);
         assert!(sw_rgba.chunks_exact(4).any(|p| p == TEXT_PRIMARY));
 
@@ -2968,6 +2995,8 @@ mod tests {
                 false,
                 false,
                 ClipboardDirection::RemoteToLocalOnly,
+                true,
+                false,
                 true,
                 false,
                 true,

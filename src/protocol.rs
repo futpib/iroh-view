@@ -28,7 +28,20 @@ pub enum MediaChannel {
     Video(NonZeroU64),
 }
 
+/// Reserved non-zero uplink channel ID for opt-in viewer webcam video frames.
+/// In the viewer -> host direction, `0` (`MediaChannel::Audio`) carries viewer microphone Opus
+/// packets and `1` (`MediaChannel::webcam()`) carries viewer webcam H.264 frames.
+pub const WEBCAM_CHANNEL_ID: NonZeroU64 = NonZeroU64::MIN;
+
 impl MediaChannel {
+    pub const fn webcam() -> Self {
+        Self::Video(WEBCAM_CHANNEL_ID)
+    }
+
+    pub const fn is_webcam(self) -> bool {
+        matches!(self, Self::Video(id) if id.get() == WEBCAM_CHANNEL_ID.get())
+    }
+
     pub fn video(id: u64) -> Result<Self> {
         let nz = NonZeroU64::new(id)
             .ok_or_else(|| anyhow::anyhow!("video source ID must be non-zero (0 is reserved on the wire for audio)"))?;
@@ -83,6 +96,7 @@ pub mod cap {
     pub const TOUCH: &str = "touch";
     pub const CLIPBOARD: &str = "clipboard";
     pub const MIC: &str = "mic";
+    pub const WEBCAM: &str = "webcam";
     pub const PAUSE_VIDEO: &str = "pause_video";
     pub const AUTO_FPS: &str = "auto_fps";
     pub const AUTO_BITRATE: &str = "auto_bitrate";
@@ -111,6 +125,7 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     cap::TOUCH,
     cap::CLIPBOARD,
     cap::MIC,
+    cap::WEBCAM,
     cap::PAUSE_VIDEO,
     cap::AUTO_FPS,
     cap::AUTO_BITRATE,
@@ -582,6 +597,16 @@ pub enum ClientMessage {
     Clipboard { text: ClipboardText },
     /// Enable or disable opt-in viewer microphone -> host virtual microphone forwarding.
     SetMic { enabled: bool },
+    /// Enable or disable opt-in viewer webcam -> host virtual webcam forwarding.
+    SetWebcam {
+        enabled: bool,
+        #[serde(default)]
+        width: u32,
+        #[serde(default)]
+        height: u32,
+        #[serde(default)]
+        fps: u32,
+    },
     /// Pause or resume host video capture/encoding while all viewer windows are hidden/minimized.
     SetVideoPaused { paused: bool },
     Stop,
@@ -748,6 +773,13 @@ pub enum ServerMessage {
         active: bool,
         detail: String,
     },
+    /// Host acknowledgement/status for opt-in viewer webcam -> host virtual webcam.
+    WebcamStatus {
+        active: bool,
+        detail: String,
+    },
+    /// Request an immediate IDR keyframe from the viewer's webcam encoder (e.g. after packet loss).
+    WebcamKeyframe,
     /// Dual-motor rumble feedback from a host virtual gamepad back to the viewer controller.
     GamepadRumble {
         slot: u8,
@@ -1482,6 +1514,30 @@ mod tests {
         assert_eq!(ch.video_id().map(NonZeroU64::get), Some(42));
         assert!(MediaChannel::Audio.is_audio());
         assert!(!ch.is_audio());
+        let cam = MediaChannel::webcam();
+        assert!(cam.is_webcam());
+        assert!(!cam.is_audio());
+        assert_eq!(MediaChannel::from_wire(cam.to_wire()), cam);
+        assert!(LOCAL_CAPABILITIES.contains(&cap::WEBCAM));
+        let set_cam: ClientMessage = serde_json::from_str(
+            &serde_json::to_string(&ClientMessage::SetWebcam {
+                enabled: true,
+                width: 1280,
+                height: 720,
+                fps: 30,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            set_cam,
+            ClientMessage::SetWebcam {
+                enabled: true,
+                width: 1280,
+                height: 720,
+                fps: 30
+            }
+        ));
     }
 
     #[test]

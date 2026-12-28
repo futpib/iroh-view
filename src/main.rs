@@ -31,6 +31,7 @@ mod uinput;
 #[cfg(unix)]
 mod vaapi;
 mod viewer;
+mod webcam;
 #[cfg(unix)]
 mod wayland;
 #[cfg(unix)]
@@ -229,6 +230,9 @@ struct ViewArgs {
     /// Opt-in: stream the viewer's microphone to a virtual microphone on the remote host (always off by default and never saved in config.toml; toggle live with Ctrl+Alt+Shift+U).
     #[arg(long)]
     mic: bool,
+    /// Opt-in: stream the viewer's webcam to a virtual webcam on the remote host (always off by default and never saved in config.toml; toggle live with Ctrl+Alt+Shift+W).
+    #[arg(long, alias = "camera")]
+    webcam: bool,
     /// Forward keyboard and pointer input (enabled by default for remote connections and local --window/--app/--pick; opt-in for local --screen/--layout).
     #[arg(long, conflicts_with = "no_input")]
     input: bool,
@@ -629,6 +633,7 @@ fn resolve_view_plan(
         audio,
         no_audio,
         mic,
+        webcam,
         input,
         no_input,
         clipboard,
@@ -796,6 +801,7 @@ fn resolve_view_plan(
         fullscreen: bool_override(fullscreen, no_fullscreen, view_cfg.fullscreen, false),
         grab: bool_override(grab, no_grab, view_cfg.grab, false),
         mic,
+        webcam,
         auto_pick_display,
         hotkeys,
         scale_override: view_cfg.scale,
@@ -1511,5 +1517,34 @@ audio = false
                 action: ServiceCommand::Status
             }
         ));
+    }
+
+    #[test]
+    fn webcam_defaults_off_like_mic_and_supports_opt_in_cli_flag_and_alias() {
+        let cfg = config::Config::default();
+        let resolve_cam = |args: &[&str]| {
+            let parsed = Cli::try_parse_default(args).unwrap().command;
+            let Command::View(view_args) = parsed else {
+                panic!("expected View");
+            };
+            let (_, _, _, opts) = resolve_view_plan(&cfg, view_args).unwrap();
+            (opts.mic, opts.webcam)
+        };
+        // Both mic and webcam default OFF for remote and local targets.
+        assert_eq!(resolve_cam(&["iroh-view", "ssh:alice@vm"]), (false, false));
+        assert_eq!(resolve_cam(&["iroh-view", "view", "local"]), (false, false));
+        // Explicit opt-in enables webcam (and --camera alias works).
+        assert_eq!(
+            resolve_cam(&["iroh-view", "ssh:alice@vm", "--webcam"]),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_cam(&["iroh-view", "ssh:alice@vm", "--camera"]),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_cam(&["iroh-view", "ssh:alice@vm", "--mic", "--webcam"]),
+            (true, true)
+        );
     }
 }

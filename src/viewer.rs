@@ -17,6 +17,7 @@ use crate::{
     hotkeys::{HotkeyAction, HotkeyConfig, HotkeyState},
     overlay::{Accent, CardAction},
     protocol::*,
+    webcam,
     window_event::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, WindowEvent},
 };
 use anyhow::{Result, bail, ensure};
@@ -190,6 +191,7 @@ pub struct ViewerOptions {
     pub fullscreen: bool,
     pub grab: bool,
     pub mic: bool,
+    pub webcam: bool,
     pub auto_pick_display: bool,
     pub hotkeys: HotkeyConfig,
     pub scale_override: Option<f32>,
@@ -218,6 +220,8 @@ enum OverlaySpec {
         clipboard_can_send: bool,
         mic_live: bool,
         mic_can_send: bool,
+        webcam_live: bool,
+        webcam_can_send: bool,
     },
     Cheatsheet {
         config: HotkeyConfig,
@@ -344,6 +348,8 @@ struct Stats {
     rendered: u64,
     audio_packets: u64,
     mic_packets_sent: u64,
+    webcam_frames_sent: u64,
+    webcam_packets_sent: u64,
     recovery_requests: u64,
     decode_ms_total: f64,
     sources_seen: Vec<u64>,
@@ -889,11 +895,15 @@ impl Canvas {
         base_title: &str,
         clipboard_direction: ClipboardDirection,
         mic_live: bool,
+        webcam_live: bool,
         grabbed: bool,
     ) -> String {
         let mut title = format!("{base_title} {}", clipboard_direction.title_tag());
         if mic_live {
             title.push_str(" [Mic: LIVE!]");
+        }
+        if webcam_live {
+            title.push_str(" [Cam: LIVE!]");
         }
         if grabbed {
             title.push_str(" [GRABBED]");
@@ -905,11 +915,13 @@ impl Canvas {
         base_title: &str,
         clipboard_direction: ClipboardDirection,
         mic_live: bool,
+        webcam_live: bool,
         width: u32,
         height: u32,
         scale_override: Option<f32>,
     ) -> Result<Self> {
-        let full_title = Self::format_title(base_title, clipboard_direction, mic_live, false);
+        let full_title =
+            Self::format_title(base_title, clipboard_direction, mic_live, webcam_live, false);
         let window = ViewerWindow::new(
             &full_title,
             "IrohView",
@@ -1063,11 +1075,12 @@ void main() {
         }
     }
 
-    fn set_status_title(&self, direction: ClipboardDirection, mic_live: bool) {
+    fn set_status_title(&self, direction: ClipboardDirection, mic_live: bool, webcam_live: bool) {
         self.window.set_title(&Self::format_title(
             &self.base_title,
             direction,
             mic_live,
+            webcam_live,
             self.window.is_grabbed(),
         ));
     }
@@ -1729,6 +1742,8 @@ void main() {
                             clipboard_can_send,
                             mic_live,
                             mic_can_send,
+                            webcam_live,
+                            webcam_can_send,
                         } => crate::overlay::render_switcher_rgba(
                             ow,
                             oh,
@@ -1742,6 +1757,8 @@ void main() {
                             *clipboard_can_send,
                             *mic_live,
                             *mic_can_send,
+                            *webcam_live,
+                            *webcam_can_send,
                             hovered,
                             pressed,
                             self.dpi_scale,
@@ -2437,6 +2454,7 @@ pub async fn run(
         fullscreen,
         grab,
         mic: initial_mic,
+        webcam: initial_webcam,
         auto_pick_display,
         hotkeys,
         scale_override,
@@ -2451,10 +2469,12 @@ pub async fn run(
     let touch_supported = peer.capabilities.has(cap::TOUCH);
     let clipboard_supported = peer.capabilities.has(cap::CLIPBOARD);
     let mic_supported = peer.capabilities.has(cap::MIC);
+    let webcam_supported = peer.capabilities.has(cap::WEBCAM);
     let pause_video_supported = peer.capabilities.has(cap::PAUSE_VIDEO);
     let gamepad_supported = peer.capabilities.has(cap::GAMEPAD);
     let clipboard_gate = Arc::new(ClipboardSendGate::new());
     let mic_gate = Arc::new(audio::MicSendGate::new());
+    let webcam_gate = Arc::new(webcam::WebcamSendGate::new());
     let decode_paused = Arc::new(AtomicBool::new(false));
     write_message(&mut peer.send, &ClientMessage::Subscribe(request.clone())).await?;
     let wake = Arc::new(WakeFd::new()?);
@@ -2463,19 +2483,26 @@ pub async fn run(
     let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeEvent>(32);
     let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<MediaFrame>(8);
     let (mic_tx, mut mic_rx) = mpsc::channel::<MediaFrame>(8);
+    let (webcam_tx, mut webcam_rx) = mpsc::channel::<MediaFrame>(4);
     let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
     let (command_tx, command_rx) = mpsc::channel(256);
     let (source_tx, mut source_rx) =
         tokio::sync::watch::channel(Vec::<std::num::NonZeroU64>::new());
     let conn = peer.conn.clone();
     let mic_conn = peer.conn.clone();
+    let webcam_conn = peer.conn.clone();
     let recovered = Arc::new(AtomicU64::new(0));
     let audio_packets = Arc::new(AtomicU64::new(0));
     let mic_packets_sent = Arc::new(AtomicU64::new(0));
+    let webcam_frames_sent = Arc::new(AtomicU64::new(0));
+    let webcam_packets_sent = Arc::new(AtomicU64::new(0));
     let network_recovered = recovered.clone();
     let network_audio_packets = audio_packets.clone();
     let mic_packets_tx = mic_packets_sent.clone();
     let mic_gate_tx = mic_gate.clone();
+    let webcam_frames_tx = webcam_frames_sent.clone();
+    let webcam_packets_tx = webcam_packets_sent.clone();
+    let webcam_gate_tx = webcam_gate.clone();
 
     let decode_shared = Arc::new(Mutex::new(DecodeShared::default()));
     let decode_pref_atomic = Arc::new(AtomicU8::new(0));
@@ -2682,11 +2709,13 @@ pub async fn run(
 
     let writer_clipboard_gate = clipboard_gate.clone();
     let writer_mic_gate = mic_gate.clone();
+    let writer_webcam_gate = webcam_gate.clone();
     let writer = tokio::spawn(run_outbound_writer(
         peer.send,
         command_rx,
         writer_clipboard_gate,
         writer_mic_gate,
+        writer_webcam_gate,
     ));
 
     let mic_sender = tokio::spawn(async move {
@@ -2711,6 +2740,36 @@ pub async fn run(
         }
     });
 
+    let webcam_sender = tokio::spawn(async move {
+        while let Some(frame) = webcam_rx.recv().await {
+            // Hard wire-level enforcement: drop any viewer webcam datagram unless opt-in is active.
+            if !webcam_gate_tx.is_enabled() {
+                continue;
+            }
+            let Some(mtu) = webcam_conn.max_datagram_size() else {
+                continue;
+            };
+            if let Ok(packets) = fragments(&frame, mtu) {
+                let mut sent_all = true;
+                for packet in packets {
+                    if !webcam_gate_tx.is_enabled() {
+                        sent_all = false;
+                        break;
+                    }
+                    if webcam_conn.send_datagram(packet).is_ok() {
+                        webcam_packets_tx.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        sent_all = false;
+                        break;
+                    }
+                }
+                if sent_all {
+                    webcam_frames_tx.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    });
+
     let result = tokio::task::block_in_place(|| {
         ui(
             control_rx,
@@ -2721,6 +2780,8 @@ pub async fn run(
             clipboard_gate,
             mic_tx,
             mic_gate,
+            webcam_tx,
+            webcam_gate,
             decode_paused,
             wake,
             &request,
@@ -2728,6 +2789,7 @@ pub async fn run(
             fullscreen,
             grab,
             initial_mic,
+            initial_webcam,
             auto_pick_display,
             hotkeys,
             scale_override,
@@ -2735,6 +2797,7 @@ pub async fn run(
             touch_supported,
             clipboard_supported,
             mic_supported,
+            webcam_supported,
             pause_video_supported,
             gamepad_supported,
         )
@@ -2761,6 +2824,7 @@ pub async fn run(
     network.abort();
     writer.abort();
     mic_sender.abort();
+    webcam_sender.abort();
     let _ = decode_thread.join();
     if let Some(audio) = audio_thread {
         let _ = audio.join();
@@ -2772,6 +2836,8 @@ pub async fn run(
     stats.fec_recovered_frames = recovered.load(Ordering::Relaxed);
     stats.audio_packets = audio_packets.load(Ordering::Relaxed);
     stats.mic_packets_sent = mic_packets_sent.load(Ordering::Relaxed);
+    stats.webcam_frames_sent = webcam_frames_sent.load(Ordering::Relaxed);
+    stats.webcam_packets_sent = webcam_packets_sent.load(Ordering::Relaxed);
     if let Some((kind, rtt)) = path {
         stats.selected_path = kind;
         stats.path_rtt_ms = Some(rtt);
@@ -2828,11 +2894,84 @@ impl Drop for ViewerMicCapture {
     }
 }
 
+struct ViewerWebcamCapture {
+    stop: Arc<AtomicBool>,
+    keyframe_requested: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    width: u32,
+    height: u32,
+    fps: u32,
+    description: String,
+}
+
+impl ViewerWebcamCapture {
+    fn start(
+        webcam_tx: mpsc::Sender<MediaFrame>,
+        webcam_gate: Arc<webcam::WebcamSendGate>,
+    ) -> Result<Self> {
+        let mut capture = webcam::WebcamCapture::new()?;
+        let width = capture.width();
+        let height = capture.height();
+        let fps = capture.fps();
+        let description = capture.description().to_owned();
+        let stop = Arc::new(AtomicBool::new(false));
+        let keyframe_requested = Arc::new(AtomicBool::new(true));
+        let stop_w = stop.clone();
+        let kf_w = keyframe_requested.clone();
+        let thread = std::thread::Builder::new()
+            .name("webcam-capture".into())
+            .spawn(move || {
+                while !stop_w.load(Ordering::Acquire) {
+                    let force_kf = kf_w.swap(false, Ordering::AcqRel);
+                    match capture.next_encoded(force_kf) {
+                        Ok(Some(frame)) => {
+                            if webcam_gate.is_enabled() {
+                                let _ = webcam_tx.try_send(frame);
+                            }
+                        }
+                        Ok(None) => {
+                            if force_kf {
+                                kf_w.store(true, Ordering::Release);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("Webcam capture stopped ({e:#})");
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            keyframe_requested,
+            thread: Some(thread),
+            width,
+            height,
+            fps,
+            description,
+        })
+    }
+
+    fn request_keyframe(&self) {
+        self.keyframe_requested.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for ViewerWebcamCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 async fn run_outbound_writer<W: tokio::io::AsyncWrite + Unpin>(
     mut send: W,
     mut command_rx: mpsc::Receiver<ClientMessage>,
     clipboard_gate: Arc<ClipboardSendGate>,
     mic_gate: Arc<audio::MicSendGate>,
+    webcam_gate: Arc<webcam::WebcamSendGate>,
 ) {
     while let Some(message) = command_rx.recv().await {
         // Hard wire-level enforcement: drop outbound local clipboard data unless
@@ -2843,6 +2982,13 @@ async fn run_outbound_writer<W: tokio::io::AsyncWrite + Unpin>(
         // Hard wire-level enforcement: never request remote virtual mic activation unless the
         // session's opt-in microphone gate is explicitly enabled.
         if matches!(message, ClientMessage::SetMic { enabled: true }) && !mic_gate.is_enabled() {
+            continue;
+        }
+        // Hard wire-level enforcement: never request remote virtual webcam activation unless the
+        // session's opt-in webcam gate is explicitly enabled.
+        if matches!(message, ClientMessage::SetWebcam { enabled: true, .. })
+            && !webcam_gate.is_enabled()
+        {
             continue;
         }
         if write_message(&mut send, &message).await.is_err() {
@@ -2861,6 +3007,8 @@ fn ui(
     clipboard_gate: Arc<ClipboardSendGate>,
     mic_tx: mpsc::Sender<MediaFrame>,
     mic_gate: Arc<audio::MicSendGate>,
+    webcam_tx: mpsc::Sender<MediaFrame>,
+    webcam_gate: Arc<webcam::WebcamSendGate>,
     decode_paused: Arc<AtomicBool>,
     wake: Arc<WakeFd>,
     request: &StreamRequest,
@@ -2868,6 +3016,7 @@ fn ui(
     initial_fullscreen: bool,
     initial_grab: bool,
     initial_mic: bool,
+    initial_webcam: bool,
     auto_pick_display: bool,
     hotkey_config: HotkeyConfig,
     scale_override: Option<f32>,
@@ -2875,6 +3024,7 @@ fn ui(
     touch_supported: bool,
     clipboard_supported: bool,
     mic_supported: bool,
+    webcam_supported: bool,
     pause_video_supported: bool,
     gamepad_supported: bool,
 ) -> Result<Stats> {
@@ -2957,6 +3107,9 @@ fn ui(
     let mic_can_send = mic_supported && input_allowed;
     let mut mic_capture: Option<ViewerMicCapture> = None;
     let mut pending_initial_mic = initial_mic;
+    let webcam_can_send = webcam_supported && input_allowed;
+    let mut webcam_capture: Option<ViewerWebcamCapture> = None;
+    let mut pending_initial_webcam = initial_webcam;
     let mut window_focused = drm_presenter.is_some();
     let gamepad_worker = if request.gamepad && gamepad_supported && input_allowed {
         match crate::gamepad::ViewerGamepadManager::start(commands.clone(), window_focused) {
@@ -3055,7 +3208,7 @@ fn ui(
                         if !matches!(host_status, StreamStatus::Active) {
                             stream_guard.touch(Instant::now());
                             if drm_presenter.is_none() && canvases.is_empty() {
-                                let mut canvas = Canvas::new("IrohView", clipboard.direction(), mic_capture.is_some(), 1280, 720, scale_override)?;
+                                let mut canvas = Canvas::new("IrohView", clipboard.direction(), mic_capture.is_some(), webcam_capture.is_some(), 1280, 720, scale_override)?;
                                 canvas.set_cursor_mode(input_active, request.local_isolated_input);
                                 if fullscreen {
                                     canvas.window.set_fullscreen(true);
@@ -3130,7 +3283,7 @@ fn ui(
                         mic_capture = None;
                         let dir = clipboard.direction();
                         for canvas in canvases.values() {
-                            canvas.set_status_title(dir, false);
+                            canvas.set_status_title(dir, false, webcam_capture.is_some());
                         }
                         show_toast(
                             &mut toast,
@@ -3147,6 +3300,56 @@ fn ui(
                             "{}",
                             Toast::format_log("MICROPHONE UNAVAILABLE ON HOST", &detail)
                         );
+                    }
+                }
+                ServerMessage::WebcamStatus { active, detail } => {
+                    if active {
+                        if let Some(cam) = &webcam_capture {
+                            cam.request_keyframe();
+                            let stop_suffix = hotkey_state
+                                .config
+                                .webcam_shortcut_hint()
+                                .map(|h| format!(" ({h} to stop)"))
+                                .unwrap_or_default();
+                            let sub = if detail.is_empty() {
+                                format!("Viewer webcam streaming to remote host{stop_suffix}")
+                            } else {
+                                format!("Remote camera: {detail}{stop_suffix}")
+                            };
+                            show_toast(
+                                &mut toast,
+                                "WEBCAM LIVE (LOCAL -> REMOTE)",
+                                sub,
+                                Accent::Coral,
+                            );
+                        }
+                    } else if webcam_capture.is_some() {
+                        webcam_gate.set_enabled(false);
+                        webcam_capture = None;
+                        let dir = clipboard.direction();
+                        for canvas in canvases.values() {
+                            canvas.set_status_title(dir, mic_capture.is_some(), false);
+                        }
+                        show_toast(
+                            &mut toast,
+                            "WEBCAM UNAVAILABLE ON HOST",
+                            if detail.is_empty() {
+                                "Host stopped virtual webcam".into()
+                            } else {
+                                detail
+                            },
+                            Accent::Amber,
+                        );
+                    } else if !detail.is_empty() {
+                        eprintln!(
+                            "{}",
+                            Toast::format_log("WEBCAM UNAVAILABLE ON HOST", &detail)
+                        );
+                    }
+                }
+                ServerMessage::WebcamKeyframe => {
+                    if let Some(cam) = &webcam_capture {
+                        cam.request_keyframe();
                     }
                 }
                 ServerMessage::GamepadRumble {
@@ -3214,7 +3417,15 @@ fn ui(
                             && let std::collections::hash_map::Entry::Vacant(entry) =
                                 canvases.entry(0)
                         {
-                            let mut canvas = Canvas::new("IrohView", clipboard.direction(), mic_capture.is_some(), 1280, 720, scale_override)?;
+                            let mut canvas = Canvas::new(
+                                "IrohView",
+                                clipboard.direction(),
+                                mic_capture.is_some(),
+                                webcam_capture.is_some(),
+                                1280,
+                                720,
+                                scale_override,
+                            )?;
                             canvas.set_cursor_mode(input_active, request.local_isolated_input);
                             if fullscreen {
                                 canvas.window.set_fullscreen(true);
@@ -3248,6 +3459,7 @@ fn ui(
                                 if separate { &source.title } else { "IrohView" },
                                 clipboard.direction(),
                                 mic_capture.is_some(),
+                                webcam_capture.is_some(),
                                 if separate { source.width } else { 1280 },
                                 if separate { source.height } else { 720 },
                                 scale_override,
@@ -3322,7 +3534,11 @@ fn ui(
                 && canvas.window.grab_input().is_ok()
             {
                 grab_canvas = Some(id);
-                canvas.set_status_title(clipboard.direction(), mic_capture.is_some());
+                canvas.set_status_title(
+                    clipboard.direction(),
+                    mic_capture.is_some(),
+                    webcam_capture.is_some(),
+                );
                 show_toast(
                     &mut toast,
                     "INPUT GRABBED",
@@ -3342,6 +3558,10 @@ fn ui(
         if pending_initial_mic {
             pending_initial_mic = false;
             pending_actions.push_back(CardAction::ToggleMic);
+        }
+        if pending_initial_webcam {
+            pending_initial_webcam = false;
+            pending_actions.push_back(CardAction::ToggleWebcam);
         }
         let canvas_count = canvases.len();
         for (&canvas_id, canvas) in canvases.iter_mut() {
@@ -3427,7 +3647,11 @@ fn ui(
                         canvas.dirty = true;
                     } else if grab_canvas == Some(canvas_id) {
                         canvas.window.ungrab_input();
-                        canvas.set_status_title(clipboard.direction(), mic_capture.is_some());
+                        canvas.set_status_title(
+                    clipboard.direction(),
+                    mic_capture.is_some(),
+                    webcam_capture.is_some(),
+                );
                         grab_canvas = None;
                         grab_desired = false;
                         hotkey_state.reset();
@@ -3439,7 +3663,11 @@ fn ui(
                 }
                 if matches!(event, WindowEvent::Unmap) && grab_canvas == Some(canvas_id) {
                     canvas.window.ungrab_input();
-                    canvas.set_status_title(clipboard.direction(), mic_capture.is_some());
+                    canvas.set_status_title(
+                    clipboard.direction(),
+                    mic_capture.is_some(),
+                    webcam_capture.is_some(),
+                );
                     grab_canvas = None;
                     grab_desired = false;
                     hotkey_state.reset();
@@ -4071,6 +4299,8 @@ fn ui(
                             bail!("input channel unavailable");
                         }
                         Err(mpsc::error::TrySendError::Full(msg)) => {
+                            // Drop coalescable pointer motion under transient backpressure;
+                            // deliver state-changing keys/buttons/touch reliably so inputs never stick.
                             if !matches!(msg, ClientMessage::Input(Input::Motion { .. })) {
                                 commands
                                     .blocking_send(msg)
@@ -4141,7 +4371,7 @@ fn ui(
                         let _ = commands.try_send(ClientMessage::SetMic { enabled: false });
                         let dir = clipboard.direction();
                         for canvas in canvases.values() {
-                            canvas.set_status_title(dir, false);
+                            canvas.set_status_title(dir, false, webcam_capture.is_some());
                         }
                         show_toast(
                             &mut toast,
@@ -4171,7 +4401,7 @@ fn ui(
                                 let _ = commands.try_send(ClientMessage::SetMic { enabled: true });
                                 let dir = clipboard.direction();
                                 for canvas in canvases.values() {
-                                    canvas.set_status_title(dir, true);
+                                    canvas.set_status_title(dir, true, webcam_capture.is_some());
                                 }
                                 let mute_suffix = hotkey_state
                                     .config
@@ -4190,6 +4420,85 @@ fn ui(
                                 show_toast(
                                     &mut toast,
                                     "MICROPHONE UNAVAILABLE",
+                                    format!("{e:#}"),
+                                    Accent::Amber,
+                                );
+                            }
+                        }
+                    }
+                }
+                CardAction::ToggleWebcam => {
+                    if webcam_capture.is_some() {
+                        webcam_gate.set_enabled(false);
+                        webcam_capture = None;
+                        let _ = commands.try_send(ClientMessage::SetWebcam {
+                            enabled: false,
+                            width: 0,
+                            height: 0,
+                            fps: 0,
+                        });
+                        let dir = clipboard.direction();
+                        for canvas in canvases.values() {
+                            canvas.set_status_title(dir, mic_capture.is_some(), false);
+                        }
+                        show_toast(
+                            &mut toast,
+                            "WEBCAM STOPPED",
+                            "Viewer webcam capture closed",
+                            Accent::Blue,
+                        );
+                    } else if !webcam_supported {
+                        show_toast(
+                            &mut toast,
+                            "WEBCAM UNAVAILABLE",
+                            "Remote host does not support webcam forwarding",
+                            Accent::Amber,
+                        );
+                    } else if !input_allowed {
+                        show_toast(
+                            &mut toast,
+                            "WEBCAM BLOCKED",
+                            "Read-only session (--no-input) blocks viewer -> remote webcam",
+                            Accent::Amber,
+                        );
+                    } else {
+                        match ViewerWebcamCapture::start(webcam_tx.clone(), webcam_gate.clone()) {
+                            Ok(cap_handle) => {
+                                let w = cap_handle.width;
+                                let h = cap_handle.height;
+                                let f = cap_handle.fps;
+                                let desc = cap_handle.description.clone();
+                                webcam_gate.set_enabled(true);
+                                webcam_capture = Some(cap_handle);
+                                let _ = commands.try_send(ClientMessage::SetWebcam {
+                                    enabled: true,
+                                    width: w,
+                                    height: h,
+                                    fps: f,
+                                });
+                                let dir = clipboard.direction();
+                                for canvas in canvases.values() {
+                                    canvas.set_status_title(dir, mic_capture.is_some(), true);
+                                }
+                                let stop_suffix = hotkey_state
+                                    .config
+                                    .webcam_shortcut_hint()
+                                    .map(|h| format!(" ({h} to stop)"))
+                                    .unwrap_or_default();
+                                show_toast(
+                                    &mut toast,
+                                    "WEBCAM LIVE (LOCAL -> REMOTE)",
+                                    format!(
+                                        "Streaming {desc} ({w}x{h}@{f}fps) to host{stop_suffix}"
+                                    ),
+                                    Accent::Coral,
+                                );
+                            }
+                            Err(e) => {
+                                webcam_gate.set_enabled(false);
+                                show_toast(
+                                    &mut toast,
+                                    "WEBCAM UNAVAILABLE",
                                     format!("{e:#}"),
                                     Accent::Amber,
                                 );
@@ -4327,7 +4636,11 @@ fn ui(
                             && let Some(canvas) = canvases.get_mut(&gid)
                         {
                             canvas.window.ungrab_input();
-                            canvas.set_status_title(clipboard.direction(), mic_capture.is_some());
+                            canvas.set_status_title(
+                    clipboard.direction(),
+                    mic_capture.is_some(),
+                    webcam_capture.is_some(),
+                );
                         }
                         if input_active {
                             let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
@@ -4357,6 +4670,7 @@ fn ui(
                                     canvas.set_status_title(
                                         clipboard.direction(),
                                         mic_capture.is_some(),
+                                        webcam_capture.is_some(),
                                     );
                                     show_toast(
                                         &mut toast,
@@ -4400,6 +4714,7 @@ fn ui(
                                 canvas.set_status_title(
                                     clipboard.direction(),
                                     mic_capture.is_some(),
+                                    webcam_capture.is_some(),
                                 );
                             }
                             let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
@@ -4429,7 +4744,11 @@ fn ui(
                             }
                             let dir = clipboard.direction();
                             for canvas in canvases.values() {
-                                canvas.set_status_title(dir, mic_capture.is_some());
+                                canvas.set_status_title(
+                                    dir,
+                                    mic_capture.is_some(),
+                                    webcam_capture.is_some(),
+                                );
                             }
                             if enabled {
                                 let stop_suffix = hotkey_state
@@ -4793,6 +5112,8 @@ fn ui(
                     clipboard_can_send: clipboard.can_send_to_remote(),
                     mic_live: mic_capture.is_some(),
                     mic_can_send,
+                    webcam_live: webcam_capture.is_some(),
+                    webcam_can_send,
                 }),
                 ModalOverlay::Cheatsheet { query, selected } => Some(OverlaySpec::Cheatsheet {
                     config: hotkey_state.config.clone(),
@@ -4826,6 +5147,33 @@ fn ui(
                 title: format!("HOTKEYS ({})", hotkey_state.config.style.label()),
                 lines,
                 accent: Accent::Blue,
+            })
+        } else if mic_capture.is_some()
+            && webcam_capture.is_some()
+            && clipboard.direction() == ClipboardDirection::TwoWay
+        {
+            Some(OverlaySpec::CornerBadge {
+                label: "MIC+CAM: LIVE + CLIP: 2-WAY  [CLICK TO STOP CAM]".into(),
+                accent: Accent::Coral,
+                action: CardAction::ToggleWebcam,
+            })
+        } else if mic_capture.is_some() && webcam_capture.is_some() {
+            Some(OverlaySpec::CornerBadge {
+                label: "MIC+CAM: LIVE  [CLICK TO STOP CAM]".into(),
+                accent: Accent::Coral,
+                action: CardAction::ToggleWebcam,
+            })
+        } else if webcam_capture.is_some() && clipboard.direction() == ClipboardDirection::TwoWay {
+            Some(OverlaySpec::CornerBadge {
+                label: "CAM: LIVE + CLIP: 2-WAY  [CLICK TO STOP CAM]".into(),
+                accent: Accent::Coral,
+                action: CardAction::ToggleWebcam,
+            })
+        } else if webcam_capture.is_some() {
+            Some(OverlaySpec::CornerBadge {
+                label: "CAM: LIVE  [CLICK TO STOP]".into(),
+                accent: Accent::Coral,
+                action: CardAction::ToggleWebcam,
             })
         } else if mic_capture.is_some() && clipboard.direction() == ClipboardDirection::TwoWay {
             Some(OverlaySpec::CornerBadge {
@@ -5083,6 +5431,7 @@ fn hotkey_to_card_action(
         HotkeyAction::ToggleClipboardSend => Some(CardAction::ToggleClipboardSend),
         HotkeyAction::SendClipboardOnce => Some(CardAction::SendClipboardOnce),
         HotkeyAction::ToggleMic => Some(CardAction::ToggleMic),
+        HotkeyAction::ToggleWebcam => Some(CardAction::ToggleWebcam),
         HotkeyAction::Quit => Some(CardAction::CloseViewer),
     }
 }
@@ -5441,14 +5790,16 @@ mod tests {
             let (tx, rx) = mpsc::channel(16);
             let gate = Arc::new(ClipboardSendGate::new());
             let mic_gate = Arc::new(audio::MicSendGate::new());
+            let webcam_gate = Arc::new(webcam::WebcamSendGate::new());
             let writer_task = tokio::spawn(run_outbound_writer(
                 client_write,
                 rx,
                 gate.clone(),
                 mic_gate.clone(),
+                webcam_gate.clone(),
             ));
 
-            // 1. Default state: outbound host->guest clipboard and un-gated mic enable MUST be
+            // 1. Default state: outbound host->guest clipboard and un-gated mic/webcam enable MUST be
             //    dropped before the wire.
             tx.send(ClientMessage::Clipboard {
                 text: ClipboardText::new("host-secret-password".into()).unwrap(),
@@ -5456,11 +5807,19 @@ mod tests {
             .await
             .unwrap();
             tx.send(ClientMessage::SetMic { enabled: true }).await.unwrap();
+            tx.send(ClientMessage::SetWebcam {
+                enabled: true,
+                width: 640,
+                height: 480,
+                fps: 30,
+            })
+            .await
+            .unwrap();
             tx.send(ClientMessage::Keyframe(1)).await.unwrap();
             let first: ClientMessage = read_message(&mut server_read).await.unwrap();
             assert!(
                 matches!(first, ClientMessage::Keyframe(1)),
-                "expected blocked clipboard/mic to never reach wire, got {first:?}"
+                "expected blocked clipboard/mic/webcam to never reach wire, got {first:?}"
             );
 
             // 1b. Explicit mic opt-in allows SetMic(true) and SetMic(false) to reach wire.
@@ -5477,6 +5836,44 @@ mod tests {
             assert!(
                 matches!(mic_off, ClientMessage::SetMic { enabled: false }),
                 "expected SetMic(false), got {mic_off:?}"
+            );
+
+            // 1c. Explicit webcam opt-in allows SetWebcam(true) and SetWebcam(false) to reach wire.
+            webcam_gate.set_enabled(true);
+            tx.send(ClientMessage::SetWebcam {
+                enabled: true,
+                width: 1280,
+                height: 720,
+                fps: 30,
+            })
+            .await
+            .unwrap();
+            let cam_on: ClientMessage = read_message(&mut server_read).await.unwrap();
+            assert!(
+                matches!(
+                    cam_on,
+                    ClientMessage::SetWebcam {
+                        enabled: true,
+                        width: 1280,
+                        height: 720,
+                        fps: 30
+                    }
+                ),
+                "expected opted-in SetWebcam(true), got {cam_on:?}"
+            );
+            webcam_gate.set_enabled(false);
+            tx.send(ClientMessage::SetWebcam {
+                enabled: false,
+                width: 0,
+                height: 0,
+                fps: 0,
+            })
+            .await
+            .unwrap();
+            let cam_off: ClientMessage = read_message(&mut server_read).await.unwrap();
+            assert!(
+                matches!(cam_off, ClientMessage::SetWebcam { enabled: false, .. }),
+                "expected SetWebcam(false), got {cam_off:?}"
             );
 
             // 2. Explicit one-shot permit sends exactly ONE clipboard message, then blocks again.
@@ -5844,19 +6241,33 @@ mod tests {
     #[test]
     fn canvas_format_title_preserves_clipboard_mic_and_grab_indicators_together() {
         assert_eq!(
-            Canvas::format_title("IrohView", ClipboardDirection::RemoteToLocalOnly, false, false),
+            Canvas::format_title(
+                "IrohView",
+                ClipboardDirection::RemoteToLocalOnly,
+                false,
+                false,
+                false
+            ),
             "IrohView [Clip: Remote->Local]"
         );
         assert_eq!(
-            Canvas::format_title("IrohView", ClipboardDirection::TwoWay, false, true),
+            Canvas::format_title("IrohView", ClipboardDirection::TwoWay, false, false, true),
             "IrohView [Clip: TWO-WAY!] [GRABBED]"
         );
         assert_eq!(
-            Canvas::format_title("IrohView", ClipboardDirection::TwoWay, true, true),
+            Canvas::format_title("IrohView", ClipboardDirection::TwoWay, true, false, true),
             "IrohView [Clip: TWO-WAY!] [Mic: LIVE!] [GRABBED]"
         );
         assert_eq!(
-            Canvas::format_title("IrohView", ClipboardDirection::Disabled, true, false),
+            Canvas::format_title("IrohView", ClipboardDirection::TwoWay, true, true, true),
+            "IrohView [Clip: TWO-WAY!] [Mic: LIVE!] [Cam: LIVE!] [GRABBED]"
+        );
+        assert_eq!(
+            Canvas::format_title("IrohView", ClipboardDirection::Disabled, false, true, false),
+            "IrohView [Clip: Off] [Cam: LIVE!]"
+        );
+        assert_eq!(
+            Canvas::format_title("IrohView", ClipboardDirection::Disabled, true, false, false),
             "IrohView [Clip: Off] [Mic: LIVE!]"
         );
     }

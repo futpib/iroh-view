@@ -17,9 +17,9 @@ SSH is used only to authenticate and authorize a fresh one-time [Iroh](https://i
 - **10-bit, HDR10, and YUV 4:4:4** — crisp full-chroma text mode (`--yuv444`) and BT.2020 PQ HDR (`--hdr`)
 - **Stream a monitor, full multi-monitor layout, single window, or whole app** — live monitor switching and spatial Display Switcher without reconnecting
 - **Automatic quality, FPS, and bitrate** — negotiates display refresh rates, scales the adaptive bitrate ceiling with resolution (up to 80 Mbps at 4K60), adapts preset tier and Reed–Solomon FEC to live load and packet loss, and drops to idle when screens are static or the viewer is hidden
-- **Audio with silence suppression** — 48 kHz Opus desktop audio (PulseAudio/PipeWire on Linux, WASAPI loopback/render on Windows) plus opt-in viewer microphone forwarding (`--mic`)
+- **Audio &amp; webcam with privacy-first opt-in** — 48 kHz Opus desktop audio (PulseAudio/PipeWire on Linux, WASAPI loopback/render on Windows), plus opt-in viewer microphone (`--mic`) and viewer webcam (`--webcam` via V4L2/PipeWire → host PipeWire `Video/Source` or `v4l2loopback`) forwarding
 - **Full input &amp; peripherals** — keyboard, pointer, system-hotkey grab, lock-screen unlock (`/dev/uinput` on Linux, `SendInput` + `Winlogon` detection on Windows), multitouch (`WM_POINTER*` / `InjectTouchInput` on Windows), and automatic hotplug Xbox 360 gamepad forwarding with rumble (`evdev`/`uinput` on Linux, XInput + optional `ViGEmClient.dll` on Windows)
-- **Privacy-first defaults** — remote → local clipboard only by default (local → remote is opt-in per session), microphone always off by default, and automatic hall-of-mirrors masking (`WDA_EXCLUDEFROMCAPTURE` on Windows)
+- **Privacy-first defaults** — remote → local clipboard only by default (local → remote is opt-in per session), microphone and webcam always off by default, and automatic hall-of-mirrors masking (`WDA_EXCLUDEFROMCAPTURE` on Windows)
 
 ## Installation
 
@@ -120,13 +120,14 @@ Shortcuts default to **Moonlight/Sunshine style** (`Ctrl+Alt+Shift+...`). You ca
 | `Ctrl+Alt+Shift+V` | Send local clipboard text to host **once** |
 | `Ctrl+Alt+Shift+C` | Toggle per-session two-way (`local ↔ remote`) clipboard sync |
 | `Ctrl+Alt+Shift+U` | Toggle per-session viewer microphone → host virtual mic |
+| `Ctrl+Alt+Shift+W` | Toggle per-session viewer webcam → host virtual webcam |
 | `Ctrl+Alt+Shift+Q` | Quit viewer |
 
 ## Privacy & Security Defaults
 
 - **SSH authentication, zero standing tokens:** Each connection authorizes a fresh ephemeral Iroh public identity for 30 seconds over SSH (or local user-owned Unix socket). Unauthorized Iroh peers are rejected.
 - **Clipboard is remote → local only by default:** Copying on the remote machine updates your local clipboard; your local clipboard is never read or sent to the host unless you explicitly press `Ctrl+Alt+Shift+V` (one-shot) or `Ctrl+Alt+Shift+C` (current session only, never saved to config, shown with an amber badge). Plain UTF-8 text up to 256 KiB only; contents are never logged.
-- **Microphone is always off by default:** Opt in per session with `--mic` or `Ctrl+Alt+Shift+U` (never persisted in `config.toml`; shown with a coral `MIC: LIVE` badge and torn down immediately on mute).
+- **Microphone and webcam are always off by default:** Opt in per session with `--mic` / `Ctrl+Alt+Shift+U` or `--webcam` (`--camera`) / `Ctrl+Alt+Shift+W` (never persisted in `config.toml`; blocked in `--no-input` read-only sessions; shown with a coral `LIVE` badge and torn down immediately on stop/mute).
 - **Local loopback safety:** Audio and gamepad forwarding default to off for same-machine targets to prevent feedback loops and duplicate controllers, and mirror guard masks overlapping viewer windows during screen capture.
 
 ## Configuration
@@ -177,6 +178,7 @@ Connect to a saved preset with `iroh-view view work` (or `iroh-view work`). CLI 
 | `--fec <0..50>` | Minimum Reed–Solomon forward error correction percentage |
 | `--no-input` / `--no-audio` / `--no-clipboard` / `--no-gamepad` | Disable individual subsystems for a session |
 | `--mic` | Enable viewer microphone → host virtual microphone for this session |
+| `--webcam` (`--camera`) | Enable viewer webcam → host virtual webcam for this session |
 | `--no-relay` | Require direct P2P connectivity (pass on both host and viewer) |
 | `--stats <FILE>` | Write JSON session telemetry (path/RTT, FPS, encode/decode/present timings, QP, VBV) on exit |
 
@@ -192,6 +194,9 @@ Connect to a saved preset with `iroh-view view work` (or `iroh-view work`). CLI 
 | `IROH_VIEW_IDLE_SKIP=0` | Host | Disable static-frame and audio silence skipping (useful for benchmarks) |
 | `IROH_VIEW_AUDIO_SOURCE=<NAME>` | Host | Select a specific PulseAudio/PipeWire monitor source |
 | `IROH_VIEW_MIC_SOURCE=<NAME>` | Viewer | Select a specific viewer microphone source |
+| `IROH_VIEW_WEBCAM_SOURCE=<DEV\|pipewire:NAME>` | Viewer | Select a specific viewer webcam (`/dev/videoN` or `pipewire:<name>`) |
+| `IROH_VIEW_WEBCAM_SIZE=<WxH>` / `IROH_VIEW_WEBCAM_FPS=<N>` / `IROH_VIEW_WEBCAM_BITRATE=<KBPS>` | Viewer | Override viewer webcam capture resolution, FPS, or H.264 bitrate |
+| `IROH_VIEW_VIRTUAL_WEBCAM_DEVICE=<pipewire\|v4l2\|/dev/videoN>` | Host | Select host virtual webcam backend (`pipewire` `Video/Source` or `v4l2loopback`) |
 | `IROH_VIEW_RENDERER=egl\|glx\|drm` | Viewer | Override viewer presentation backend (`drm` enables direct KMS scanout on a VT) |
 | `IROH_VIEW_GPU_IMPORT=0` | Viewer | Disable zero-copy EGL/CUDA texture import |
 | `IROH_VIEW_CONGESTION=cubic\|bbr3` | Host | Select QUIC congestion controller (`cubic` default, `bbr3` experimental) |

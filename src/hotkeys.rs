@@ -281,6 +281,7 @@ const CHORD_RESERVED_KEYS: &[(&str, u64, &str)] = &[
     ("V", 0x76, "Send Clipboard Once"),
     ("C", 0x63, "Toggle Local->Remote Clip"),
     ("U", 0x75, "Toggle Mic -> Remote"),
+    ("W", 0x77, "Toggle Webcam -> Remote"),
     ("H", 0x68, "Hotkey Cheatsheet"),
     ("/", 0x2f, "Hotkey Cheatsheet"),
     ("Q", 0x71, "Quit Viewer"),
@@ -449,6 +450,16 @@ impl HotkeyConfig {
         }
     }
 
+    /// Short human-readable label for the active webcam toggle hotkey (for toast prompts).
+    pub fn webcam_shortcut_hint(&self) -> Option<String> {
+        match (self.chord, self.escape_key) {
+            (Some(c), Some(e)) => Some(format!("{}+W or {}+W", c.display(), e.label)),
+            (Some(c), None) => Some(format!("{}+W", c.display())),
+            (None, Some(e)) => Some(format!("{}+W", e.label)),
+            (None, None) => None,
+        }
+    }
+
     /// Short human-readable label for the active two-way clipboard toggle hotkey (for toast prompts).
     pub fn clipboard_toggle_shortcut_hint(&self) -> Option<String> {
         match (self.chord, self.escape_key) {
@@ -529,6 +540,11 @@ impl HotkeyConfig {
             "Toggle Mic -> Remote",
             fmt("U", "U"),
             Some(HotkeyAction::ToggleMic),
+        );
+        push(
+            "Toggle Webcam -> Remote",
+            fmt("W", "W"),
+            Some(HotkeyAction::ToggleWebcam),
         );
         let help_bind = match (self.chord, self.escape_key) {
             (Some(c), Some(e)) => {
@@ -655,7 +671,7 @@ impl HotkeyConfig {
                         e.label
                     ),
                     format!(
-                        "[X] Fullscreen   [Z / Tap {}] Grab   [V/C] Clip   [U] Mic   [H] Help",
+                        "[X] Fullscreen   [Z / Tap {}] Grab   [V/C] Clip   [U] Mic   [W] Cam   [H] Help",
                         e.label
                     ),
                 ]
@@ -664,7 +680,7 @@ impl HotkeyConfig {
                 let p = c.display();
                 vec![
                     format!("{p}:  [F1-F12 / 1-9] Screen   [0] Layout   [M] Switcher"),
-                    "[X] Fullscreen   [Z] Grab   [V/C] Clip   [U] Mic   [H] Help".into(),
+                    "[X] Fullscreen   [Z] Grab   [V/C] Clip   [U] Mic   [W] Cam   [H] Help".into(),
                 ]
             }
             (None, Some(e)) => {
@@ -672,7 +688,7 @@ impl HotkeyConfig {
                 vec![
                     format!("{k}:  [1-9 / F1-F12] Screen   [0] Layout   [M] Switcher"),
                     format!(
-                        "[F] Fullscreen   [Tap {k}] Grab   [V/C] Clip   [U] Mic   [Hold {k}] Help"
+                        "[F] Fullscreen   [Tap {k}] Grab   [V/C] Clip   [U] Mic   [W] Cam   [Hold {k}] Help"
                     ),
                 ]
             }
@@ -695,6 +711,7 @@ pub enum HotkeyAction {
     ToggleClipboardSend,
     SendClipboardOnce,
     ToggleMic,
+    ToggleWebcam,
     Quit,
 }
 
@@ -848,6 +865,8 @@ pub fn map_action_keysym(keysym: u64, reverse_tab: bool) -> Option<HotkeyAction>
         0x56 | 0x76 => Some(HotkeyAction::SendClipboardOnce),
         // U/u -> Toggle opt-in viewer microphone -> remote virtual microphone
         0x55 | 0x75 => Some(HotkeyAction::ToggleMic),
+        // W/w -> Toggle opt-in viewer webcam -> remote virtual webcam
+        0x57 | 0x77 => Some(HotkeyAction::ToggleWebcam),
         // Q/q -> Quit viewer
         0x51 | 0x71 => Some(HotkeyAction::Quit),
         _ => None,
@@ -946,6 +965,12 @@ mod tests {
         assert_eq!(
             state.handle_key(0x75, 30, mods, true),
             (true, Some(HotkeyAction::ToggleMic))
+        );
+
+        // Ctrl+Alt+Shift+W -> toggle opt-in viewer webcam -> remote virtual webcam
+        assert_eq!(
+            state.handle_key(0x77, 25, mods, true),
+            (true, Some(HotkeyAction::ToggleWebcam))
         );
 
         // Plain X without chord passes through to remote host.
@@ -1056,6 +1081,10 @@ mod tests {
         let mic = cfg.filtered_cheatsheet_entries("MIC");
         assert_eq!(mic.len(), 1);
         assert_eq!(mic[0].action, Some(HotkeyAction::ToggleMic));
+
+        let cam = cfg.filtered_cheatsheet_entries("webcam");
+        assert_eq!(cam.len(), 1);
+        assert_eq!(cam[0].action, Some(HotkeyAction::ToggleWebcam));
 
         // Multi-token filter across label + shortcut.
         let clip_once = cfg.filtered_cheatsheet_entries("clip v");
@@ -1170,12 +1199,17 @@ mod tests {
         let ml = HotkeyConfig::resolve(Some("moonlight"), None, None).unwrap();
         assert_eq!(ml.mic_shortcut_hint().as_deref(), Some("Ctrl+Alt+Shift+U"));
         assert_eq!(
+            ml.webcam_shortcut_hint().as_deref(),
+            Some("Ctrl+Alt+Shift+W")
+        );
+        assert_eq!(
             ml.clipboard_toggle_shortcut_hint().as_deref(),
             Some("Ctrl+Alt+Shift+C")
         );
 
         let lg = HotkeyConfig::resolve(Some("looking-glass"), None, Some("F12")).unwrap();
         assert_eq!(lg.mic_shortcut_hint().as_deref(), Some("F12+U"));
+        assert_eq!(lg.webcam_shortcut_hint().as_deref(), Some("F12+W"));
         assert_eq!(lg.clipboard_toggle_shortcut_hint().as_deref(), Some("F12+C"));
 
         let both = HotkeyConfig::resolve(Some("both"), Some("super+alt"), Some("F12")).unwrap();
@@ -1184,12 +1218,17 @@ mod tests {
             Some("Alt+Super+U or F12+U")
         );
         assert_eq!(
+            both.webcam_shortcut_hint().as_deref(),
+            Some("Alt+Super+W or F12+W")
+        );
+        assert_eq!(
             both.clipboard_toggle_shortcut_hint().as_deref(),
             Some("Alt+Super+C or F12+C")
         );
 
         let none = HotkeyConfig::resolve(Some("none"), None, None).unwrap();
         assert_eq!(none.mic_shortcut_hint(), None);
+        assert_eq!(none.webcam_shortcut_hint(), None);
         assert_eq!(none.clipboard_toggle_shortcut_hint(), None);
     }
 }

@@ -12,6 +12,8 @@
 //!   the host and all connected viewers synchronized without feedback loops.
 //! - [`SharedMicHub`]: exclusive host virtual-microphone ownership with clean release on mute
 //!   or disconnect and explicit owner reporting when busy.
+//! - [`SharedWebcamHub`]: exclusive host virtual-webcam ownership with clean release on stop
+//!   or disconnect and explicit owner reporting when busy.
 
 use crate::{
     audio,
@@ -743,6 +745,54 @@ impl Drop for MicClaim {
     }
 }
 
+/// Arbitrates exclusive ownership of the host's virtual webcam across concurrent viewers.
+#[derive(Default)]
+pub struct SharedWebcamHub {
+    owner: Arc<Mutex<Option<MicOwner>>>,
+}
+
+impl SharedWebcamHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attempt to claim exclusive host virtual-webcam ownership for `viewer`.
+    /// Returns `Err(other_client)` if another viewer already holds the virtual webcam.
+    pub fn try_claim(
+        &self,
+        viewer: ViewerId,
+        client: EndpointId,
+    ) -> std::result::Result<WebcamClaim, EndpointId> {
+        let mut guard = self.owner.lock().unwrap();
+        if let Some(existing) = guard.as_ref()
+            && existing.viewer != viewer
+        {
+            return Err(existing.client);
+        }
+        *guard = Some(MicOwner { viewer, client });
+        Ok(WebcamClaim {
+            viewer,
+            owner: self.owner.clone(),
+        })
+    }
+}
+
+/// RAII claim releasing virtual-webcam ownership automatically on stop, error, or disconnect.
+#[derive(Debug)]
+pub struct WebcamClaim {
+    viewer: ViewerId,
+    owner: Arc<Mutex<Option<MicOwner>>>,
+}
+
+impl Drop for WebcamClaim {
+    fn drop(&mut self) {
+        let mut guard = self.owner.lock().unwrap();
+        if guard.as_ref().is_some_and(|o| o.viewer == self.viewer) {
+            *guard = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1066,5 +1116,30 @@ mod tests {
         assert!(c5);
         assert_eq!(t3.id, 3);
         assert!(!Arc::ptr_eq(&t1, &t3));
+    }
+
+    #[test]
+    fn shared_webcam_hub_enforces_exclusive_ownership_and_releases_on_drop() {
+        let hub = SharedWebcamHub::new();
+        let a_id = ViewerId(10);
+        let b_id = ViewerId(20);
+        let a_ep = iroh::SecretKey::from_bytes(&[1u8; 32]).public();
+        let b_ep = iroh::SecretKey::from_bytes(&[2u8; 32]).public();
+
+        let claim_a = hub.try_claim(a_id, a_ep).expect("first viewer claims webcam");
+        assert_eq!(
+            hub.try_claim(b_id, b_ep).unwrap_err(),
+            a_ep,
+            "second viewer must be rejected with current owner's EndpointId"
+        );
+        // Same viewer re-claiming succeeds cleanly.
+        let _claim_a2 = hub.try_claim(a_id, a_ep).unwrap();
+        drop(claim_a);
+        drop(_claim_a2);
+
+        // Once released, second viewer claims cleanly.
+        let claim_b = hub.try_claim(b_id, b_ep).expect("webcam should be free after drop");
+        assert_eq!(hub.try_claim(a_id, a_ep).unwrap_err(), b_ep);
+        drop(claim_b);
     }
 }

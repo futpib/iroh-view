@@ -216,6 +216,15 @@ impl Drop for HostMicSession {
         }
     }
 }
+
+/// Owns an active virtual-microphone session together with its exclusive [`MicClaim`].
+/// Field declaration order guarantees `session` (and its PipeWire/WASAPI `VirtualMic`) is
+/// completely torn down BEFORE `_claim` releases ownership back to [`SharedMicHub`], on every
+/// exit path including `?` early returns and panics.
+struct ActiveHostMic {
+    session: HostMicSession,
+    _claim: MicClaim,
+}
 struct ReaderGuard(tokio::task::JoinHandle<()>);
 impl Drop for ReaderGuard {
     fn drop(&mut self) {
@@ -506,6 +515,8 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
     let grants: Grants = Arc::default();
     let hub = Arc::new(HostHub::new());
     let limit = Arc::new(Semaphore::new(8));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut client_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     eprintln!(
         "Publishing session {name}; {display_kind} {display_name}; version {APP_VERSION}; endpoint {}",
         endpoint.id()
@@ -516,6 +527,7 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
+            Some(_) = client_tasks.join_next(), if !client_tasks.is_empty() => {}
             accept = listener.accept() => {
                 let (mut socket, _) = accept?;
                 if socket.peer_cred()?.uid() != unsafe { libc::geteuid() } { continue; }
@@ -544,19 +556,25 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
                 let Ok(permit) = limit.clone().try_acquire_owned() else { incoming.refuse(); continue };
                 let grants = grants.clone();
                 let hub = hub.clone();
-                tokio::spawn(async move {
+                let client_shutdown = shutdown_rx.clone();
+                client_tasks.spawn(async move {
                     let _permit = permit;
                     let result: Result<()> = async {
                         let conn = tokio::time::timeout(Duration::from_secs(10), incoming).await??;
                         let grant = grants.lock().unwrap().remove(&conn.remote_id()).filter(|g| g.issued.elapsed() < Duration::from_secs(30));
                         let Some(grant) = grant else { conn.close(1u32.into(), b"SSH or local bootstrap required"); return Ok(()); };
-                        serve(conn, hub, grant.app_version, grant.capabilities).await
+                        serve(conn, hub, grant.app_version, grant.capabilities, client_shutdown).await
                     }.await;
                     if let Err(e) = result { eprintln!("client: {e:#}"); }
                 });
             }
         }
     }
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while client_tasks.join_next().await.is_some() {}
+    })
+    .await;
     endpoint.close().await;
     Ok(())
 }
@@ -607,6 +625,8 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
     let grants: Grants = Arc::default();
     let hub = Arc::new(HostHub::new());
     let limit = Arc::new(Semaphore::new(8));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut client_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     eprintln!(
         "Publishing session {name}; {display_kind} {display_name}; version {APP_VERSION}; endpoint {}",
         endpoint.id()
@@ -617,6 +637,7 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
+            Some(_) = client_tasks.join_next(), if !client_tasks.is_empty() => {}
             connected = server.connect() => {
                 connected?;
                 let mut client_pipe = server;
@@ -647,19 +668,25 @@ pub async fn run(session: Option<String>, no_relay: bool) -> Result<()> {
                 let Ok(permit) = limit.clone().try_acquire_owned() else { incoming.refuse(); continue };
                 let grants = grants.clone();
                 let hub = hub.clone();
-                tokio::spawn(async move {
+                let client_shutdown = shutdown_rx.clone();
+                client_tasks.spawn(async move {
                     let _permit = permit;
                     let result: Result<()> = async {
                         let conn = tokio::time::timeout(Duration::from_secs(10), incoming).await??;
                         let grant = grants.lock().unwrap().remove(&conn.remote_id()).filter(|g| g.issued.elapsed() < Duration::from_secs(30));
                         let Some(grant) = grant else { conn.close(1u32.into(), b"SSH or local bootstrap required"); return Ok(()); };
-                        serve(conn, hub, grant.app_version, grant.capabilities).await
+                        serve(conn, hub, grant.app_version, grant.capabilities, client_shutdown).await
                     }.await;
                     if let Err(e) = result { eprintln!("client: {e:#}"); }
                 });
             }
         }
     }
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while client_tasks.join_next().await.is_some() {}
+    })
+    .await;
     endpoint.close().await;
     Ok(())
 }
@@ -732,13 +759,19 @@ pub async fn run_oneshot(
 
     if let Some(conn) = authorized_conn {
         let hub = Arc::new(HostHub::new());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let serve_fut = serve(conn, hub, viewer_version, viewer_capabilities, shutdown_rx);
+        tokio::pin!(serve_fut);
         tokio::select! {
-            result = serve(conn, hub, viewer_version, viewer_capabilities) => {
+            result = &mut serve_fut => {
                 if let Err(e) = result {
                     eprintln!("client: {e:#}");
                 }
             }
-            _ = &mut shutdown => (),
+            _ = &mut shutdown => {
+                let _ = shutdown_tx.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(5), serve_fut).await;
+            }
         }
     }
     endpoint.close().await;
@@ -820,13 +853,19 @@ pub async fn run_oneshot_over_pipe(pipe_path: &str, no_relay: bool) -> Result<()
 
     if let Some(conn) = authorized_conn {
         let hub = Arc::new(HostHub::new());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let serve_fut = serve(conn, hub, request.app_version, request.capabilities, shutdown_rx);
+        tokio::pin!(serve_fut);
         tokio::select! {
-            result = serve(conn, hub, request.app_version, request.capabilities) => {
+            result = &mut serve_fut => {
                 if let Err(e) = result {
                     eprintln!("client: {e:#}");
                 }
             }
-            _ = &mut shutdown => (),
+            _ = &mut shutdown => {
+                let _ = shutdown_tx.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(5), serve_fut).await;
+            }
         }
     }
     endpoint.close().await;
@@ -1356,35 +1395,47 @@ impl SharedTrack {
         let _ = self.warmup_frames.fetch_max(1, Ordering::AcqRel);
     }
 
-    fn add_subscriber(&self, sub: TrackSubscriber) {
+    fn try_add_subscriber(&self, sub: TrackSubscriber) -> std::result::Result<(), TrackSubscriber> {
         let cached_cursor = if sub.send_cursor {
             self.latest_cursor_shape.lock().unwrap().clone()
         } else {
             None
         };
-        if let Some(shape) = cached_cursor {
-            let _ = sub.tx.try_send(Output::Control(ServerMessage::CursorShape {
-                width: shape.width,
-                height: shape.height,
-                xhot: shape.xhot,
-                yhot: shape.yhot,
-                rgba: shape.rgba,
-            }));
-        }
         {
             let mut subs = self.subscribers.lock().unwrap();
+            if !self.alive.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+                return Err(sub);
+            }
+            if let Some(shape) = cached_cursor {
+                let _ = sub.tx.try_send(Output::Control(ServerMessage::CursorShape {
+                    width: shape.width,
+                    height: shape.height,
+                    xhot: shape.xhot,
+                    yhot: shape.yhot,
+                    rgba: shape.rgba,
+                }));
+            }
             subs.retain(|s| s.viewer != sub.viewer);
             subs.push(sub);
         }
         // Wake idle-skip immediately and emit a fresh IDR keyframe for the joining/switching viewer.
         self.keyframe.store(true, Ordering::Release);
         let _ = self.warmup_frames.fetch_max(2, Ordering::AcqRel);
+        Ok(())
     }
 
-    fn remove_subscriber(&self, viewer: ViewerId) -> usize {
+    /// Remove `viewer` and atomically mark the track dead (`alive = false`) under the
+    /// `subscribers` lock if no subscribers remain, preventing a concurrent `try_add_subscriber`
+    /// from attaching to a track that is entering teardown.
+    fn remove_subscriber_and_mark_dead_if_empty(&self, viewer: ViewerId) -> bool {
         let mut subs = self.subscribers.lock().unwrap();
         subs.retain(|s| s.viewer != viewer);
-        subs.len()
+        if subs.is_empty() {
+            self.alive.store(false, Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
 
     fn stop_and_join(&self) {
@@ -1988,13 +2039,18 @@ impl SharedTrack {
                 drop(capture);
 
                 if let Some(error) = fatal_err {
-                    shared_cap.alive.store(false, Ordering::Release);
+                    {
+                        let subs = shared_cap.subscribers.lock().unwrap();
+                        shared_cap.alive.store(false, Ordering::Release);
+                        for sub in subs.iter() {
+                            let _ = sub.status_tx.try_send(SharedTrackEvent::FatalError {
+                                source_id,
+                                error: error.clone(),
+                            });
+                        }
+                    }
                     let cur_key = shared_cap.key.lock().unwrap().clone();
                     hub_cap.remove_if_same(&cur_key, &shared_cap);
-                    notify_subscribers(
-                        &shared_cap.subscribers,
-                        SharedTrackEvent::FatalError { source_id, error },
-                    );
                 }
             })
             .map_err(|e| TrackSpawnErrInfo::Fatal(format!("{e:#}")))?;
@@ -2049,30 +2105,39 @@ impl HostTrackHub {
             status_tx,
             send_cursor,
         });
-        let hub_clone = self.clone();
-        let (track, created) = self
-            .tracks
-            .get_or_try_init(
-                key.clone(),
-                |t| t.is_alive(),
-                || {
-                    let sub = pending_sub.take().unwrap();
-                    SharedTrack::spawn(hub_clone, key, source, bitrate, sub)
-                },
-            )
-            .map_err(TrackSpawnError::from)?;
+        loop {
+            let hub_clone = self.clone();
+            let key_for_init = key.clone();
+            let source_for_init = source.clone();
+            let (track, created) = self
+                .tracks
+                .get_or_try_init(
+                    key.clone(),
+                    |t| t.is_alive(),
+                    || {
+                        let sub = pending_sub.take().unwrap();
+                        SharedTrack::spawn(hub_clone, key_for_init, source_for_init, bitrate, sub)
+                    },
+                )
+                .map_err(TrackSpawnError::from)?;
 
-        if !created && let Some(sub) = pending_sub.take() {
-            track.add_subscriber(sub);
+            if !created && let Some(sub) = pending_sub.take() {
+                if let Err(returned_sub) = track.try_add_subscriber(sub) {
+                    // The existing track entered teardown between `get_or_try_init` and
+                    // `try_add_subscriber`; retry to spawn a fresh live track cleanly.
+                    pending_sub = Some(returned_sub);
+                    continue;
+                }
+            }
+            return Ok((
+                TrackLease {
+                    viewer,
+                    hub: self.clone(),
+                    track,
+                },
+                created,
+            ));
         }
-        Ok((
-            TrackLease {
-                viewer,
-                hub: self.clone(),
-                track,
-            },
-            created,
-        ))
     }
 
     fn remove_if_same(&self, key: &EncodeKey, track: &Arc<SharedTrack>) {
@@ -2109,21 +2174,33 @@ impl TrackLease {
     /// Returns `false` if other viewers share this track OR another track already exists at
     /// `new_key` (allowing the caller to split cleanly or auto-reconverge!).
     fn try_update_bitrate_in_place(&self, new_bitrate: u32, new_key: &EncodeKey) -> bool {
-        if !self.track.supports_live_bitrate || self.track.subscriber_count() != 1 {
+        if !self.track.supports_live_bitrate {
             return false;
         }
-        let cur_key = self.track.key.lock().unwrap().clone();
-        if cur_key == *new_key {
+        // Hold `subscribers` across the solo check + rekey so a concurrent viewer cannot attach
+        // and silently inherit a degraded bitrate meant only for this solo subscriber.
+        let subs = self.track.subscribers.lock().unwrap();
+        if !self.track.alive.load(Ordering::Acquire)
+            || subs.len() != 1
+            || subs[0].viewer != self.viewer
+        {
+            return false;
+        }
+        let mut key_guard = self.track.key.lock().unwrap();
+        if *key_guard == *new_key {
             self.track
                 .target_bitrate
                 .store(new_bitrate, Ordering::Release);
             return true;
         }
-        if !cur_key.differs_only_in_bitrate(new_key) {
+        if !key_guard.differs_only_in_bitrate(new_key) {
             return false;
         }
-        if self.hub.rekey_if_vacant(&cur_key, new_key.clone(), &self.track) {
-            *self.track.key.lock().unwrap() = new_key.clone();
+        if self
+            .hub
+            .rekey_if_vacant(&key_guard, new_key.clone(), &self.track)
+        {
+            *key_guard = new_key.clone();
             self.track
                 .target_bitrate
                 .store(new_bitrate, Ordering::Release);
@@ -2138,10 +2215,11 @@ impl TrackLease {
 
 impl Drop for TrackLease {
     fn drop(&mut self) {
-        let remaining = self.track.remove_subscriber(self.viewer);
-        if remaining == 0 {
+        if self
+            .track
+            .remove_subscriber_and_mark_dead_if_empty(self.viewer)
+        {
             let cur_key = self.track.key.lock().unwrap().clone();
-            self.track.alive.store(false, Ordering::Release);
             self.hub.remove_if_same(&cur_key, &self.track);
             self.track.stop_and_join();
         }
@@ -3079,6 +3157,7 @@ async fn serve(
     hub: Arc<HostHub>,
     peer_version: Option<String>,
     peer_capabilities: Vec<String>,
+    mut host_shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let _connection = ConnectionGuard(conn.clone());
     let client = conn.remote_id();
@@ -3147,7 +3226,7 @@ async fn serve(
     let clipboard_input_allowed = clipboard_requested && request.input;
     let mic_capable = caps.has(cap::MIC);
     let mic_allowed = mic_capable && request.input;
-    let mut mic_session: Option<(MicClaim, HostMicSession)> = None;
+    let mut mic_session: Option<ActiveHostMic> = None;
     let mut mic_reassembler = Reassembler::default();
     let mut last_logged_status = StreamStatus::Active;
     let min_fec = request.fec;
@@ -3159,7 +3238,7 @@ async fn serve(
     let (tx, mut rx) = mpsc::channel(8);
     let (commands, command_rx) = std::sync::mpsc::sync_channel(256);
     let (input_tx, input_thread) = if request.input {
-        let (input_tx, input_rx) = std::sync::mpsc::sync_channel(256);
+        let (input_tx, input_rx) = std::sync::mpsc::sync_channel(512);
         let stop = stop.clone();
         let tx = tx.clone();
         let input_hub = hub.clone();
@@ -3194,12 +3273,12 @@ async fn serve(
     } else {
         (None, None)
     };
-    let _audio_lease = if request.audio {
+    let mut audio_lease = if request.audio {
         Some(hub.audio.subscribe(viewer_id, tx.clone()))
     } else {
         None
     };
-    let _clipboard_lease = if clipboard_requested {
+    let mut clipboard_lease = if clipboard_requested {
         match hub.clipboard.subscribe(viewer_id, tx.clone()) {
             Ok((lease, backend)) => {
                 eprintln!("Viewer {client}: clipboard sync active ({backend})");
@@ -3247,10 +3326,28 @@ async fn serve(
             };
             // Input must not wait for capture, encoding, or a congested media send.
             if let ClientMessage::Input(event) = message {
-                if let Some(input) = &input_tx
-                    && input.try_send(InputCommand::Event(event)).is_err()
-                {
-                    break;
+                if let Some(input) = &input_tx {
+                    let mut pending = InputCommand::Event(event);
+                    let mut attempts = 0u32;
+                    loop {
+                        match input.try_send(pending) {
+                            Ok(()) => break,
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                            Err(std::sync::mpsc::TrySendError::Full(cmd)) => {
+                                // Coalescable pointer motion can be shed cleanly under burst load;
+                                // state-changing keys/buttons/touch retry briefly so input never sticks.
+                                if matches!(cmd, InputCommand::Event(Input::Motion { .. })) {
+                                    break;
+                                }
+                                attempts += 1;
+                                if attempts > 200 {
+                                    break;
+                                }
+                                pending = cmd;
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -3277,7 +3374,15 @@ async fn serve(
     );
     rate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        if *host_shutdown.borrow() {
+            break;
+        }
         tokio::select! {
+            _ = host_shutdown.changed() => {
+                if *host_shutdown.borrow() {
+                    break;
+                }
+            }
             _ = rate_tick.tick(), if control_active && !video_paused => {
                 let now = Instant::now();
                 let bytes = conn.stats().udp_tx.bytes;
@@ -3460,14 +3565,14 @@ async fn serve(
                                 .await?;
                                 continue;
                             }
-                            if let Some((_, session)) = &mic_session {
+                            if let Some(active) = &mic_session {
                                 write_message(
                                     &mut send,
                                     &ServerMessage::MicStatus {
                                         active: true,
                                         detail: format!(
                                             "{} ({})",
-                                            session.description, session.source_name
+                                            active.session.description, active.session.source_name
                                         ),
                                     },
                                 )
@@ -3506,7 +3611,10 @@ async fn serve(
                                     eprintln!(
                                         "Viewer {client}: virtual microphone active ({detail})"
                                     );
-                                    mic_session = Some((claim, session));
+                                    mic_session = Some(ActiveHostMic {
+                                        session,
+                                        _claim: claim,
+                                    });
                                     write_message(
                                         &mut send,
                                         &ServerMessage::MicStatus {
@@ -3548,12 +3656,8 @@ async fn serve(
                                 }
                             }
                         } else {
-                            if let Some((claim, session)) = mic_session.take() {
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    drop(session);
-                                    drop(claim);
-                                })
-                                .await;
+                            if let Some(active) = mic_session.take() {
+                                let _ = tokio::task::spawn_blocking(move || drop(active)).await;
                                 eprintln!("Viewer {client}: virtual microphone stopped");
                             }
                             mic_reassembler = Reassembler::default();
@@ -3572,7 +3676,7 @@ async fn serve(
             }
             packet = conn.read_datagram(), if mic_allowed => {
                 if let Ok(packet) = packet
-                    && let Some((_, session)) = &mic_session
+                    && let Some(active) = &mic_session
                     && packet.len() >= HEADER
                 {
                     let channel = MediaChannel::from_wire(u64::from_be_bytes(
@@ -3580,7 +3684,7 @@ async fn serve(
                     ));
                     if channel.is_audio()
                         && let Ok(Some(frame)) = mic_reassembler.push(&packet)
-                        && let Some(mic_tx) = &session.tx
+                        && let Some(mic_tx) = &active.session.tx
                     {
                         let _ = mic_tx.try_send(frame);
                     }
@@ -3781,12 +3885,14 @@ async fn serve(
         let _ = capture_thread.join();
     })
     .await;
-    if let Some((claim, session)) = mic_session.take() {
-        let _ = tokio::task::spawn_blocking(move || {
-            drop(session);
-            drop(claim);
-        })
-        .await;
+    if let Some(active) = mic_session.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(active)).await;
+    }
+    if let Some(lease) = audio_lease.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(lease)).await;
+    }
+    if let Some(lease) = clipboard_lease.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(lease)).await;
     }
     if let Some(handle) = input_thread {
         let _ = tokio::task::spawn_blocking(move || {
@@ -4100,5 +4206,83 @@ mod tests {
             false,
             Duration::from_millis(16),
         ));
+    }
+
+    #[test]
+    fn shared_track_rejects_subscriber_once_last_viewer_marks_track_dead() {
+        let key = EncodeKey {
+            source_id: 1,
+            width: 640,
+            height: 360,
+            fps: 60,
+            bitrate_bucket_kbps: 4_000,
+            encoder_choice: "libx264".into(),
+            capture_choice: "auto".into(),
+            qp: None,
+            bit10: false,
+            hdr: false,
+            yuv444: false,
+            intra_refresh: false,
+            quality: EncodeQuality::Balanced,
+            mirror_guard: false,
+            cursor_metadata: false,
+            is_locked: false,
+        };
+        let (tx1, _rx1) = mpsc::channel(4);
+        let (st_tx1, _st_rx1) = std::sync::mpsc::sync_channel(4);
+        let track = SharedTrack {
+            key: Mutex::new(key),
+            source: Source {
+                id: 1,
+                title: "test".into(),
+                app: String::new(),
+                kind: "screen".into(),
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 360,
+                parent: None,
+                primary: true,
+                refresh_hz: Some(60),
+            },
+            encoder_name: "libx264".into(),
+            capture_name: Mutex::new("test".into()),
+            qp: None,
+            low_power: false,
+            fps: 60,
+            supports_live_bitrate: true,
+            gpu_conversion: false,
+            target_bitrate: AtomicU32::new(4_000),
+            refine_remaining: Arc::new(AtomicU8::new(0)),
+            warmup_frames: Arc::new(AtomicU8::new(0)),
+            keyframe: Arc::new(AtomicBool::new(false)),
+            subscribers: Arc::new(Mutex::new(vec![TrackSubscriber {
+                viewer: ViewerId(1),
+                sequence: Arc::new(AtomicU64::new(0)),
+                tx: tx1,
+                status_tx: st_tx1,
+                send_cursor: false,
+            }])),
+            metrics: Arc::new(Mutex::new(TrackMetrics::default())),
+            latest_cursor_shape: Arc::new(Mutex::new(None)),
+            stop: Arc::new(AtomicBool::new(false)),
+            alive: Arc::new(AtomicBool::new(true)),
+            capture_thread: Mutex::new(None),
+        };
+
+        assert!(track.remove_subscriber_and_mark_dead_if_empty(ViewerId(1)));
+        assert!(!track.is_alive());
+
+        let (tx2, _rx2) = mpsc::channel(4);
+        let (st_tx2, _st_rx2) = std::sync::mpsc::sync_channel(4);
+        let err = track.try_add_subscriber(TrackSubscriber {
+            viewer: ViewerId(2),
+            sequence: Arc::new(AtomicU64::new(0)),
+            tx: tx2,
+            status_tx: st_tx2,
+            send_cursor: false,
+        });
+        assert!(err.is_err(), "dead track must reject late subscriber");
+        assert_eq!(track.subscriber_count(), 0);
     }
 }

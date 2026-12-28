@@ -13,7 +13,7 @@ use std::{
     ptr,
     sync::{
         Arc,
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, Ordering},
         mpsc,
     },
     thread,
@@ -51,8 +51,9 @@ enum WorkerCommand {
 }
 
 pub struct ClipboardWorker {
-    cmd_tx: mpsc::SyncSender<WorkerCommand>,
+    cmd_tx: Option<mpsc::SyncSender<WorkerCommand>>,
     hwnd_raw: Arc<AtomicIsize>,
+    shutdown: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -64,7 +65,9 @@ impl ClipboardWorker {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerCommand>(32);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<isize>>(1);
         let hwnd_raw = Arc::new(AtomicIsize::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
         let hwnd_shared = hwnd_raw.clone();
+        let shutdown_shared = shutdown.clone();
 
         let thread = thread::Builder::new()
             .name("clipboard-sync".into())
@@ -74,6 +77,7 @@ impl ClipboardWorker {
                     cmd_rx,
                     ready_tx,
                     hwnd_shared,
+                    shutdown_shared,
                     on_change,
                 );
             })?;
@@ -93,8 +97,9 @@ impl ClipboardWorker {
         }
 
         Ok(Self {
-            cmd_tx,
+            cmd_tx: Some(cmd_tx),
             hwnd_raw,
+            shutdown,
             thread: Some(thread),
         })
     }
@@ -113,16 +118,16 @@ impl ClipboardWorker {
     }
 
     pub fn set_text(&self, text: String) {
-        if self.cmd_tx.try_send(WorkerCommand::SetText(text)).is_ok() {
+        if let Some(tx) = &self.cmd_tx
+            && tx.try_send(WorkerCommand::SetText(text)).is_ok()
+        {
             self.wake();
         }
     }
 
     pub fn set_watch_local(&self, enabled: bool) {
-        if self
-            .cmd_tx
-            .try_send(WorkerCommand::SetWatchLocal(enabled))
-            .is_ok()
+        if let Some(tx) = &self.cmd_tx
+            && tx.try_send(WorkerCommand::SetWatchLocal(enabled)).is_ok()
         {
             self.wake();
         }
@@ -131,6 +136,8 @@ impl ClipboardWorker {
     pub fn read_once(&self, timeout: Duration) -> Result<Option<String>> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.cmd_tx
+            .as_ref()
+            .context("clipboard worker unavailable")?
             .send(WorkerCommand::ReadOnce(tx))
             .context("clipboard worker unavailable")?;
         self.wake();
@@ -143,7 +150,10 @@ impl ClipboardWorker {
 
 impl Drop for ClipboardWorker {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.try_send(WorkerCommand::Shutdown);
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.try_send(WorkerCommand::Shutdown);
+        }
         self.wake();
         if let Some(h) = self.thread.take() {
             let _ = h.join();
@@ -248,6 +258,7 @@ fn run_win32_clipboard_thread<F>(
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     ready_tx: mpsc::SyncSender<Result<isize>>,
     hwnd_shared: Arc<AtomicIsize>,
+    shutdown: Arc<AtomicBool>,
     mut on_change: F,
 ) where
     F: FnMut(String),
@@ -302,6 +313,9 @@ fn run_win32_clipboard_thread<F>(
         if ret <= 0 {
             break;
         }
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
         if msg.message == WM_CLIPBOARDUPDATE {
             if ignore_next_self_update {
                 ignore_next_self_update = false;
@@ -311,13 +325,13 @@ fn run_win32_clipboard_thread<F>(
                 on_change(text);
             }
         } else if msg.message == WM_CLIP_WAKE {
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                match cmd {
-                    WorkerCommand::SetText(text) => {
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(WorkerCommand::SetText(text)) => {
                         ignore_next_self_update = watching;
                         let _ = write_clipboard_text(hwnd, &text);
                     }
-                    WorkerCommand::SetWatchLocal(enable) => {
+                    Ok(WorkerCommand::SetWatchLocal(enable)) => {
                         if enable && !watching {
                             if unsafe { AddClipboardFormatListener(hwnd) }.is_ok() {
                                 watching = true;
@@ -329,15 +343,16 @@ fn run_win32_clipboard_thread<F>(
                             watching = false;
                         }
                     }
-                    WorkerCommand::ReadOnce(reply) => {
+                    Ok(WorkerCommand::ReadOnce(reply)) => {
                         let _ = reply.send(read_clipboard_text(hwnd));
                     }
-                    WorkerCommand::Shutdown => {
+                    Ok(WorkerCommand::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
                         unsafe {
                             PostQuitMessage(0);
                         }
                         break;
                     }
+                    Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
         } else {

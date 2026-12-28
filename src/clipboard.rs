@@ -424,8 +424,9 @@ impl EventFd {
 /// `CLIPBOARD` selection).
 pub struct ClipboardWorker {
     backend_name: &'static str,
-    cmd_tx: mpsc::SyncSender<WorkerCommand>,
+    cmd_tx: Option<mpsc::SyncSender<WorkerCommand>>,
     wake: Arc<EventFd>,
+    shutdown: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -454,9 +455,11 @@ impl ClipboardWorker {
         F: FnMut(String) + Send + 'static,
     {
         let wake = Arc::new(EventFd::new()?);
+        let shutdown = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerCommand>(32);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<&'static str>>(1);
         let worker_wake = wake.clone();
+        let worker_shutdown = shutdown.clone();
         let thread = thread::Builder::new()
             .name("clipboard-sync".into())
             .spawn(move || {
@@ -474,7 +477,7 @@ impl ClipboardWorker {
                         return;
                     }
                 };
-                run_worker_loop(backend, cmd_rx, worker_wake, on_change);
+                run_worker_loop(backend, cmd_rx, worker_wake, worker_shutdown, on_change);
             })?;
         let backend_name = match ready_rx.recv() {
             Ok(Ok(name)) => name,
@@ -489,8 +492,9 @@ impl ClipboardWorker {
         };
         Ok(Self {
             backend_name,
-            cmd_tx,
+            cmd_tx: Some(cmd_tx),
             wake,
+            shutdown,
             thread: Some(thread),
         })
     }
@@ -501,17 +505,17 @@ impl ClipboardWorker {
 
     /// Claim the desktop `CLIPBOARD` selection and serve `text` to local paste requests.
     pub fn set_text(&self, text: String) {
-        if self.cmd_tx.try_send(WorkerCommand::SetText(text)).is_ok() {
+        if let Some(tx) = &self.cmd_tx
+            && tx.try_send(WorkerCommand::SetText(text)).is_ok()
+        {
             self.wake.signal();
         }
     }
 
     /// Enable or disable watching external desktop clipboard changes.
     pub fn set_watch_local(&self, enabled: bool) {
-        if self
-            .cmd_tx
-            .try_send(WorkerCommand::SetWatchLocal(enabled))
-            .is_ok()
+        if let Some(tx) = &self.cmd_tx
+            && tx.try_send(WorkerCommand::SetWatchLocal(enabled)).is_ok()
         {
             self.wake.signal();
         }
@@ -521,6 +525,8 @@ impl ClipboardWorker {
     pub fn read_once(&self, timeout: Duration) -> Result<Option<String>> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.cmd_tx
+            .as_ref()
+            .context("clipboard worker unavailable")?
             .send(WorkerCommand::ReadOnce(tx))
             .context("clipboard worker unavailable")?;
         self.wake.signal();
@@ -533,7 +539,10 @@ impl ClipboardWorker {
 
 impl Drop for ClipboardWorker {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.try_send(WorkerCommand::Shutdown);
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.try_send(WorkerCommand::Shutdown);
+        }
         self.wake.signal();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -545,11 +554,15 @@ fn run_worker_loop<F>(
     mut backend: DesktopClipboard,
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     wake: Arc<EventFd>,
+    shutdown_flag: Arc<AtomicBool>,
     mut on_change: F,
 ) where
     F: FnMut(String),
 {
     loop {
+        if shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
         let poll_timeout_ms = backend.poll_timeout_ms();
         let mut pfds = [
             libc::pollfd {
@@ -574,23 +587,27 @@ fn run_worker_loop<F>(
         if (pfds[1].revents & libc::POLLIN) != 0 {
             wake.drain();
         }
+        if shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
         let mut shutdown = false;
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                WorkerCommand::SetText(text) => {
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(WorkerCommand::SetText(text)) => {
                     let _ = backend.set_text(text);
                 }
-                WorkerCommand::SetWatchLocal(enabled) => {
+                Ok(WorkerCommand::SetWatchLocal(enabled)) => {
                     backend.set_watch_local(enabled);
                 }
-                WorkerCommand::ReadOnce(reply) => {
+                Ok(WorkerCommand::ReadOnce(reply)) => {
                     let res = backend.read_text();
                     let _ = reply.send(res);
                 }
-                WorkerCommand::Shutdown => {
+                Ok(WorkerCommand::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
                     shutdown = true;
                     break;
                 }
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
         if shutdown {
@@ -2290,5 +2307,24 @@ mod tests {
 
         drop(writer);
         drop(watcher);
+
+        // 6. Saturating the 32-slot command queue right before Drop must still shut down promptly
+        // without hanging on a dropped `WorkerCommand::Shutdown`.
+        let burst = ClipboardWorker::spawn_with_x11_display(
+            false,
+            false,
+            Some(format!(":{disp_num}")),
+            |_| {},
+        )
+        .expect("spawn burst worker");
+        for i in 0..64 {
+            burst.set_text(format!("burst-{i}"));
+        }
+        let drop_start = Instant::now();
+        drop(burst);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(2),
+            "ClipboardWorker::drop stalled with saturated command queue"
+        );
     }
 }

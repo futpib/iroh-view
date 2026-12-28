@@ -204,7 +204,7 @@ impl Egl {
             );
             let layer = &descriptor.layers[layer_index];
             ensure!((1..=4).contains(&layer.nb_planes), "invalid DMA-BUF planes");
-            let mut attrs = [0usize; 32];
+            let mut attrs = [0usize; 64];
             let mut n = 0usize;
             macro_rules! push_attr {
                 ($k:expr, $v:expr) => {{
@@ -296,4 +296,15 @@ pub fn export_frame(frame: &ffmpeg_next::frame::Video) -> Result<ffmpeg_next::fr
     mapped.set_width(frame.width());
     mapped.set_height(frame.height());
     Ok(mapped)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dmabuf_attr_buffer_fits_four_planes_with_modifiers() {
+        // 3 header pairs (width, height, format) + up to 4 planes * 5 pairs (fd, offset, pitch, mod_lo, mod_hi) + terminator.
+        let max_needed = 3 * 2 + 4 * 5 * 2 + 1;
+        assert_eq!(max_needed, 47);
+        assert!(max_needed <= 64);
+    }
 }

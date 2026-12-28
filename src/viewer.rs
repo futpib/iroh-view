@@ -889,12 +889,16 @@ impl Canvas {
         base_title: &str,
         clipboard_direction: ClipboardDirection,
         mic_live: bool,
+        grabbed: bool,
     ) -> String {
+        let mut title = format!("{base_title} {}", clipboard_direction.title_tag());
         if mic_live {
-            format!("{base_title} {} [Mic: LIVE!]", clipboard_direction.title_tag())
-        } else {
-            format!("{base_title} {}", clipboard_direction.title_tag())
+            title.push_str(" [Mic: LIVE!]");
         }
+        if grabbed {
+            title.push_str(" [GRABBED]");
+        }
+        title
     }
 
     fn new(
@@ -905,7 +909,7 @@ impl Canvas {
         height: u32,
         scale_override: Option<f32>,
     ) -> Result<Self> {
-        let full_title = Self::format_title(base_title, clipboard_direction, mic_live);
+        let full_title = Self::format_title(base_title, clipboard_direction, mic_live, false);
         let window = ViewerWindow::new(
             &full_title,
             "IrohView",
@@ -1060,8 +1064,12 @@ void main() {
     }
 
     fn set_status_title(&self, direction: ClipboardDirection, mic_live: bool) {
-        self.window
-            .set_title(&Self::format_title(&self.base_title, direction, mic_live));
+        self.window.set_title(&Self::format_title(
+            &self.base_title,
+            direction,
+            mic_live,
+            self.window.is_grabbed(),
+        ));
     }
 
     fn refresh_dpi_scale(&mut self) {
@@ -2963,6 +2971,8 @@ fn ui(
     };
     let mut active_canvas_id: Option<u64> = None;
     let mut current_gl_canvas: Option<u64> = None;
+    let mut closed_separate_sources: std::collections::HashSet<u64> =
+        std::collections::HashSet::new();
     let configure_canvas_renderer = |canvas: &Canvas,
                                      stats_renderer: &mut String,
                                      pref_atomic: &AtomicU8,
@@ -3098,11 +3108,15 @@ fn ui(
                 ServerMessage::MicStatus { active, detail } => {
                     if active {
                         if mic_capture.is_some() {
+                            let mute_suffix = hotkey_state
+                                .config
+                                .mic_shortcut_hint()
+                                .map(|h| format!(" ({h} to mute)"))
+                                .unwrap_or_default();
                             let sub = if detail.is_empty() {
-                                "Viewer mic streaming to remote host (Ctrl+Alt+Shift+U to mute)"
-                                    .into()
+                                format!("Viewer mic streaming to remote host{mute_suffix}")
                             } else {
-                                format!("Remote source: {detail} (Ctrl+Alt+Shift+U to mute)")
+                                format!("Remote source: {detail}{mute_suffix}")
                             };
                             show_toast(
                                 &mut toast,
@@ -3181,10 +3195,14 @@ fn ui(
                         );
                     }
                     if separate {
+                        closed_separate_sources.retain(|id| selected.iter().any(|s| s.id == *id));
                         if selected.is_empty() {
                             canvases.retain(|id, _| *id == 0);
                         } else {
-                            canvases.retain(|id, _| selected.iter().any(|s| s.id == *id));
+                            canvases.retain(|id, _| {
+                                selected.iter().any(|s| s.id == *id)
+                                    && !closed_separate_sources.contains(id)
+                            });
                         }
                         if current_gl_canvas.is_some_and(|id| !canvases.contains_key(&id)) {
                             current_gl_canvas = None;
@@ -3217,6 +3235,9 @@ fn ui(
                     for source in &selected {
                         if !stats.sources_seen.contains(&source.id) {
                             stats.sources_seen.push(source.id);
+                        }
+                        if separate && closed_separate_sources.contains(&source.id) {
+                            continue;
                         }
                         let id = if separate { source.id } else { 0 };
                         if drm_presenter.is_none()
@@ -3301,6 +3322,7 @@ fn ui(
                 && canvas.window.grab_input().is_ok()
             {
                 grab_canvas = Some(id);
+                canvas.set_status_title(clipboard.direction(), mic_capture.is_some());
                 show_toast(
                     &mut toast,
                     "INPUT GRABBED",
@@ -3316,10 +3338,12 @@ fn ui(
 
         let mut pending_actions: std::collections::VecDeque<CardAction> =
             std::collections::VecDeque::new();
+        let mut canvases_to_close: Vec<u64> = Vec::new();
         if pending_initial_mic {
             pending_initial_mic = false;
             pending_actions.push_back(CardAction::ToggleMic);
         }
+        let canvas_count = canvases.len();
         for (&canvas_id, canvas) in canvases.iter_mut() {
             let events = canvas.window.events();
             let mut idx = 0;
@@ -3327,6 +3351,10 @@ fn ui(
                 let event = events[idx].clone();
                 idx += 1;
                 if matches!(event, WindowEvent::Close) {
+                    if separate && canvas_count > 1 {
+                        canvases_to_close.push(canvas_id);
+                        break;
+                    }
                     break 'ui;
                 }
                 if matches!(
@@ -3399,6 +3427,7 @@ fn ui(
                         canvas.dirty = true;
                     } else if grab_canvas == Some(canvas_id) {
                         canvas.window.ungrab_input();
+                        canvas.set_status_title(clipboard.direction(), mic_capture.is_some());
                         grab_canvas = None;
                         grab_desired = false;
                         hotkey_state.reset();
@@ -3410,6 +3439,7 @@ fn ui(
                 }
                 if matches!(event, WindowEvent::Unmap) && grab_canvas == Some(canvas_id) {
                     canvas.window.ungrab_input();
+                    canvas.set_status_title(clipboard.direction(), mic_capture.is_some());
                     grab_canvas = None;
                     grab_desired = false;
                     hotkey_state.reset();
@@ -3608,6 +3638,7 @@ fn ui(
                                         *selected = 0;
                                         canvas.dirty = true;
                                     } else {
+                                        hotkey_state.swallow_keycode(keycode);
                                         pending_actions.push_back(CardAction::CloseOverlay);
                                     }
                                 }
@@ -3674,12 +3705,25 @@ fn ui(
                         }
                         continue;
                     }
+                    let (hk_consumed, hk_action) =
+                        hotkey_state.handle_key(keysym, keycode, state, down);
+                    if let Some(hk) = hk_action {
+                        pending_actions.push_back(CardAction::RunHotkey(hk));
+                        continue;
+                    }
+                    if hk_consumed {
+                        continue;
+                    }
                     if down {
                         let total_slots = monitors.len() + 1 + apps.len();
                         match keysym {
-                            0xff1b => pending_actions.push_back(CardAction::CloseOverlay), // Escape
+                            0xff1b => {
+                                hotkey_state.swallow_keycode(keycode);
+                                pending_actions.push_back(CardAction::CloseOverlay);
+                            }
                             0xff0d | 0xff8d => {
                                 // Return / KP_Enter
+                                hotkey_state.swallow_keycode(keycode);
                                 if let ModalOverlay::Switcher { selected } = modal {
                                     if let Some(m) = monitors.get(selected) {
                                         pending_actions.push_back(CardAction::SwitchSelection(
@@ -3730,6 +3774,7 @@ fn ui(
                                     keysym,
                                     (state & MOD_SHIFT) != 0,
                                 ) {
+                                    hotkey_state.swallow_keycode(keycode);
                                     if let Some(ca) = hotkey_to_card_action(
                                         hk,
                                         &monitors,
@@ -4020,12 +4065,40 @@ fn ui(
                     _ => None,
                 };
                 if let Some(input) = input {
-                    ensure!(
-                        commands.try_send(ClientMessage::Input(input)).is_ok(),
-                        "input channel unavailable"
-                    );
+                    match commands.try_send(ClientMessage::Input(input)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            bail!("input channel unavailable");
+                        }
+                        Err(mpsc::error::TrySendError::Full(msg)) => {
+                            if !matches!(msg, ClientMessage::Input(Input::Motion { .. })) {
+                                commands
+                                    .blocking_send(msg)
+                                    .map_err(|_| anyhow::anyhow!("input channel unavailable"))?;
+                            }
+                        }
+                    }
                 }
             }
+        }
+        for cid in canvases_to_close {
+            if let Some(mut closed) = canvases.remove(&cid) {
+                if grab_canvas == Some(cid) {
+                    closed.window.ungrab_input();
+                    grab_canvas = None;
+                    grab_desired = false;
+                }
+                if current_gl_canvas == Some(cid) {
+                    current_gl_canvas = None;
+                }
+                if active_canvas_id == Some(cid) {
+                    active_canvas_id = None;
+                }
+                closed_separate_sources.insert(cid);
+            }
+        }
+        if separate && canvases.is_empty() && !closed_separate_sources.is_empty() {
+            break 'ui;
         }
 
         // Apply any viewer/hotkey actions triggered in this event batch.
@@ -4100,10 +4173,15 @@ fn ui(
                                 for canvas in canvases.values() {
                                     canvas.set_status_title(dir, true);
                                 }
+                                let mute_suffix = hotkey_state
+                                    .config
+                                    .mic_shortcut_hint()
+                                    .map(|h| format!(" ({h} to mute)"))
+                                    .unwrap_or_default();
                                 show_toast(
                                     &mut toast,
                                     "MICROPHONE LIVE (LOCAL -> REMOTE)",
-                                    "Streaming viewer mic to host (Ctrl+Alt+Shift+U to mute)",
+                                    format!("Streaming viewer mic to host{mute_suffix}"),
                                     Accent::Coral,
                                 );
                             }
@@ -4249,6 +4327,7 @@ fn ui(
                             && let Some(canvas) = canvases.get_mut(&gid)
                         {
                             canvas.window.ungrab_input();
+                            canvas.set_status_title(clipboard.direction(), mic_capture.is_some());
                         }
                         if input_active {
                             let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
@@ -4275,6 +4354,10 @@ fn ui(
                                 Ok(()) => {
                                     grab_desired = true;
                                     grab_canvas = Some(id);
+                                    canvas.set_status_title(
+                                        clipboard.direction(),
+                                        mic_capture.is_some(),
+                                    );
                                     show_toast(
                                         &mut toast,
                                         "INPUT GRABBED",
@@ -4314,6 +4397,10 @@ fn ui(
                                 && let Some(canvas) = canvases.get_mut(&gid)
                             {
                                 canvas.window.ungrab_input();
+                                canvas.set_status_title(
+                                    clipboard.direction(),
+                                    mic_capture.is_some(),
+                                );
                             }
                             let _ = commands.try_send(ClientMessage::Input(Input::ReleaseAll));
                         }
@@ -4345,10 +4432,15 @@ fn ui(
                                 canvas.set_status_title(dir, mic_capture.is_some());
                             }
                             if enabled {
+                                let stop_suffix = hotkey_state
+                                    .config
+                                    .clipboard_toggle_shortcut_hint()
+                                    .map(|h| format!(" ({h} to stop)"))
+                                    .unwrap_or_default();
                                 show_toast(
                                     &mut toast,
                                     "CLIPBOARD: TWO-WAY (LOCAL <-> REMOTE)",
-                                    "Local clipboard syncs to remote this session only (Ctrl+Alt+Shift+C to stop)",
+                                    format!("Local clipboard syncs to remote this session only{stop_suffix}"),
                                     Accent::Amber,
                                 );
                             } else {
@@ -4805,6 +4897,16 @@ fn ui(
             && let Some(first) = first_frame_at
         {
             timeout = timeout.min(POST_CONNECT_CHEATSHEET_DURATION.saturating_sub(first.elapsed()));
+        }
+        if auto_pick_pending && monitors_received {
+            let settle_rem = last_configure_at
+                .map(|t| Duration::from_millis(40).saturating_sub(t.elapsed()))
+                .or_else(|| {
+                    window_mapped_at.map(|t| Duration::from_millis(120).saturating_sub(t.elapsed()))
+                });
+            if let Some(rem) = settle_rem {
+                timeout = timeout.min(rem.max(Duration::from_millis(1)));
+            }
         }
         if let Some(guard_rem) = stream_guard.next_deadline(sources.is_empty(), &host_status, now) {
             timeout = timeout.min(guard_rem);
@@ -5737,5 +5839,25 @@ mod tests {
         assert_eq!(t.title, "MICROPHONE UNAVAILABLE ON HOST");
         assert_eq!(t.detail, "exact error text");
         assert_eq!(t.accent, Accent::Amber);
+    }
+
+    #[test]
+    fn canvas_format_title_preserves_clipboard_mic_and_grab_indicators_together() {
+        assert_eq!(
+            Canvas::format_title("IrohView", ClipboardDirection::RemoteToLocalOnly, false, false),
+            "IrohView [Clip: Remote->Local]"
+        );
+        assert_eq!(
+            Canvas::format_title("IrohView", ClipboardDirection::TwoWay, false, true),
+            "IrohView [Clip: TWO-WAY!] [GRABBED]"
+        );
+        assert_eq!(
+            Canvas::format_title("IrohView", ClipboardDirection::TwoWay, true, true),
+            "IrohView [Clip: TWO-WAY!] [Mic: LIVE!] [GRABBED]"
+        );
+        assert_eq!(
+            Canvas::format_title("IrohView", ClipboardDirection::Disabled, true, false),
+            "IrohView [Clip: Off] [Mic: LIVE!]"
+        );
     }
 }

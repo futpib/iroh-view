@@ -187,6 +187,9 @@ pub fn install(
     no_relay: bool,
     mirror_guard: Option<bool>,
 ) -> Result<()> {
+    if let Some(ref s) = session {
+        crate::connection::validate_session(s)?;
+    }
     let exe = std::env::current_exe().context("failed to determine iroh-view.exe path")?;
     let bin_path = build_service_command_line(&exe, session.as_deref(), no_relay, mirror_guard);
     let svc_name_w = to_wide_null(SERVICE_NAME);

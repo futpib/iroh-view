@@ -439,6 +439,26 @@ impl HotkeyConfig {
         }
     }
 
+    /// Short human-readable label for the active microphone toggle hotkey (for toast prompts).
+    pub fn mic_shortcut_hint(&self) -> Option<String> {
+        match (self.chord, self.escape_key) {
+            (Some(c), Some(e)) => Some(format!("{}+U or {}+U", c.display(), e.label)),
+            (Some(c), None) => Some(format!("{}+U", c.display())),
+            (None, Some(e)) => Some(format!("{}+U", e.label)),
+            (None, None) => None,
+        }
+    }
+
+    /// Short human-readable label for the active two-way clipboard toggle hotkey (for toast prompts).
+    pub fn clipboard_toggle_shortcut_hint(&self) -> Option<String> {
+        match (self.chord, self.escape_key) {
+            (Some(c), Some(e)) => Some(format!("{}+C or {}+C", c.display(), e.label)),
+            (Some(c), None) => Some(format!("{}+C", c.display())),
+            (None, Some(e)) => Some(format!("{}+C", e.label)),
+            (None, None) => None,
+        }
+    }
+
     /// Return structured `(label, shortcut, optional direct action)` entries for the searchable
     /// hotkey cheatsheet modal.
     pub fn cheatsheet_entries(&self) -> Vec<CheatsheetEntry> {
@@ -1143,5 +1163,33 @@ mod tests {
                 (42, 0xffe3, false),
             ]
         );
+    }
+
+    #[test]
+    fn mic_and_clipboard_shortcut_hints_adapt_to_active_hotkey_style() {
+        let ml = HotkeyConfig::resolve(Some("moonlight"), None, None).unwrap();
+        assert_eq!(ml.mic_shortcut_hint().as_deref(), Some("Ctrl+Alt+Shift+U"));
+        assert_eq!(
+            ml.clipboard_toggle_shortcut_hint().as_deref(),
+            Some("Ctrl+Alt+Shift+C")
+        );
+
+        let lg = HotkeyConfig::resolve(Some("looking-glass"), None, Some("F12")).unwrap();
+        assert_eq!(lg.mic_shortcut_hint().as_deref(), Some("F12+U"));
+        assert_eq!(lg.clipboard_toggle_shortcut_hint().as_deref(), Some("F12+C"));
+
+        let both = HotkeyConfig::resolve(Some("both"), Some("super+alt"), Some("F12")).unwrap();
+        assert_eq!(
+            both.mic_shortcut_hint().as_deref(),
+            Some("Alt+Super+U or F12+U")
+        );
+        assert_eq!(
+            both.clipboard_toggle_shortcut_hint().as_deref(),
+            Some("Alt+Super+C or F12+C")
+        );
+
+        let none = HotkeyConfig::resolve(Some("none"), None, None).unwrap();
+        assert_eq!(none.mic_shortcut_hint(), None);
+        assert_eq!(none.clipboard_toggle_shortcut_hint(), None);
     }
 }

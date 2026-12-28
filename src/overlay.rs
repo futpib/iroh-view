@@ -1058,6 +1058,15 @@ pub fn render_cheatsheet_rgba(
     let accent_h = px(4.0);
     let accent = Accent::Blue.rgba();
 
+    let mode_badge = format!("MODE: {}", config.style.label());
+    let badge_w = text_width(&mode_badge, text_scale);
+    let header_w = text_width("HOTKEY CHEATSHEET", title_scale) + badge_w + px(24.0);
+    let sub = if hold_mode {
+        "Release escape key to hide  |  Press key while held to trigger"
+    } else {
+        "Type to filter  |  Up/Down + Enter to run  |  Esc clears or closes"
+    };
+    let sub_w = text_width(sub, text_scale);
     let max_left = all_rows
         .iter()
         .map(|e| text_width(&e.label, text_scale))
@@ -1069,9 +1078,9 @@ pub fn render_cheatsheet_rgba(
         .max()
         .unwrap_or(px(180.0));
     let col_gap = px(28.0);
-    let max_panel_w = (cw - px(32.0)).clamp(200.min(cw - 8), px(760.0));
-    let panel_w =
-        (max_left + col_gap + max_right + pad_x * 2).clamp(px(380.0).min(max_panel_w), max_panel_w);
+    let max_panel_w = (cw - px(32.0)).clamp(200.min(cw - 8), px(820.0));
+    let content_w = (max_left + col_gap + max_right).max(sub_w).max(header_w);
+    let panel_w = (content_w + pad_x * 2).clamp(px(380.0).min(max_panel_w), max_panel_w);
 
     let show_search = !hold_mode && ch >= px(200.0);
     let search_h = if show_search {
@@ -1115,8 +1124,6 @@ pub fn render_cheatsheet_rgba(
 
     let mut y = panel_y + px(18.0);
     draw_text(&mut canvas, panel_x + pad_x, y, "HOTKEY CHEATSHEET", title_scale, TEXT_PRIMARY);
-    let mode_badge = format!("MODE: {}", config.style.label());
-    let badge_w = text_width(&mode_badge, text_scale);
     if panel_w > pad_x * 2 + text_width("HOTKEY CHEATSHEET", title_scale) + badge_w + px(16.0) {
         draw_text(
             &mut canvas,
@@ -1128,12 +1135,9 @@ pub fn render_cheatsheet_rgba(
         );
     }
     y += 8 * title_scale + px(8.0);
-    let sub = if hold_mode {
-        "Release escape key to hide  |  Press key while held to trigger"
-    } else {
-        "Type to filter  |  Up/Down + Enter to run  |  Esc clears or closes"
-    };
-    draw_text(&mut canvas, panel_x + pad_x, y, sub, text_scale, TEXT_MUTED);
+    let max_sub_chars = ((panel_w - pad_x * 2).max(16) / (8 * text_scale).max(1)) as usize;
+    let sub_clipped: String = sub.chars().take(max_sub_chars).collect();
+    draw_text(&mut canvas, panel_x + pad_x, y, &sub_clipped, text_scale, TEXT_MUTED);
     y += 8 * text_scale + px(10.0);
 
     if show_search {
@@ -1249,10 +1253,30 @@ pub fn render_cheatsheet_rgba(
             } else {
                 TEXT_SECONDARY
             };
-            draw_text(&mut canvas, panel_x + pad_x, ty, &entry.label, text_scale, label_fg);
+            let char_w = (8 * text_scale).max(1);
+            let right_edge = panel_x + panel_w - pad_x;
+            let avail_row_w = (right_edge - (panel_x + pad_x)).max(char_w * 4);
             let kw = text_width(&entry.shortcut, text_scale);
-            let kx = (panel_x + panel_w - pad_x - kw).max(panel_x + pad_x + max_left + px(12.0));
-            draw_text(&mut canvas, kx, ty, &entry.shortcut, text_scale, TEXT_PRIMARY);
+            let max_shortcut_w = (avail_row_w * 55 / 100).max(char_w * 4);
+            let drawn_shortcut: String = if kw > max_shortcut_w {
+                entry
+                    .shortcut
+                    .chars()
+                    .take((max_shortcut_w / char_w).max(1) as usize)
+                    .collect()
+            } else {
+                entry.shortcut.clone()
+            };
+            let drawn_kw = text_width(&drawn_shortcut, text_scale);
+            let kx = (right_edge - drawn_kw).max(panel_x + pad_x);
+            let max_label_w = (kx - px(10.0) - (panel_x + pad_x)).max(char_w);
+            let drawn_label: String = entry
+                .label
+                .chars()
+                .take((max_label_w / char_w).max(1) as usize)
+                .collect();
+            draw_text(&mut canvas, panel_x + pad_x, ty, &drawn_label, text_scale, label_fg);
+            draw_text(&mut canvas, kx, ty, &drawn_shortcut, text_scale, TEXT_PRIMARY);
             if let Some(action) = entry.action {
                 hits.push(ButtonHit {
                     x: row_x,
@@ -1342,6 +1366,11 @@ pub fn render_send_keys_rgba(
     let accent_h = px(4.0);
     let accent = Accent::Blue.rgba();
 
+    let mode_badge = format!("MODE: {}", config.style.label());
+    let badge_w = text_width(&mode_badge, text_scale);
+    let header_w = text_width("SEND RESERVED KEY", title_scale) + badge_w + px(24.0);
+    let sub = "Type to filter  |  Up/Down + Enter or Click to send to remote  |  Esc closes";
+    let sub_w = text_width(sub, text_scale);
     let max_left = all_rows
         .iter()
         .map(|e| text_width(&e.label, text_scale))
@@ -1354,9 +1383,11 @@ pub fn render_send_keys_rgba(
         .unwrap_or(px(180.0));
     let col_gap = px(28.0);
     let scrollbar_reserve = px(14.0);
-    let max_panel_w = (cw - px(32.0)).clamp(200.min(cw - 8), px(760.0));
-    let panel_w = (max_left + col_gap + max_right + scrollbar_reserve + pad_x * 2)
-        .clamp(px(420.0).min(max_panel_w), max_panel_w);
+    let max_panel_w = (cw - px(32.0)).clamp(200.min(cw - 8), px(820.0));
+    let content_w = (max_left + col_gap + max_right + scrollbar_reserve)
+        .max(sub_w)
+        .max(header_w);
+    let panel_w = (content_w + pad_x * 2).clamp(px(420.0).min(max_panel_w), max_panel_w);
 
     let show_search = ch >= px(200.0);
     let search_h = if show_search {
@@ -1408,8 +1439,6 @@ pub fn render_send_keys_rgba(
         title_scale,
         TEXT_PRIMARY,
     );
-    let mode_badge = format!("MODE: {}", config.style.label());
-    let badge_w = text_width(&mode_badge, text_scale);
     if panel_w > pad_x * 2 + text_width("SEND RESERVED KEY", title_scale) + badge_w + px(16.0) {
         draw_text(
             &mut canvas,
@@ -1421,11 +1450,13 @@ pub fn render_send_keys_rgba(
         );
     }
     y += 8 * title_scale + px(8.0);
+    let max_sub_chars = ((panel_w - pad_x * 2).max(16) / (8 * text_scale).max(1)) as usize;
+    let sub_clipped: String = sub.chars().take(max_sub_chars).collect();
     draw_text(
         &mut canvas,
         panel_x + pad_x,
         y,
-        "Type to filter  |  Up/Down + Enter or Click to send to remote  |  Esc closes",
+        &sub_clipped,
         text_scale,
         TEXT_MUTED,
     );
@@ -1580,23 +1611,42 @@ pub fn render_send_keys_rgba(
                 canvas.fill_rect(row_x, y - px(2.0), px(3.0), row_h - px(2.0), accent);
             }
             let ty = y + (row_h - 8 * text_scale) / 2 - px(1.0);
+            let char_w = (8 * text_scale).max(1);
+            let right_edge = panel_x + panel_w - pad_x - right_gutter;
+            let avail_row_w = (right_edge - (panel_x + pad_x)).max(char_w * 4);
+            let rw = text_width(&entry.reserved_by, text_scale);
+            let max_right_w = (avail_row_w * 50 / 100).max(char_w * 4);
+            let drawn_right: String = if rw > max_right_w {
+                entry
+                    .reserved_by
+                    .chars()
+                    .take((max_right_w / char_w).max(1) as usize)
+                    .collect()
+            } else {
+                entry.reserved_by.clone()
+            };
+            let drawn_rw = text_width(&drawn_right, text_scale);
+            let rx = (right_edge - drawn_rw).max(panel_x + pad_x);
+            let max_left_w = (rx - px(10.0) - (panel_x + pad_x)).max(char_w);
+            let drawn_left: String = entry
+                .label
+                .chars()
+                .take((max_left_w / char_w).max(1) as usize)
+                .collect();
             draw_text(
                 &mut canvas,
                 panel_x + pad_x,
                 ty,
-                &entry.label,
+                &drawn_left,
                 text_scale,
                 TEXT_PRIMARY,
             );
-            let rw = text_width(&entry.reserved_by, text_scale);
-            let rx = (panel_x + panel_w - pad_x - right_gutter - rw)
-                .max(panel_x + pad_x + max_left + px(12.0));
             let rfg = if is_selected || is_hovered {
                 TEXT_SECONDARY
             } else {
                 TEXT_MUTED
             };
-            draw_text(&mut canvas, rx, ty, &entry.reserved_by, text_scale, rfg);
+            draw_text(&mut canvas, rx, ty, &drawn_right, text_scale, rfg);
             hits.push(ButtonHit {
                 x: row_x,
                 y: y - px(2.0),
@@ -1771,7 +1821,9 @@ pub fn render_switcher_rgba(
     } else {
         "Click a display, press 1-9 / 0 (Full Layout), or arrows + Enter"
     };
-    draw_text(&mut canvas, panel_x + pad_x, y, sub, text_scale, TEXT_MUTED);
+    let max_sub_chars = ((panel_w - pad_x * 2).max(16) / (8 * text_scale).max(1)) as usize;
+    let sub_clipped: String = sub.chars().take(max_sub_chars).collect();
+    draw_text(&mut canvas, panel_x + pad_x, y, &sub_clipped, text_scale, TEXT_MUTED);
     y += 8 * text_scale + px(14.0);
 
     // Spatial mini-map container
@@ -2044,11 +2096,13 @@ pub fn render_switcher_rgba(
             "MIC: UNAVAILABLE"
         };
         let status_line = format!("{}  |  {mic_status}", clipboard_direction.status_label());
+        let max_status_chars = (map_w.max(16) / (8 * text_scale).max(1)) as usize;
+        let status_clipped: String = status_line.chars().take(max_status_chars).collect();
         draw_text(
             &mut canvas,
             map_x,
             clip_y,
-            &status_line,
+            &status_clipped,
             text_scale,
             status_color,
         );
@@ -2846,5 +2900,82 @@ mod tests {
         let (load_rgba, _) =
             render_card_rgba_interactive(1280, 720, &loading, false, 1.0, None, None);
         assert!(load_rgba.chunks_exact(4).any(|p| p == TEXT_PRIMARY));
+    }
+
+    #[test]
+    fn cheatsheet_send_keys_and_switcher_never_overflow_text_outside_card_bounds() {
+        let assert_text_within_card = |label: &str, w: u32, h: u32, rgba: &[u8]| {
+            let mut min_card_x = w;
+            let mut max_card_x = 0u32;
+            for y in 0..h {
+                for x in 0..w {
+                    let off = ((y * w + x) * 4) as usize;
+                    let px = &rgba[off..off + 4];
+                    if px == CARD_BORDER || px == CARD_BG {
+                        min_card_x = min_card_x.min(x);
+                        max_card_x = max_card_x.max(x);
+                    }
+                }
+            }
+            assert!(
+                min_card_x < max_card_x,
+                "{label} ({w}x{h}): card border not found"
+            );
+            for y in 0..h {
+                for x in 0..w {
+                    let off = ((y * w + x) * 4) as usize;
+                    let px = &rgba[off..off + 4];
+                    if px == TEXT_PRIMARY || px == TEXT_SECONDARY || px == TEXT_MUTED {
+                        assert!(
+                            x >= min_card_x && x <= max_card_x,
+                            "{label} ({w}x{h}): text pixel at ({x},{y}) overflowed card [{min_card_x}..={max_card_x}]"
+                        );
+                    }
+                }
+            }
+        };
+
+        let cfg = HotkeyConfig::default();
+        let monitors = vec![Source {
+            id: 1,
+            title: "DP-1".into(),
+            app: String::new(),
+            kind: "screen".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            parent: None,
+            primary: true,
+            refresh_hz: Some(60),
+        }];
+        let apps = vec!["Firefox".into()];
+
+        for (w, h, dpi) in [(1280, 720, 1.0), (800, 600, 1.0), (480, 360, 1.0), (1920, 1080, 2.0)] {
+            let (cs, _) = render_cheatsheet_rgba(w, h, &cfg, false, "", 0, None, None, dpi);
+            assert_text_within_card("cheatsheet", w, h, &cs);
+
+            let (sk, _) = render_send_keys_rgba(w, h, &cfg, "", 0, None, None, dpi);
+            assert_text_within_card("send_keys", w, h, &sk);
+
+            let (sw, _) = render_switcher_rgba(
+                w,
+                h,
+                &monitors,
+                &apps,
+                &Selection::Layout,
+                0,
+                false,
+                false,
+                ClipboardDirection::RemoteToLocalOnly,
+                true,
+                false,
+                true,
+                None,
+                None,
+                dpi,
+            );
+            assert_text_within_card("switcher", w, h, &sw);
+        }
     }
 }

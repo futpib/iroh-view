@@ -39,6 +39,7 @@ pub struct Target {
     /// Additional OpenSSH -o setting, e.g. IdentityFile=/path/to/key.
     #[arg(long)]
     pub ssh_option: Vec<String>,
+    /// Require direct P2P connectivity without using Iroh relays.
     #[arg(long, conflicts_with = "relay")]
     pub no_relay: bool,
     /// Allow Iroh relays (overrides no_relay = true in config.toml).
@@ -174,7 +175,9 @@ pub async fn endpoint(no_relay: bool) -> Result<Endpoint> {
         .enable_segmentation_offload(std::env::var("IROH_VIEW_GSO").as_deref() != Ok("0"))
         .datagram_receive_buffer_size(Some(8 * 1024 * 1024))
         .datagram_send_buffer_size(2 * 1024 * 1024)
-        .initial_rtt(Duration::from_millis(5));
+        .initial_rtt(Duration::from_millis(5))
+        .keep_alive_interval(Duration::from_secs(2))
+        .max_idle_timeout(Some(Duration::from_secs(8).try_into()?));
     match std::env::var("IROH_VIEW_CONGESTION")
         .as_deref()
         .unwrap_or("cubic")

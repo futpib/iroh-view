@@ -898,6 +898,7 @@ struct WlInner {
 
     configured: bool,
     suspended: bool,
+    is_fullscreen: bool,
     logical_width: u32,
     logical_height: u32,
     saved_windowed_w: u32,
@@ -922,6 +923,7 @@ struct WlInner {
 
     hand_active: bool,
     remote_cursor: Option<ShmCursor>,
+    fallback_arrow_cursor: Option<ShmCursor>,
     remote_cursor_enabled: bool,
     overlay_blocks_remote_cursor: bool,
 
@@ -1085,6 +1087,66 @@ impl WlInner {
                     0,
                     args.as_mut_ptr(),
                 );
+            } else if !self.cursor_surface.is_null() && !self.shm.is_null() {
+                // Compositor lacks wp_cursor_shape_manager_v1: render a crisp fallback arrow SHM
+                // cursor so opening overlays never leaves a stale/invisible remote cursor active.
+                if self.fallback_arrow_cursor.is_none() {
+                    let rgba = fallback_arrow_cursor_rgba();
+                    self.fallback_arrow_cursor =
+                        ShmCursor::create(lib, self.shm, 16, 16, 1, 1, &rgba).ok();
+                }
+                if let Some(ref cursor) = self.fallback_arrow_cursor {
+                    let mut attach_args = [
+                        WlArg { o: cursor.buffer },
+                        WlArg { i: 0 },
+                        WlArg { i: 0 },
+                    ];
+                    (lib.proxy_marshal_array_flags)(
+                        self.cursor_surface,
+                        1, // wl_surface::attach
+                        ptr::null(),
+                        1,
+                        0,
+                        attach_args.as_mut_ptr(),
+                    );
+                    let mut dmg_args = [
+                        WlArg { i: 0 },
+                        WlArg { i: 0 },
+                        WlArg { i: i32::from(cursor.width) },
+                        WlArg { i: i32::from(cursor.height) },
+                    ];
+                    (lib.proxy_marshal_array_flags)(
+                        self.cursor_surface,
+                        2, // wl_surface::damage
+                        ptr::null(),
+                        1,
+                        0,
+                        dmg_args.as_mut_ptr(),
+                    );
+                    let mut empty: [WlArg; 0] = [];
+                    (lib.proxy_marshal_array_flags)(
+                        self.cursor_surface,
+                        6, // wl_surface::commit
+                        ptr::null(),
+                        1,
+                        0,
+                        empty.as_mut_ptr(),
+                    );
+                    let mut set_args = [
+                        WlArg { u: self.pointer_enter_serial },
+                        WlArg { o: self.cursor_surface },
+                        WlArg { i: i32::from(cursor.xhot) },
+                        WlArg { i: i32::from(cursor.yhot) },
+                    ];
+                    (lib.proxy_marshal_array_flags)(
+                        self.pointer,
+                        0, // wl_pointer::set_cursor
+                        ptr::null(),
+                        1,
+                        0,
+                        set_args.as_mut_ptr(),
+                    );
+                }
             }
             (lib.display_flush)(self.display);
         }
@@ -1870,7 +1932,6 @@ pub struct WaylandWindow {
     inner: Box<WlInner>,
     pub gl: glow::Context,
     pub egl: Option<Egl>,
-    base_title: String,
     grabbed: bool,
     pub width: u32,
     pub height: u32,
@@ -1909,6 +1970,7 @@ impl WaylandWindow {
             egl_window: ptr::null_mut(),
             configured: false,
             suspended: false,
+            is_fullscreen: false,
             logical_width: width.max(64),
             logical_height: height.max(64),
             saved_windowed_w: width.max(64),
@@ -1931,6 +1993,7 @@ impl WaylandWindow {
             xkb: XkbState::new(),
             hand_active: false,
             remote_cursor: None,
+            fallback_arrow_cursor: None,
             remote_cursor_enabled: false,
             overlay_blocks_remote_cursor: false,
             events: Vec::new(),
@@ -2147,7 +2210,6 @@ impl WaylandWindow {
             inner,
             gl,
             egl: Some(egl),
-            base_title: title.to_owned(),
             grabbed: false,
             width: w,
             height: h,
@@ -2235,9 +2297,10 @@ impl WaylandWindow {
     }
 
     pub fn set_fullscreen(&mut self, fullscreen: bool) {
-        if self.inner.xdg_toplevel.is_null() {
+        if self.inner.xdg_toplevel.is_null() || self.inner.is_fullscreen == fullscreen {
             return;
         }
+        self.inner.is_fullscreen = fullscreen;
         if fullscreen {
             self.inner.saved_windowed_w = self.inner.logical_width;
             self.inner.saved_windowed_h = self.inner.logical_height;
@@ -2323,7 +2386,6 @@ impl WaylandWindow {
             (self.inner.lib.display_flush)(self.inner.display);
         }
         self.grabbed = true;
-        self.set_title(&format!("{} [GRABBED]", self.base_title));
         Ok(())
     }
 
@@ -2343,10 +2405,7 @@ impl WaylandWindow {
             }
             self.inner.shortcuts_inhibitor = ptr::null_mut();
         }
-        if self.grabbed {
-            self.grabbed = false;
-            self.set_title(&self.base_title);
-        }
+        self.grabbed = false;
     }
 
     pub fn connection_fd(&self) -> i32 {
@@ -2365,9 +2424,18 @@ impl WaylandWindow {
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                if libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                    if (lib.display_read_events)(display) < 0 {
+                if libc::poll(&mut pfd, 1, 0) > 0 {
+                    if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                        && (pfd.revents & libc::POLLIN) == 0
+                    {
+                        (lib.display_cancel_read)(display);
                         self.inner.events.push(WindowEvent::Close);
+                    } else if (pfd.revents & libc::POLLIN) != 0 {
+                        if (lib.display_read_events)(display) < 0 {
+                            self.inner.events.push(WindowEvent::Close);
+                        }
+                    } else {
+                        (lib.display_cancel_read)(display);
                     }
                 } else {
                     (lib.display_cancel_read)(display);
@@ -2382,10 +2450,46 @@ impl WaylandWindow {
     }
 }
 
+fn fallback_arrow_cursor_rgba() -> Vec<u8> {
+    const ROWS: [&str; 16] = [
+        "XX..............",
+        "XWX.............",
+        "XWWX............",
+        "XWWWX...........",
+        "XWWWWX..........",
+        "XWWWWWX.........",
+        "XWWWWWWX........",
+        "XWWWWWWWX.......",
+        "XWWWWWWWWX......",
+        "XWWWWWXXXX......",
+        "XWWXWWX.........",
+        "XWX.XWWX........",
+        "XX..XWWX........",
+        ".....XWWX.......",
+        ".....XWWX.......",
+        "......XX........",
+    ];
+    let mut out = vec![0u8; 16 * 16 * 4];
+    for (y, row) in ROWS.iter().enumerate() {
+        for (x, ch) in row.bytes().enumerate() {
+            let off = (y * 16 + x) * 4;
+            match ch {
+                b'X' => out[off..off + 4].copy_from_slice(&[0x10, 0x10, 0x10, 0xff]),
+                b'W' => out[off..off + 4].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 fn cleanup_wl_inner(inner: &mut WlInner) {
     let lib = inner.lib;
     unsafe {
         if let Some(mut cursor) = inner.remote_cursor.take() {
+            cursor.destroy(lib);
+        }
+        if let Some(mut cursor) = inner.fallback_arrow_cursor.take() {
             cursor.destroy(lib);
         }
         if !inner.shortcuts_inhibitor.is_null() {
@@ -2471,5 +2575,10 @@ mod tests {
         assert_eq!(linux_button_to_x11(0x113), Some(8));
         assert_eq!(linux_button_to_x11(0x114), Some(9));
         assert_eq!(linux_button_to_x11(0x999), None);
+
+        let arrow = fallback_arrow_cursor_rgba();
+        assert_eq!(arrow.len(), 16 * 16 * 4);
+        assert!(arrow.chunks_exact(4).any(|px| px == [0xff, 0xff, 0xff, 0xff]));
+        assert!(arrow.chunks_exact(4).any(|px| px == [0x10, 0x10, 0x10, 0xff]));
     }
 }

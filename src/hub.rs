@@ -673,12 +673,19 @@ pub struct ClipboardLease {
 
 impl Drop for ClipboardLease {
     fn drop(&mut self) {
-        let mut st = self.state.lock().unwrap();
-        st.subscribers.retain(|(id, _)| *id != self.viewer);
-        if st.subscribers.is_empty() {
-            st.worker = None;
-            st.backend_name = None;
-        }
+        let worker_to_drop = {
+            let mut st = self.state.lock().unwrap();
+            st.subscribers.retain(|(id, _)| *id != self.viewer);
+            if st.subscribers.is_empty() {
+                st.backend_name = None;
+                st.worker.take()
+            } else {
+                None
+            }
+        };
+        // Drop the worker AFTER releasing `self.state` so any in-flight `on_change` callback
+        // locking `self.state` cannot AB-BA deadlock with `ClipboardWorker::drop`'s thread join.
+        drop(worker_to_drop);
     }
 }
 

@@ -3353,7 +3353,6 @@ pub struct GlWindow {
     remote_cursor: Option<u64>,
     remote_cursor_enabled: bool,
     overlay_blocks_remote_cursor: bool,
-    base_title: String,
     grabbed: bool,
     mapped: bool,
     obscured: bool,
@@ -3414,7 +3413,6 @@ impl GlWindow {
                         remote_cursor: None,
                         remote_cursor_enabled: false,
                         overlay_blocks_remote_cursor: false,
-                        base_title: title.to_owned(),
                         grabbed: false,
                         mapped: true,
                         obscured: false,
@@ -3478,11 +3476,7 @@ impl GlWindow {
                 xlib::CWColormap | xlib::CWEventMask,
                 &mut attr,
             );
-            (display.x.XStoreName)(
-                display.raw,
-                window,
-                CString::new(title.replace('\0', ""))?.as_ptr(),
-            );
+            Self::write_window_title(&display, window, title)?;
             let class = CString::new(class)?;
             let mut hint = xlib::XClassHint {
                 res_name: class.as_ptr().cast_mut(),
@@ -3545,8 +3539,7 @@ impl GlWindow {
                 xlib::CWColormap | xlib::CWEventMask,
                 &mut attr,
             );
-            let name = CString::new(title.replace('\0', ""))?;
-            (display.x.XStoreName)(display.raw, window, name.as_ptr());
+            Self::write_window_title(&display, window, title)?;
             let class = CString::new(class)?;
             let mut hint = xlib::XClassHint {
                 res_name: class.as_ptr().cast_mut(),
@@ -3590,7 +3583,6 @@ impl GlWindow {
                 remote_cursor: None,
                 remote_cursor_enabled: false,
                 overlay_blocks_remote_cursor: false,
-                base_title: title.to_owned(),
                 grabbed: false,
                 mapped: true,
                 obscured: false,
@@ -3724,10 +3716,32 @@ impl GlWindow {
             (self.display.x.XFlush)(self.display.raw);
         }
     }
+    fn write_window_title(display: &Display, window: u64, title: &str) -> Result<()> {
+        let clean = title.replace('\0', "");
+        let name = CString::new(clean.as_str())?;
+        unsafe {
+            (display.x.XStoreName)(display.raw, window, name.as_ptr());
+            let net_wm_name = display.atom("_NET_WM_NAME");
+            let utf8_string = display.atom("UTF8_STRING");
+            if net_wm_name != 0 && utf8_string != 0 {
+                (display.x.XChangeProperty)(
+                    display.raw,
+                    window,
+                    net_wm_name,
+                    utf8_string,
+                    8,
+                    xlib::PropModeReplace,
+                    clean.as_ptr(),
+                    clean.len() as libc::c_int,
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_title(&self, title: &str) {
-        if let Ok(name) = CString::new(title.replace('\0', "")) {
+        if Self::write_window_title(&self.display, self.window, title).is_ok() {
             unsafe {
-                (self.display.x.XStoreName)(self.display.raw, self.window, name.as_ptr());
                 (self.display.x.XFlush)(self.display.raw);
             }
         }
@@ -3738,15 +3752,11 @@ impl GlWindow {
         }
         self.display.grab_window_input(self.window)?;
         self.grabbed = true;
-        self.set_title(&format!("{} [GRABBED]", self.base_title));
         Ok(())
     }
     pub fn ungrab_input(&mut self) {
         self.display.ungrab_window_input();
-        if self.grabbed {
-            self.grabbed = false;
-            self.set_title(&self.base_title);
-        }
+        self.grabbed = false;
     }
     pub fn connection_fd(&self) -> i32 {
         unsafe { (self.display.x.XConnectionNumber)(self.display.raw) }

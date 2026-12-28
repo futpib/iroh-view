@@ -62,7 +62,7 @@ use std::{ffi::OsString, path::PathBuf};
 #[derive(Debug, Parser)]
 #[command(
     version = protocol::APP_VERSION,
-    about = "X11 and Wayland windows, applications and displays over Iroh; SSH authentication",
+    about = "Linux (X11/Wayland) and Windows desktops, monitors, and windows over Iroh; SSH authentication",
     override_usage = "iroh-view [OPTIONS] <COMMAND>\n       iroh-view [OPTIONS] [DESTINATION] [VIEW OPTIONS]",
     after_help = "`view` is the default subcommand when no subcommand is given:\n  iroh-view user@hostname [VIEW OPTIONS]  is equivalent to  iroh-view view user@hostname [VIEW OPTIONS]\nRun `iroh-view view --help` to see all viewer options."
 )]
@@ -157,15 +157,19 @@ impl Cli {
 struct ViewArgs {
     #[command(flatten)]
     target: connection::Target,
+    /// Stream a single window by ID (decimal or 0x... hex).
     #[arg(long, conflicts_with_all = ["app", "screen", "layout", "pick"])]
     window: Option<String>,
+    /// Stream all windows belonging to an application (WM_CLASS / app ID).
     #[arg(long, conflicts_with_all = ["window", "screen", "layout", "pick"])]
     app: Option<String>,
+    /// Stream a specific monitor by name, 1-based index, or "primary".
     #[arg(long, conflicts_with_all = ["window", "app", "layout", "pick"])]
     screen: Option<String>,
+    /// Stream the full multi-monitor desktop layout.
     #[arg(long, conflicts_with_all = ["window", "app", "screen", "pick"])]
     layout: bool,
-    /// Interactively pick a local X11 window by clicking it with a crosshair cursor.
+    /// Interactively pick a local X11 or Windows window by clicking it with a crosshair cursor.
     #[arg(long, conflicts_with_all = ["window", "app", "screen", "layout"])]
     pick: bool,
     /// Present each source in a separate local window.
@@ -192,7 +196,7 @@ struct ViewArgs {
     /// Use a fixed H264/HEVC quantizer (0..51; lower means higher quality) without a bitrate cap.
     #[arg(long, conflicts_with = "bitrate")]
     qp: Option<u8>,
-    /// Video encoder: auto (default), hevc, av1, h264_vaapi, hevc_vaapi, av1_vaapi, h264_qsv, hevc_qsv, av1_qsv, h264_nvenc, hevc_nvenc, av1_nvenc, or libx264.
+    /// Video encoder: auto (default), hevc, av1, h264_vaapi, hevc_vaapi, av1_vaapi, h264_qsv, hevc_qsv, av1_qsv, h264_nvenc, hevc_nvenc, av1_nvenc, h264_amf, hevc_amf, av1_amf, h264_mf, hevc_mf, or libx264.
     #[arg(long)]
     encoder: Option<String>,
     /// Encode and present 10-bit P010 video (HEVC/AV1).
@@ -210,7 +214,7 @@ struct ViewArgs {
     /// Disable periodic intra-refresh (overrides intra_refresh = true in config.toml).
     #[arg(long, conflicts_with = "intra_refresh")]
     no_intra_refresh: bool,
-    /// Capture backend: auto (default), x11, kms, or pipewire.
+    /// Capture backend: auto (default), x11, kms, pipewire, dxgi, wgc, or gdi.
     #[arg(long)]
     capture: Option<String>,
     /// Quality preset: auto (default; adapts preset, bitrate, FEC, and intra-refresh to CPU/GPU load and network), fast, balanced, or high.
@@ -878,6 +882,10 @@ async fn run(command: Command, cfg: config::Config) -> Result<()> {
                 );
                 #[cfg(unix)]
                 {
+                    ensure!(
+                        !desktop::is_wayland_host(),
+                        "--pick is only supported on X11 and Windows; on Wayland run `iroh-view sources local` and pass --window or --app"
+                    );
                     request.selection =
                         Selection::Window(tokio::task::spawn_blocking(x11::pick_window).await??);
                 }

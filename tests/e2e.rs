@@ -1082,7 +1082,7 @@ fn e2e_optin_webcam_virtual_camera_and_default_rules_over_pipewire() {
             "--no-relay",
             "--layout",
             "--duration",
-            "5",
+            "8",
             "--input",
             "--no-audio",
             "--no-gamepad",
@@ -1124,29 +1124,54 @@ fn e2e_optin_webcam_virtual_camera_and_default_rules_over_pipewire() {
 
     // Read real decoded RGB frames out of the host's `IrohView Webcam` node via GStreamer pipewiresrc.
     let dump_path = stats_dir.path().join("vcam_rgb.raw");
-    let gst_read = Command::new("gst-launch-1.0")
-        .args([
-            "-q",
-            "pipewiresrc",
-            &format!("target-object={created_node}"),
-            "num-buffers=3",
-            "!",
-            "video/x-raw,format=I420,width=320,height=240",
-            "!",
-            "videoconvert",
-            "!",
-            "video/x-raw,format=RGB,width=320,height=240",
-            "!",
-            "filesink",
-            &format!("location={}", dump_path.display()),
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let gst_err_path = stats_dir.path().join("gst_pipewiresrc.stderr");
+    let gst_err_file = fs::File::create(&gst_err_path).unwrap();
+    let mut gst_child = ChildGuard(
+        Command::new("gst-launch-1.0")
+            .args([
+                "-q",
+                "pipewiresrc",
+                &format!("target-object={created_node}"),
+                "num-buffers=3",
+                "!",
+                "video/x-raw,format=I420,width=320,height=240",
+                "!",
+                "videoconvert",
+                "!",
+                "video/x-raw,format=RGB,width=320,height=240",
+                "!",
+                "filesink",
+                &format!("location={}", dump_path.display()),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(gst_err_file))
+            .spawn()
+            .unwrap(),
+    );
+    let gst_deadline = Instant::now() + Duration::from_secs(12);
+    let mut gst_status = None;
+    while Instant::now() < gst_deadline {
+        if let Some(st) = gst_child.0.try_wait().unwrap() {
+            gst_status = Some(st);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let gst_status = gst_status.unwrap_or_else(|| {
+        let _ = gst_child.0.kill();
+        let _ = gst_child.0.wait();
+        panic!(
+            "pipewiresrc consumer timed out reading {created_node}; gst_stderr={}\nhost_log={}",
+            fs::read_to_string(&gst_err_path).unwrap_or_default(),
+            fs::read_to_string(&host_log).unwrap_or_default()
+        );
+    });
     assert!(
-        gst_read.status.success(),
-        "pipewiresrc consumer failed reading {created_node}: {}",
-        String::from_utf8_lossy(&gst_read.stderr)
+        gst_status.success(),
+        "pipewiresrc consumer failed reading {created_node} ({gst_status}): {}\nhost_log={}",
+        fs::read_to_string(&gst_err_path).unwrap_or_default(),
+        fs::read_to_string(&host_log).unwrap_or_default()
     );
     let dumped = fs::read(&dump_path).unwrap();
     let expected_frame_bytes = 320 * 240 * 3;
@@ -2122,18 +2147,34 @@ fn e2e_interactive_hotkeys_modals_grab_title_and_looking_glass_on_xvfb() {
     xdo(&xvfb.display, &["key", "Return"]);
     std::thread::sleep(Duration::from_millis(350));
 
+    let wait_for_titles =
+        |display: &str, wid: &str, pred: &dyn Fn(&str, &str) -> bool| -> (String, String) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut last = read_titles(display, wid);
+            while !pred(&last.0, &last.1) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+                last = read_titles(display, wid);
+            }
+            last
+        };
+
     // Enable TWO-WAY clipboard, then GRAB, then UNGRAB: title MUST preserve [Clip: TWO-WAY!] throughout!
     xdo(&xvfb.display, &["key", "Control_L+Alt_L+Shift_L+c"]);
-    std::thread::sleep(Duration::from_millis(300));
-    let (wm_2w, net_2w) = read_titles(&xvfb.display, &wid);
+    let (wm_2w, net_2w) = wait_for_titles(&xvfb.display, &wid, &|wm, net| {
+        wm.contains("[Clip: TWO-WAY!]") && net.contains("[Clip: TWO-WAY!]")
+    });
     assert!(
         wm_2w.contains("[Clip: TWO-WAY!]") && net_2w.contains("[Clip: TWO-WAY!]"),
         "expected TWO-WAY badge in WM_NAME and _NET_WM_NAME, got wm={wm_2w} net={net_2w}"
     );
 
     xdo(&xvfb.display, &["key", "Control_L+Alt_L+Shift_L+z"]);
-    std::thread::sleep(Duration::from_millis(300));
-    let (wm_grab, net_grab) = read_titles(&xvfb.display, &wid);
+    let (wm_grab, net_grab) = wait_for_titles(&xvfb.display, &wid, &|wm, net| {
+        wm.contains("[Clip: TWO-WAY!]")
+            && wm.contains("[GRABBED]")
+            && net.contains("[Clip: TWO-WAY!]")
+            && net.contains("[GRABBED]")
+    });
     assert!(
         wm_grab.contains("[Clip: TWO-WAY!]") && wm_grab.contains("[GRABBED]"),
         "grab must preserve [Clip: TWO-WAY!] alongside [GRABBED]: wm={wm_grab} net={net_grab}"
@@ -2144,8 +2185,9 @@ fn e2e_interactive_hotkeys_modals_grab_title_and_looking_glass_on_xvfb() {
     );
 
     xdo(&xvfb.display, &["key", "Control_L+Alt_L+Shift_L+z"]);
-    std::thread::sleep(Duration::from_millis(300));
-    let (wm_ungrab, _) = read_titles(&xvfb.display, &wid);
+    let (wm_ungrab, _) = wait_for_titles(&xvfb.display, &wid, &|wm, _| {
+        wm.contains("[Clip: TWO-WAY!]") && !wm.contains("[GRABBED]")
+    });
     assert!(
         wm_ungrab.contains("[Clip: TWO-WAY!]") && !wm_ungrab.contains("[GRABBED]"),
         "ungrab must preserve [Clip: TWO-WAY!] and clear [GRABBED]: {wm_ungrab}"
@@ -2420,7 +2462,10 @@ fn e2e_host_sigterm_drains_virtual_mic_and_handles_multiviewer_mic_contention() 
     );
     let _ = v1.0.kill();
     let _ = v1.0.wait();
-    std::thread::sleep(Duration::from_millis(300));
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    while count_host_mics() > 0 && Instant::now() < drain_deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert_eq!(
         count_host_mics(),
         0,

@@ -3058,6 +3058,13 @@ pub fn pick_window() -> Result<u64> {
 }
 
 pub(crate) fn pick_window_on_display(display_name: Option<&str>) -> Result<u64> {
+    pick_window_on_display_with_ready(display_name, || {})
+}
+
+fn pick_window_on_display_with_ready(
+    display_name: Option<&str>,
+    on_grabbed: impl FnOnce(),
+) -> Result<u64> {
     const XC_CROSSHAIR: u32 = 34;
     const XK_ESCAPE: u64 = 0xff1b;
     let display = Display::open_named(display_name)?;
@@ -3105,6 +3112,8 @@ pub(crate) fn pick_window_on_display(display_name: Option<&str>) -> Result<u64> 
             cursor,
             escape_keycode,
         };
+        (display.x.XSync)(display.raw, 0);
+        on_grabbed();
         eprintln!("Click a window to mirror (right-click or Esc to cancel)...");
         let mut picked: Option<u64> = None;
         let mut buttons_down = 0i32;
@@ -4579,9 +4588,12 @@ mod tests {
         let target_win = create_test_window(&observer, 100, 100, 300, 200, "PickTarget");
 
         // Case 1: Left-click on target_win picks its ID.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let disp_for_click = xvfb.display.clone();
         let clicker = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(120));
+            if ready_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                return;
+            }
             let d = Display::open_named(Some(&disp_for_click)).unwrap();
             let xt = xtest::Xf86vmode::open().unwrap();
             unsafe {
@@ -4591,17 +4603,23 @@ mod tests {
                     (xt.XTestFakeButtonEvent)(d.raw, 1, 1, 0);
                     (xt.XTestFakeButtonEvent)(d.raw, 1, 0, 0);
                 }
-                (d.x.XFlush)(d.raw);
+                (d.x.XSync)(d.raw, 0);
             }
         });
-        let picked = pick_window_on_display(Some(&xvfb.display)).unwrap();
+        let picked = pick_window_on_display_with_ready(Some(&xvfb.display), || {
+            let _ = ready_tx.send(());
+        })
+        .unwrap();
         clicker.join().unwrap();
         assert_eq!(picked, target_win);
 
         // Case 2: Right-click cancels cleanly.
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
         let disp_for_cancel = xvfb.display.clone();
         let canceller = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(120));
+            if cancel_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                return;
+            }
             let d = Display::open_named(Some(&disp_for_cancel)).unwrap();
             let xt = xtest::Xf86vmode::open().unwrap();
             unsafe {
@@ -4611,10 +4629,13 @@ mod tests {
                     (xt.XTestFakeButtonEvent)(d.raw, 3, 1, 0);
                     (xt.XTestFakeButtonEvent)(d.raw, 3, 0, 0);
                 }
-                (d.x.XFlush)(d.raw);
+                (d.x.XSync)(d.raw, 0);
             }
         });
-        let err = pick_window_on_display(Some(&xvfb.display)).unwrap_err();
+        let err = pick_window_on_display_with_ready(Some(&xvfb.display), || {
+            let _ = cancel_tx.send(());
+        })
+        .unwrap_err();
         canceller.join().unwrap();
         assert!(err.to_string().contains("cancelled"), "{err:#}");
     }
@@ -4736,6 +4757,16 @@ mod tests {
             }
             out
         };
+        let wait_for_keypress = |d: &Display, want: u32| -> bool {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if drain_keypresses(d).contains(&want) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
         let tap_super = || unsafe {
             {
                 let _xext = lock_xext();
@@ -4743,7 +4774,6 @@ mod tests {
                 (xt.XTestFakeKeyEvent)(injector.raw, super_code as u32, 0, 0);
             }
             (injector.x.XSync)(injector.raw, 0);
-            std::thread::sleep(Duration::from_millis(30));
         };
 
         // 1. Ungrabbed: passive WM grab intercepts Super_L; viewer does NOT receive it.
@@ -4751,7 +4781,7 @@ mod tests {
         let _ = drain_keypresses(&viewer);
         tap_super();
         assert!(
-            drain_keypresses(&wm).contains(&(super_code as u32)),
+            wait_for_keypress(&wm, super_code as u32),
             "WM passive grab should intercept Super_L while viewer is ungrabbed"
         );
         assert!(
@@ -4765,7 +4795,7 @@ mod tests {
         let _ = drain_keypresses(&viewer);
         tap_super();
         assert!(
-            drain_keypresses(&viewer).contains(&(super_code as u32)),
+            wait_for_keypress(&viewer, super_code as u32),
             "grabbed viewer must receive Super_L directly"
         );
         assert!(
@@ -4779,7 +4809,7 @@ mod tests {
         let _ = drain_keypresses(&viewer);
         tap_super();
         assert!(
-            drain_keypresses(&wm).contains(&(super_code as u32)),
+            wait_for_keypress(&wm, super_code as u32),
             "WM must receive Super_L again after viewer ungrabs"
         );
     }
@@ -5139,17 +5169,21 @@ mod tests {
                 &layout,
             );
         }
-        std::thread::sleep(Duration::from_millis(50));
-
         let mut received_syms = Vec::new();
-        unsafe {
-            (locker.x.XSync)(locker.raw, 0);
-            while (locker.x.XPending)(locker.raw) > 0 {
-                let mut e: xlib::XEvent = std::mem::zeroed();
-                (locker.x.XNextEvent)(locker.raw, &mut e);
-                if e.get_type() == xlib::KeyPress {
-                    received_syms.push((locker.x.XLookupKeysym)(&mut e.key, 0));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received_syms.len() < 2 && Instant::now() < deadline {
+            unsafe {
+                (locker.x.XSync)(locker.raw, 0);
+                while (locker.x.XPending)(locker.raw) > 0 {
+                    let mut e: xlib::XEvent = std::mem::zeroed();
+                    (locker.x.XNextEvent)(locker.raw, &mut e);
+                    if e.get_type() == xlib::KeyPress {
+                        received_syms.push((locker.x.XLookupKeysym)(&mut e.key, 0));
+                    }
                 }
+            }
+            if received_syms.len() < 2 {
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
         locker.ungrab_window_input();
@@ -5387,19 +5421,25 @@ mod tests {
                 sink.apply(&ev, &sources);
             }
         }
-        std::thread::sleep(Duration::from_millis(60));
-
         let want_mods = xlib::ControlMask | xlib::Mod1Mask | xlib::ShiftMask;
         let mut seen = Vec::new();
-        unsafe {
-            (target_disp.x.XSync)(target_disp.raw, 0);
-            while (target_disp.x.XPending)(target_disp.raw) > 0 {
-                let mut e: xlib::XEvent = std::mem::zeroed();
-                (target_disp.x.XNextEvent)(target_disp.raw, &mut e);
-                if e.get_type() == xlib::KeyPress {
-                    let sym = (target_disp.x.XLookupKeysym)(&mut e.key, 0);
-                    seen.push((sym, e.key.state & want_mods));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !(seen.contains(&(0x2f, want_mods)) && seen.contains(&(0xffc2, want_mods)))
+            && Instant::now() < deadline
+        {
+            unsafe {
+                (target_disp.x.XSync)(target_disp.raw, 0);
+                while (target_disp.x.XPending)(target_disp.raw) > 0 {
+                    let mut e: xlib::XEvent = std::mem::zeroed();
+                    (target_disp.x.XNextEvent)(target_disp.raw, &mut e);
+                    if e.get_type() == xlib::KeyPress {
+                        let sym = (target_disp.x.XLookupKeysym)(&mut e.key, 0);
+                        seen.push((sym, e.key.state & want_mods));
+                    }
                 }
+            }
+            if !(seen.contains(&(0x2f, want_mods)) && seen.contains(&(0xffc2, want_mods))) {
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
         assert!(
@@ -5531,16 +5571,21 @@ mod tests {
                 &app_locked_eff,
             );
         }
-        std::thread::sleep(Duration::from_millis(50));
         let mut got_syms = Vec::new();
-        unsafe {
-            (lock_disp.x.XSync)(lock_disp.raw, 0);
-            while (lock_disp.x.XPending)(lock_disp.raw) > 0 {
-                let mut e: xlib::XEvent = std::mem::zeroed();
-                (lock_disp.x.XNextEvent)(lock_disp.raw, &mut e);
-                if e.get_type() == xlib::KeyPress {
-                    got_syms.push((lock_disp.x.XLookupKeysym)(&mut e.key, 0));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while got_syms.len() < 3 && Instant::now() < deadline {
+            unsafe {
+                (lock_disp.x.XSync)(lock_disp.raw, 0);
+                while (lock_disp.x.XPending)(lock_disp.raw) > 0 {
+                    let mut e: xlib::XEvent = std::mem::zeroed();
+                    (lock_disp.x.XNextEvent)(lock_disp.raw, &mut e);
+                    if e.get_type() == xlib::KeyPress {
+                        got_syms.push((lock_disp.x.XLookupKeysym)(&mut e.key, 0));
+                    }
                 }
+            }
+            if got_syms.len() < 3 {
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
         assert_eq!(

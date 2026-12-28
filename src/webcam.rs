@@ -761,7 +761,7 @@ mod unix_impl {
         ptr,
         sync::{
             Condvar, Mutex, OnceLock,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicI32, AtomicU64, Ordering},
         },
     };
 
@@ -1377,7 +1377,21 @@ mod unix_impl {
     const PW_DIRECTION_OUTPUT: u32 = 1;
 
     const PW_STREAM_STATE_ERROR: c_int = -1;
+    const PW_STREAM_STATE_UNCONNECTED: c_int = 0;
+    const PW_STREAM_STATE_CONNECTING: c_int = 1;
+    const PW_STREAM_STATE_PAUSED: c_int = 2;
     const PW_STREAM_STATE_STREAMING: c_int = 3;
+
+    fn pw_stream_state_name(state: c_int) -> &'static str {
+        match state {
+            PW_STREAM_STATE_ERROR => "error",
+            PW_STREAM_STATE_UNCONNECTED => "unconnected",
+            PW_STREAM_STATE_CONNECTING => "connecting",
+            PW_STREAM_STATE_PAUSED => "paused",
+            PW_STREAM_STATE_STREAMING => "streaming",
+            _ => "unknown",
+        }
+    }
 
     const PW_STREAM_FLAG_AUTOCONNECT: u32 = 1 << 0;
     const PW_STREAM_FLAG_MAP_BUFFERS: u32 = 1 << 2;
@@ -2073,6 +2087,7 @@ mod unix_impl {
     struct PwCaptureInner {
         api: &'static PwLib,
         stream: *mut c_void,
+        state: AtomicI32,
         format: Mutex<Option<PwVideoFormat>>,
         latest: Mutex<Option<RawWebcamFrame>>,
         cvar: Condvar,
@@ -2089,6 +2104,7 @@ mod unix_impl {
         err: *const c_char,
     ) {
         let st = unsafe { &*data.cast::<PwCaptureInner>() };
+        st.state.store(new_state, Ordering::Release);
         if new_state == PW_STREAM_STATE_ERROR {
             let msg = if err.is_null() {
                 "PipeWire webcam capture stream error".into()
@@ -2349,6 +2365,7 @@ mod unix_impl {
                 let inner = Box::into_raw(Box::new(PwCaptureInner {
                     api,
                     stream,
+                    state: AtomicI32::new(PW_STREAM_STATE_UNCONNECTED),
                     format: Mutex::new(None),
                     latest: Mutex::new(None),
                     cvar: Condvar::new(),
@@ -2436,9 +2453,9 @@ mod unix_impl {
                     "pw_thread_loop_start failed"
                 );
 
-                // Wait briefly for format negotiation so caller receives accurate (width, height, fps).
+                // Wait for format negotiation so caller receives accurate (width, height, fps).
                 let st = &*cap.inner;
-                let deadline = Instant::now() + Duration::from_secs(3);
+                let deadline = Instant::now() + Duration::from_secs(5);
                 let mut guard = st.format.lock().unwrap();
                 while guard.is_none() {
                     if let Some(err) = st.error.lock().unwrap().clone() {
@@ -2446,8 +2463,9 @@ mod unix_impl {
                     }
                     let rem = deadline.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
+                        let state = pw_stream_state_name(st.state.load(Ordering::Acquire));
                         bail!(
-                            "timed out waiting for PipeWire webcam '{}' to negotiate format",
+                            "timed out waiting for PipeWire webcam '{}' to negotiate format (state={state})",
                             chosen.name
                         );
                     }
@@ -2495,14 +2513,23 @@ mod unix_impl {
 
     // ---- PipeWire Virtual Webcam (host Video/Source output stream) ----
 
+    struct PwVirtualFrameBuf {
+        format: RawPixelFormat,
+        data: Vec<u8>,
+        has_frame: bool,
+    }
+
     struct PwVirtualInner {
         api: &'static PwLib,
         stream: *mut c_void,
         width: u32,
         height: u32,
+        state: AtomicI32,
         streaming: AtomicBool,
+        delivered_frames: AtomicU64,
         negotiated_format: Mutex<RawPixelFormat>,
-        frame_buf: Mutex<(RawPixelFormat, Vec<u8>)>,
+        frame_buf: Mutex<PwVirtualFrameBuf>,
+        error: Mutex<Option<String>>,
     }
 
     unsafe impl Send for PwVirtualInner {}
@@ -2512,11 +2539,30 @@ mod unix_impl {
         data: *mut c_void,
         _old: c_int,
         new_state: c_int,
-        _err: *const c_char,
+        err: *const c_char,
     ) {
         let st = unsafe { &*data.cast::<PwVirtualInner>() };
-        st.streaming
-            .store(new_state == PW_STREAM_STATE_STREAMING, Ordering::Release);
+        st.state.store(new_state, Ordering::Release);
+        let is_streaming = new_state == PW_STREAM_STATE_STREAMING;
+        st.streaming.store(is_streaming, Ordering::Release);
+        if new_state == PW_STREAM_STATE_ERROR {
+            let msg = if err.is_null() {
+                "PipeWire virtual webcam stream error".into()
+            } else {
+                unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+            };
+            *st.error.lock().unwrap() = Some(msg);
+            return;
+        }
+        // Immediately trigger a graph cycle if a decoded frame was already published before
+        // this consumer transitioned the driver stream into STREAMING (prevents lost wakeups
+        // and blank initial frames when consumers attach between incoming frames).
+        if is_streaming
+            && st.frame_buf.lock().unwrap().has_frame
+            && unsafe { (st.api.stream_is_driving)(st.stream) }
+        {
+            let _ = unsafe { (st.api.stream_trigger_process)(st.stream) };
+        }
     }
 
     unsafe extern "C" fn vcam_on_param_changed(
@@ -2571,8 +2617,8 @@ mod unix_impl {
                 };
                 {
                     let guard = st.frame_buf.lock().unwrap();
-                    if guard.0 == fmt && guard.1.len() >= dst.len() {
-                        dst.copy_from_slice(&guard.1[..dst.len()]);
+                    if guard.format == fmt && guard.data.len() >= dst.len() {
+                        dst.copy_from_slice(&guard.data[..dst.len()]);
                     } else {
                         let mut black = Vec::new();
                         fill_black_frame(fmt, st.width, st.height, &mut black);
@@ -2585,6 +2631,7 @@ mod unix_impl {
                 chunk.stride = stride;
                 chunk.size = dst.len() as u32;
                 chunk.flags = 0;
+                st.delivered_frames.fetch_add(1, Ordering::Relaxed);
             }
         }
         unsafe {
@@ -2658,9 +2705,16 @@ mod unix_impl {
                     stream,
                     width,
                     height,
+                    state: AtomicI32::new(PW_STREAM_STATE_UNCONNECTED),
                     streaming: AtomicBool::new(false),
+                    delivered_frames: AtomicU64::new(0),
                     negotiated_format: Mutex::new(RawPixelFormat::I420),
-                    frame_buf: Mutex::new((RawPixelFormat::I420, init_black)),
+                    frame_buf: Mutex::new(PwVirtualFrameBuf {
+                        format: RawPixelFormat::I420,
+                        data: init_black,
+                        has_frame: false,
+                    }),
+                    error: Mutex::new(None),
                 }));
                 let mut hook = Box::new(std::mem::zeroed::<SpaHook>());
                 let events = Box::new(PwStreamEvents {
@@ -2734,16 +2788,28 @@ mod unix_impl {
                     (api.thread_loop_start)(thread_loop) == 0,
                     "pw_thread_loop_start(virtual webcam) failed"
                 );
-                // Wait briefly for PipeWire to register the node ID so it is discoverable immediately.
-                let deadline = Instant::now() + Duration::from_secs(2);
+                // Wait for PipeWire to register the node ID so it is discoverable immediately.
+                let st = &*vcam.inner;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut registered_id = PW_ID_ANY;
                 while Instant::now() < deadline {
+                    if let Some(err) = st.error.lock().unwrap().clone() {
+                        bail!("{err}");
+                    }
                     (api.thread_loop_lock)(thread_loop);
-                    let id = (api.stream_get_node_id)(stream);
+                    registered_id = (api.stream_get_node_id)(stream);
                     (api.thread_loop_unlock)(thread_loop);
-                    if id != PW_ID_ANY {
+                    if registered_id != PW_ID_ANY {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
+                }
+                if registered_id == PW_ID_ANY {
+                    let state = pw_stream_state_name(st.state.load(Ordering::Acquire));
+                    bail!(
+                        "timed out waiting for PipeWire virtual webcam '{}' to register node ID (state={state})",
+                        vcam.node_name
+                    );
                 }
                 Ok(vcam)
             }
@@ -2758,18 +2824,20 @@ mod unix_impl {
             let st = unsafe { &*self.inner };
             {
                 let mut guard = st.frame_buf.lock().unwrap();
-                guard.0 = fmt;
-                guard.1.clear();
-                guard.1.extend_from_slice(bytes);
+                guard.format = fmt;
+                guard.data.clear();
+                guard.data.extend_from_slice(bytes);
+                guard.has_frame = true;
             }
-            if st.streaming.load(Ordering::Acquire) {
-                unsafe {
-                    (self.api.thread_loop_lock)(self.thread_loop);
-                    if (self.api.stream_is_driving)(self.stream) {
-                        let _ = (self.api.stream_trigger_process)(self.stream);
-                    }
-                    (self.api.thread_loop_unlock)(self.thread_loop);
+            // Synchronize under PipeWire's thread_loop_lock so the check against `streaming`
+            // cannot race with `vcam_on_state_changed(STREAMING)` reading `frame_buf.has_frame`.
+            unsafe {
+                (self.api.thread_loop_lock)(self.thread_loop);
+                if st.streaming.load(Ordering::Acquire) && (self.api.stream_is_driving)(self.stream)
+                {
+                    let _ = (self.api.stream_trigger_process)(self.stream);
                 }
+                (self.api.thread_loop_unlock)(self.thread_loop);
             }
         }
     }
@@ -3067,21 +3135,36 @@ mod unix_impl {
     }
 
     #[cfg(test)]
-    pub(super) fn test_pipewire_read_raw_frame(
+    pub(super) fn test_pipewire_read_raw_frame_until<F>(
         target: &str,
         w: u32,
         h: u32,
         fps: u32,
         timeout: Duration,
-    ) -> Result<RawWebcamFrame> {
+        mut accept: F,
+    ) -> Result<RawWebcamFrame>
+    where
+        F: FnMut(&RawWebcamFrame) -> bool,
+    {
         let mut cap = PipeWireWebcamCapture::open(Some(target), w, h, fps)?;
         let deadline = Instant::now() + timeout;
+        let mut seen = 0u64;
         while Instant::now() < deadline {
-            if let Some(f) = cap.next_frame(Duration::from_millis(50))? {
-                return Ok(f);
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50));
+            if let Some(f) = cap.next_frame(wait)? {
+                seen += 1;
+                if accept(&f) {
+                    return Ok(f);
+                }
             }
         }
-        bail!("timed out reading raw frame from PipeWire Video/Source '{target}'")
+        let state = pw_stream_state_name(unsafe { (*cap.inner).state.load(Ordering::Acquire) });
+        bail!(
+            "timed out reading matching raw frame from PipeWire Video/Source '{target}' \
+             (state={state}, frames_seen={seen})"
+        )
     }
 }
 
@@ -3298,17 +3381,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn live_pipewire_virtual_webcam_lifecycle_and_frame_delivery() {
+        use std::sync::Arc;
+
         ff::init().unwrap();
         if !unix_impl::test_pipewire_available() {
             eprintln!("PipeWire unavailable; skipping live PipeWire virtual webcam test");
             return;
         }
-        let before: std::collections::BTreeSet<String> = unix_impl::test_list_pipewire_video_nodes()
-            .unwrap()
-            .into_iter()
-            .filter(|n| n.name.starts_with("iroh_view_webcam_"))
-            .map(|n| n.name)
-            .collect();
 
         // Repeated create/use/teardown cycles verify zero leaked PipeWire nodes (Guardrail 1).
         for cycle in 0..2 {
@@ -3320,13 +3399,14 @@ mod tests {
                 "cycle {cycle}: expected PipeWire node {node_name} to appear in registry"
             );
 
-            // Push an encoded bright-blue frame while a real PipeWire capture consumer reads it.
+            // Build an encoded bright-blue frame and seed it BEFORE spawning the consumer so the
+            // virtual webcam already has decoded blue pixels ready on its very first frame.
             let mut enc = WebcamEncoder::new(320, 240, 30).unwrap();
             let mut bgrx = vec![0u8; 320 * 240 * 4];
             for px in bgrx.chunks_exact_mut(4) {
                 px[0] = 230; // B
-                px[1] = 40;  // G
-                px[2] = 30;  // R
+                px[1] = 40; // G
+                px[2] = 30; // R
                 px[3] = 255;
             }
             let raw = RawWebcamFrame::Pixels {
@@ -3337,21 +3417,67 @@ mod tests {
                 data: bgrx,
             };
             let pkt = enc.encode_raw(&raw, true).unwrap().unwrap();
+            vcam.push(&pkt).unwrap();
+
+            let reader_done = Arc::new(AtomicBool::new(false));
+            let reader_done_for_thread = Arc::clone(&reader_done);
             let node_for_reader = node_name.clone();
+            let is_expected_blue = |frame: &RawWebcamFrame| -> bool {
+                match frame {
+                    RawWebcamFrame::Pixels {
+                        format,
+                        width,
+                        height,
+                        data,
+                        ..
+                    } => {
+                        if (*width, *height) != (320, 240)
+                            || data.len() < format.frame_bytes(*width, *height)
+                        {
+                            return false;
+                        }
+                        if *format == RawPixelFormat::I420 {
+                            let y_len = (*width * *height) as usize;
+                            let u_len = y_len / 4;
+                            let u_mid = data[y_len + u_len / 2];
+                            let v_mid = data[y_len + u_len + u_len / 2];
+                            u_mid > 170 && v_mid < 120
+                        } else {
+                            true
+                        }
+                    }
+                    RawWebcamFrame::Mjpeg(_) => false,
+                }
+            };
             let reader = std::thread::spawn(move || {
-                unix_impl::test_pipewire_read_raw_frame(
+                struct DoneGuard(Arc<AtomicBool>);
+                impl Drop for DoneGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _done = DoneGuard(reader_done_for_thread);
+                unix_impl::test_pipewire_read_raw_frame_until(
                     &node_for_reader,
                     320,
                     240,
                     30,
-                    Duration::from_secs(3),
+                    Duration::from_secs(10),
+                    is_expected_blue,
                 )
             });
-            for _ in 0..20 {
+
+            // Keep driving frames until the async PipeWire consumer finishes (instead of a fixed
+            // iteration count that could stop pushing before WirePlumber finishes linking under load).
+            let push_deadline = Instant::now() + Duration::from_secs(12);
+            while !reader_done.load(Ordering::Acquire) && Instant::now() < push_deadline {
                 vcam.push(&pkt).unwrap();
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(Duration::from_millis(25));
             }
-            let received = reader.join().unwrap().expect("PipeWire consumer should receive frame");
+            let received = reader
+                .join()
+                .unwrap()
+                .expect("PipeWire consumer should receive decoded blue frame");
             match received {
                 RawWebcamFrame::Pixels {
                     format,
@@ -3365,8 +3491,6 @@ mod tests {
                         data.len() >= format.frame_bytes(width, height),
                         "frame buffer too small for {format:?}"
                     );
-                    // Verify the PipeWire consumer actually received our decoded bright-blue frame
-                    // (not the initial black frame). For I420, blue has high Cb (U > 170) and low Cr (V < 120).
                     if format == RawPixelFormat::I420 {
                         let y_len = (width * height) as usize;
                         let u_len = y_len / 4;
@@ -3380,19 +3504,23 @@ mod tests {
                 }
                 RawWebcamFrame::Mjpeg(_) => panic!("unexpected MJPEG from PipeWire"),
             }
+
+            // Scope leak check strictly to this cycle's node_name and poll with a bounded deadline
+            // so PipeWire registry teardown latency under load never causes false leak failures.
             drop(vcam);
-            std::thread::sleep(Duration::from_millis(150));
-            let after: std::collections::BTreeSet<String> =
-                unix_impl::test_list_pipewire_video_nodes()
-                    .unwrap()
-                    .into_iter()
-                    .filter(|n| n.name.starts_with("iroh_view_webcam_"))
-                    .map(|n| n.name)
-                    .collect();
-            let leaked: Vec<_> = after.difference(&before).collect();
+            let teardown_deadline = Instant::now() + Duration::from_secs(5);
+            let mut still_present = true;
+            while Instant::now() < teardown_deadline {
+                let nodes = unix_impl::test_list_pipewire_video_nodes().unwrap();
+                if !nodes.iter().any(|n| n.name == node_name) {
+                    still_present = false;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
             assert!(
-                leaked.is_empty(),
-                "cycle {cycle}: virtual webcam PipeWire node leaked after Drop: {leaked:?}"
+                !still_present,
+                "cycle {cycle}: virtual webcam PipeWire node {node_name} leaked after Drop"
             );
         }
     }

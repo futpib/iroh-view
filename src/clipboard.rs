@@ -2204,7 +2204,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn live_xvfb_x11_clipboard_respects_watch_flag_and_syncs_utf8_text() {
-        use std::{os::fd::FromRawFd, sync::mpsc, thread};
+        use std::{os::fd::FromRawFd, sync::mpsc};
         use std::io::{BufRead, BufReader};
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
@@ -2271,6 +2271,11 @@ mod tests {
 
         // 1. With watch_local = false (viewer default), external X11 copies MUST NOT be emitted!
         writer.set_text("host-secret-while-watch-off".into());
+        // Synchronize on writer's FIFO command queue so X11 selection ownership is active before step 2.
+        assert_eq!(
+            writer.read_once(Duration::from_secs(2)).unwrap(),
+            Some("host-secret-while-watch-off".into())
+        );
         assert!(
             watch_rx.recv_timeout(Duration::from_millis(250)).is_err(),
             "clipboard worker must not emit local clipboard events while watch_local=false"
@@ -2284,6 +2289,7 @@ mod tests {
 
         // 3. Enabling watch_local must NOT retroactively emit the pre-existing secret!
         watcher.set_watch_local(true);
+        let _ = watcher.read_once(Duration::from_secs(2)).unwrap();
         assert!(
             watch_rx.recv_timeout(Duration::from_millis(250)).is_err(),
             "enabling watch_local must not retroactively emit pre-existing clipboard text"
@@ -2298,7 +2304,8 @@ mod tests {
 
         // 5. Turning watch_local back off stops notifications again.
         watcher.set_watch_local(false);
-        thread::sleep(Duration::from_millis(50));
+        // FIFO barrier on watcher worker ensures SetWatchLocal(false) has executed before writer copies.
+        let _ = watcher.read_once(Duration::from_secs(2)).unwrap();
         writer.set_text("secret-after-watch-disabled".into());
         assert!(
             watch_rx.recv_timeout(Duration::from_millis(250)).is_err(),

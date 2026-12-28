@@ -9,8 +9,12 @@
 use serde_json::Value;
 use std::{
     fs,
+    io::{BufRead, BufReader},
     net::TcpListener,
-    os::unix::fs::PermissionsExt,
+    os::{
+        fd::FromRawFd,
+        unix::{fs::PermissionsExt, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
@@ -41,52 +45,61 @@ impl Drop for XvfbGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let num = self.display.trim_start_matches(':');
+        let _ = fs::remove_file(format!("/tmp/.X{num}-lock"));
+        let _ = fs::remove_file(format!("/tmp/.X11-unix/X{num}"));
     }
 }
 
-static NEXT_XVFB_OFFSET: AtomicU32 = AtomicU32::new(0);
-
 fn spawn_xvfb() -> Option<XvfbGuard> {
-    let base = 300 + (std::process::id() % 30) * 4;
-    for _ in 0..300 {
-        let num = base + NEXT_XVFB_OFFSET.fetch_add(1, Ordering::Relaxed);
-        let display = format!(":{num}");
-        let sock = format!("/tmp/.X11-unix/X{num}");
-        let lock = format!("/tmp/.X{num}-lock");
-        if Path::new(&sock).exists() || Path::new(&lock).exists() {
-            continue;
-        }
-        let Ok(mut child) = Command::new("Xvfb")
-            .args([
-                &display,
-                "-screen",
-                "0",
-                "1280x720x24",
-                "-nolisten",
-                "tcp",
-                "-ac",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return None;
-        };
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if Path::new(&sock).exists() {
-                return Some(XvfbGuard { child, display });
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return None;
+    }
+    let read_fd = fds[0];
+    let write_fd = fds[1];
+    let mut cmd = Command::new("Xvfb");
+    cmd.args([
+        "-noreset",
+        "-screen",
+        "0",
+        "1280x720x24",
+        "-nolisten",
+        "tcp",
+        "-ac",
+        "-displayfd",
+        &write_fd.to_string(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(write_fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
             }
-            if child.try_wait().ok().flatten().is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn();
+    unsafe { libc::close(write_fd) };
+    let Ok(mut child) = child else {
+        unsafe { libc::close(read_fd) };
+        return None;
+    };
+    let mut reader = BufReader::new(unsafe { fs::File::from_raw_fd(read_fd) });
+    let mut buf = String::new();
+    let _ = reader.read_line(&mut buf);
+    let num = buf.trim();
+    if num.is_empty() {
         let _ = child.kill();
         let _ = child.wait();
+        return None;
     }
-    None
+    Some(XvfbGuard {
+        child,
+        display: format!(":{num}"),
+    })
 }
 
 struct HeadlessKwin {
@@ -95,11 +108,14 @@ struct HeadlessKwin {
     wayland_display: String,
 }
 
+static NEXT_KWIN_OFFSET: AtomicU32 = AtomicU32::new(0);
+
 impl HeadlessKwin {
     fn spawn() -> Option<Self> {
         let runtime_dir = tempfile::tempdir().ok()?;
         fs::set_permissions(runtime_dir.path(), fs::Permissions::from_mode(0o700)).ok()?;
-        let wayland_display = format!("iroh-e2e-wl-{}", std::process::id());
+        let seq = NEXT_KWIN_OFFSET.fetch_add(1, Ordering::Relaxed);
+        let wayland_display = format!("iroh-e2e-wl-{}-{seq}", std::process::id());
         let orig_rt = std::env::var("XDG_RUNTIME_DIR")
             .unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
         for sock in ["pipewire-0", "pipewire-0-manager", "bus"] {
@@ -521,25 +537,34 @@ fn e2e_x11_viewer_binary_renders_animated_fixture_and_records_full_stats() {
         .env_remove("WAYLAND_DISPLAY")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "X11 viewer failed: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "X11 viewer failed: stderr={stderr}");
     let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
-    assert!(stats["frames"].as_u64().unwrap_or(0) > 0, "no frames decoded: {stats}");
-    assert!(stats["rendered"].as_u64().unwrap_or(0) > 0, "no frames rendered: {stats}");
+    assert!(
+        stats["frames"].as_u64().unwrap_or(0) > 0,
+        "no frames decoded: {stats}; stderr={stderr}"
+    );
+    assert!(
+        stats["rendered"].as_u64().unwrap_or(0) > 0,
+        "no frames rendered: {stats}; stderr={stderr}"
+    );
     assert_eq!(stats["selected_path"].as_str(), Some("direct"));
     let host_timing = &stats["host_timing"][0];
-    assert!(host_timing["fps"].as_u64().unwrap_or(0) > 0, "missing fps: {host_timing}");
-    assert!(host_timing["vbv_kbytes"].as_u64().unwrap_or(0) > 0, "missing vbv_kbytes: {host_timing}");
+    assert!(
+        host_timing["fps"].as_u64().unwrap_or(0) > 0,
+        "missing fps: {host_timing}; stderr={stderr}"
+    );
+    assert!(
+        host_timing["vbv_kbytes"].as_u64().unwrap_or(0) > 0,
+        "missing vbv_kbytes: {host_timing}; stderr={stderr}"
+    );
     assert!(
         host_timing["frame_bytes"]["count"].as_u64().unwrap_or(0) > 0,
-        "missing frame_bytes: {host_timing}"
+        "missing frame_bytes: {host_timing}; stderr={stderr}"
     );
     assert!(
         host_timing["encoded_qp"]["count"].as_u64().unwrap_or(0) > 0,
-        "missing encoded_qp: {host_timing}"
+        "missing encoded_qp: {host_timing}; stderr={stderr}"
     );
 }
 
@@ -577,19 +602,16 @@ fn e2e_wayland_viewer_and_host_binaries_render_live_on_isolated_kwin() {
         .env_remove("XAUTHORITY")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "Wayland viewer+host failed: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "Wayland viewer+host failed: stderr={stderr}");
     let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
     assert!(
         stats["frames"].as_u64().unwrap_or(0) > 0,
-        "Wayland viewer decoded 0 frames: {stats}"
+        "Wayland viewer decoded 0 frames: {stats}; stderr={stderr}"
     );
     assert!(
         stats["rendered"].as_u64().unwrap_or(0) > 0,
-        "Wayland viewer rendered 0 frames: {stats}"
+        "Wayland viewer rendered 0 frames: {stats}; stderr={stderr}"
     );
     assert_eq!(stats["selected_path"].as_str(), Some("direct"));
 }
@@ -662,7 +684,7 @@ fn e2e_audio_and_optin_mic_virtual_source_over_pipewire_pulse() {
                 "-f",
                 "lavfi",
                 "-i",
-                "sine=frequency=440:sample_rate=48000:duration=8",
+                "sine=frequency=440:sample_rate=48000:duration=20",
                 "-ac",
                 "2",
                 "-f",
@@ -689,26 +711,69 @@ fn e2e_audio_and_optin_mic_virtual_source_over_pipewire_pulse() {
         .unwrap_or_else(|_| format!("unix:{}/native", orig_pulse.display()));
     let stats_dir = tempfile::tempdir().unwrap();
     let stats_path = stats_dir.path().join("audio_mic_stats.json");
+    let host_log = stats_dir.path().join("audio_mic_host.log");
     let monitor = format!("{src_sink_name}.monitor");
 
-    let list_mic_sources = || -> std::collections::BTreeSet<String> {
+    // Spawn an isolated persistent host so we can scope PipeWire/PulseAudio virtual-mic leak
+    // assertions strictly to this test's host PID without colliding with concurrent e2e tests.
+    let host_log_file = fs::File::create(&host_log).unwrap();
+    let mut host = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(["host", "--session", "e2e-audio-mic", "--no-relay"])
+            .env("DISPLAY", &xvfb.display)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("XDG_SESSION_TYPE", "x11")
+            .env("PULSE_SERVER", &pulse_server)
+            .env("IROH_VIEW_AUDIO_SOURCE", &monitor)
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(host_log_file))
+            .spawn()
+            .unwrap(),
+    );
+    let host_pid = host.0.id();
+    let sock_path = runtime.path().join("iroh-view/e2e-audio-mic.sock");
+    let sock_deadline = Instant::now() + Duration::from_secs(10);
+    while !sock_path.exists() && Instant::now() < sock_deadline {
+        assert!(
+            host.0.try_wait().unwrap().is_none(),
+            "audio+mic host exited early; log={}",
+            fs::read_to_string(&host_log).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        sock_path.exists(),
+        "audio+mic host socket did not appear; log={}",
+        fs::read_to_string(&host_log).unwrap_or_default()
+    );
+
+    let list_host_mic_sources = || -> Vec<String> {
+        let mic_prefix = format!("iroh_view_mic_{host_pid}_");
+        let sink_prefix = format!("iroh_view_mic_sink_{host_pid}_");
         let out = Command::new("pactl")
             .args(["list", "short", "sources"])
+            .env("PULSE_SERVER", &pulse_server)
             .output()
             .unwrap();
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|line| line.split_whitespace().nth(1))
-            .filter(|name| name.contains("iroh_view_mic"))
+            .filter(|name| name.starts_with(&mic_prefix) || name.starts_with(&sink_prefix))
             .map(ToOwned::to_owned)
             .collect()
     };
-    let mic_sources_before = list_mic_sources();
 
     let out = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
         .args([
+            "--no-config",
             "view",
             "local",
+            "--session",
+            "e2e-audio-mic",
+            "--no-relay",
             "--layout",
             "--duration",
             "3",
@@ -733,27 +798,39 @@ fn e2e_audio_and_optin_mic_virtual_source_over_pipewire_pulse() {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "audio+mic viewer failed: {stderr}");
+    assert!(
+        out.status.success(),
+        "audio+mic viewer failed: {stderr}\nhost_log={}",
+        fs::read_to_string(&host_log).unwrap_or_default()
+    );
 
     let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
     assert!(
         stats["audio_packets"].as_u64().unwrap_or(0) > 10,
-        "expected >10 desktop audio packets over Iroh, got {stats}; stderr={stderr}"
+        "expected >10 desktop audio packets over Iroh, got {stats}; stderr={stderr}\nhost_log={}",
+        fs::read_to_string(&host_log).unwrap_or_default()
     );
     assert!(
         stats["mic_packets_sent"].as_u64().unwrap_or(0) > 10,
-        "expected >10 viewer mic packets over Iroh, got {stats}; stderr={stderr}"
+        "expected >10 viewer mic packets over Iroh, got {stats}; stderr={stderr}\nhost_log={}",
+        fs::read_to_string(&host_log).unwrap_or_default()
     );
 
-    // Virtual host microphone created by this test must be cleanly torn down after disconnect
-    // (without tripping over any pre-existing live iroh-view --mic session on the machine).
-    std::thread::sleep(Duration::from_millis(300));
-    let mic_sources_after = list_mic_sources();
-    let leaked: Vec<_> = mic_sources_after.difference(&mic_sources_before).collect();
+    // Virtual host microphone created by this host must be cleanly torn down after viewer
+    // disconnect (even while the persistent host stays running).
+    let drain_deadline = Instant::now() + Duration::from_secs(3);
+    let mut leaked = list_host_mic_sources();
+    while !leaked.is_empty() && Instant::now() < drain_deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        leaked = list_host_mic_sources();
+    }
     assert!(
         leaked.is_empty(),
-        "virtual microphone leaked after disconnect: {leaked:?}"
+        "virtual microphone leaked for host pid {host_pid} after disconnect: {leaked:?}\nhost_log={}",
+        fs::read_to_string(&host_log).unwrap_or_default()
     );
+    let _ = host.0.kill();
+    let _ = host.0.wait();
 }
 
 /// Real PipeWire end-to-end test for opt-in viewer webcam (`--webcam` -> host virtual
@@ -848,15 +925,61 @@ fn e2e_optin_webcam_virtual_camera_and_default_rules_over_pipewire() {
         let _ = std::os::unix::fs::symlink(&pw_lock, runtime.path().join("pipewire-0.lock"));
     }
     let stats_dir = tempfile::tempdir().unwrap();
+    let host_log = stats_dir.path().join("webcam_host.log");
     let cam_env = format!("pipewire:{test_cam_name}");
 
+    // Spawn an isolated persistent host so PipeWire virtual-webcam node assertions are scoped
+    // strictly to `iroh_view_webcam_{host_pid}_*` with zero cross-talk from concurrent runs.
+    let host_log_file = fs::File::create(&host_log).unwrap();
+    let mut host = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_iroh-view"))
+            .args(["host", "--session", "e2e-webcam", "--no-relay"])
+            .env("DISPLAY", &xvfb.display)
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env("XDG_SESSION_TYPE", "x11")
+            .env("IROH_VIEW_VIRTUAL_WEBCAM_DEVICE", "pipewire")
+            .env_remove("XAUTHORITY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(host_log_file))
+            .spawn()
+            .unwrap(),
+    );
+    let host_pid = host.0.id();
+    let sock_path = runtime.path().join("iroh-view/e2e-webcam.sock");
+    let sock_deadline = Instant::now() + Duration::from_secs(10);
+    while !sock_path.exists() && Instant::now() < sock_deadline {
+        assert!(
+            host.0.try_wait().unwrap().is_none(),
+            "webcam host exited early; log={}",
+            fs::read_to_string(&host_log).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        sock_path.exists(),
+        "webcam host socket did not appear; log={}",
+        fs::read_to_string(&host_log).unwrap_or_default()
+    );
+    let host_cam_prefix = format!("iroh_view_webcam_{host_pid}_");
+    let list_host_webcams = || -> std::collections::BTreeSet<String> {
+        list_iroh_webcams()
+            .into_iter()
+            .filter(|name| name.starts_with(&host_cam_prefix))
+            .collect()
+    };
+
     // 1. Default OFF rule: omitting `--webcam` sends 0 frames and creates 0 virtual cameras.
-    let before_default = list_iroh_webcams();
     let default_stats_path = stats_dir.path().join("webcam_default_off.json");
     let out_default = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
         .args([
+            "--no-config",
             "view",
             "local",
+            "--session",
+            "e2e-webcam",
+            "--no-relay",
             "--layout",
             "--duration",
             "2",
@@ -877,34 +1000,38 @@ fn e2e_optin_webcam_virtual_camera_and_default_rules_over_pipewire() {
         .env_remove("WAYLAND_DISPLAY")
         .output()
         .unwrap();
+    let default_stderr = String::from_utf8_lossy(&out_default.stderr);
     assert!(
         out_default.status.success(),
-        "default-off viewer failed: {}",
-        String::from_utf8_lossy(&out_default.stderr)
+        "default-off viewer failed: {default_stderr}"
     );
     let default_stats: Value =
         serde_json::from_str(&fs::read_to_string(&default_stats_path).unwrap()).unwrap();
     assert_eq!(
         default_stats["webcam_frames_sent"].as_u64().unwrap_or(0),
         0,
-        "default session without --webcam must send 0 webcam frames: {default_stats}"
+        "default session without --webcam must send 0 webcam frames: {default_stats}; stderr={default_stderr}"
     );
     assert_eq!(
         default_stats["webcam_packets_sent"].as_u64().unwrap_or(0),
         0,
-        "default session without --webcam must send 0 webcam packets: {default_stats}"
+        "default session without --webcam must send 0 webcam packets: {default_stats}; stderr={default_stderr}"
     );
     assert!(
-        list_iroh_webcams().difference(&before_default).next().is_none(),
-        "default session must not create any virtual webcam"
+        list_host_webcams().is_empty(),
+        "default session must not create any virtual webcam for host pid {host_pid}"
     );
 
     // 2. Read-only rule: `--no-input --webcam` blocks webcam forwarding.
     let ro_stats_path = stats_dir.path().join("webcam_readonly.json");
     let out_ro = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
         .args([
+            "--no-config",
             "view",
             "local",
+            "--session",
+            "e2e-webcam",
+            "--no-relay",
             "--layout",
             "--duration",
             "2",
@@ -936,16 +1063,23 @@ fn e2e_optin_webcam_virtual_camera_and_default_rules_over_pipewire() {
         serde_json::from_str(&fs::read_to_string(&ro_stats_path).unwrap()).unwrap();
     assert_eq!(ro_stats["webcam_frames_sent"].as_u64().unwrap_or(0), 0);
     assert_eq!(ro_stats["webcam_packets_sent"].as_u64().unwrap_or(0), 0);
+    assert!(
+        list_host_webcams().is_empty(),
+        "readonly session must not create any virtual webcam for host pid {host_pid}"
+    );
 
     // 3. Opt-in live streaming: `--input --webcam` streams H.264 over Iroh QUIC to host's
     //    PipeWire `"IrohView Webcam"` node, a real `gst-launch-1.0 pipewiresrc` consumer reads
     //    decoded RGB frames, and disconnect cleanly tears down the virtual camera node.
-    let cams_before = list_iroh_webcams();
     let live_stats_path = stats_dir.path().join("webcam_live.json");
     let child = Command::new(env!("CARGO_BIN_EXE_iroh-view"))
         .args([
+            "--no-config",
             "view",
             "local",
+            "--session",
+            "e2e-webcam",
+            "--no-relay",
             "--layout",
             "--duration",
             "5",
@@ -971,18 +1105,22 @@ fn e2e_optin_webcam_virtual_camera_and_default_rules_over_pipewire() {
         .spawn()
         .unwrap();
 
-    // Poll for the host's newly created `iroh_view_webcam_*` PipeWire node.
+    // Poll for this host's newly created `iroh_view_webcam_{host_pid}_*` PipeWire node.
     let mut created_node: Option<String> = None;
-    let poll_deadline = Instant::now() + Duration::from_secs(4);
+    let poll_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < poll_deadline {
-        let now_cams = list_iroh_webcams();
-        if let Some(new_node) = now_cams.difference(&cams_before).next() {
-            created_node = Some(new_node.clone());
+        if let Some(new_node) = list_host_webcams().into_iter().next() {
+            created_node = Some(new_node);
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let created_node = created_node.expect("expected host virtual webcam node in PipeWire");
+    let created_node = created_node.unwrap_or_else(|| {
+        panic!(
+            "expected host virtual webcam node ({host_cam_prefix}*) in PipeWire; host_log={}",
+            fs::read_to_string(&host_log).unwrap_or_default()
+        )
+    });
 
     // Read real decoded RGB frames out of the host's `IrohView Webcam` node via GStreamer pipewiresrc.
     let dump_path = stats_dir.path().join("vcam_rgb.raw");
@@ -1026,7 +1164,8 @@ fn e2e_optin_webcam_virtual_camera_and_default_rules_over_pipewire() {
     let live_stderr = String::from_utf8_lossy(&out_live.stderr);
     assert!(
         out_live.status.success(),
-        "live webcam viewer failed: {live_stderr}"
+        "live webcam viewer failed: {live_stderr}\nhost_log={}",
+        fs::read_to_string(&host_log).unwrap_or_default()
     );
     let live_stats: Value =
         serde_json::from_str(&fs::read_to_string(&live_stats_path).unwrap()).unwrap();
@@ -1039,14 +1178,20 @@ fn e2e_optin_webcam_virtual_camera_and_default_rules_over_pipewire() {
         "expected >10 viewer webcam packets over Iroh, got {live_stats}; stderr={live_stderr}"
     );
 
-    // Virtual host webcam created by this test must be cleanly torn down after disconnect.
-    std::thread::sleep(Duration::from_millis(300));
-    let cams_after = list_iroh_webcams();
-    let leaked: Vec<_> = cams_after.difference(&cams_before).collect();
+    // Virtual host webcam created by this host must be cleanly torn down after disconnect.
+    let drain_deadline = Instant::now() + Duration::from_secs(3);
+    let mut leaked = list_host_webcams();
+    while !leaked.is_empty() && Instant::now() < drain_deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        leaked = list_host_webcams();
+    }
     assert!(
         leaked.is_empty(),
-        "virtual webcam PipeWire node leaked after disconnect: {leaked:?}"
+        "virtual webcam PipeWire node leaked for host pid {host_pid} after disconnect: {leaked:?}\nhost_log={}",
+        fs::read_to_string(&host_log).unwrap_or_default()
     );
+    let _ = host.0.kill();
+    let _ = host.0.wait();
 }
 
 /// Real hardware encoder (`--encoder auto`) end-to-end smoke check when a hardware GPU exists.
@@ -1089,9 +1234,15 @@ fn e2e_hardware_encoder_auto_runs_when_gpu_present() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "hw auto viewer failed: {stderr}");
     let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
-    assert!(stats["frames"].as_u64().unwrap_or(0) > 0, "no frames decoded: {stats}");
+    assert!(
+        stats["frames"].as_u64().unwrap_or(0) > 0,
+        "no frames decoded: {stats}; stderr={stderr}"
+    );
     let encoders = stats["encoders"].as_object().expect("missing encoders map");
-    assert!(!encoders.is_empty(), "expected at least one encoder: {stats}");
+    assert!(
+        !encoders.is_empty(),
+        "expected at least one encoder: {stats}; stderr={stderr}"
+    );
     let used_hw = encoders.values().any(|v| {
         v.as_str()
             .is_some_and(|n| n.contains("nvenc") || n.contains("vaapi") || n.contains("qsv"))
@@ -1106,11 +1257,34 @@ fn e2e_hardware_encoder_auto_runs_when_gpu_present() {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
-    let has_vaapi_encode = Command::new("vainfo")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("VAEntrypointEncSlice"));
+    let has_vaapi_encode = {
+        let render_nodes: Vec<PathBuf> = fs::read_dir("/dev/dri")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("renderD"))
+            })
+            .collect();
+        let drm_has_encode = render_nodes.iter().any(|dev| {
+            Command::new("vainfo")
+                .args(["--display", "drm", "--device"])
+                .arg(dev)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("VAEntrypointEncSlice"))
+        });
+        drm_has_encode
+            || Command::new("vainfo")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("VAEntrypointEncSlice"))
+    };
     if has_nvidia_hw || has_vaapi_encode {
         assert!(
             used_hw,
@@ -1245,7 +1419,7 @@ fn e2e_x11_app_and_window_survive_lock_screen_minimized_and_offscreen() {
     let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
     assert!(
         stats["frames"].as_u64().unwrap_or(0) > 0,
-        "expected decoded frames across lock/app transitions: {stats}"
+        "expected decoded frames across lock/app transitions: {stats}; stderr={stderr}"
     );
     let seen: Vec<u64> = stats["sources_seen"]
         .as_array()
@@ -1376,7 +1550,7 @@ fn e2e_x11_window_starts_cleanly_while_locked_and_minimized_then_recovers() {
     let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
     assert!(
         stats["frames"].as_u64().unwrap_or(0) > 0,
-        "expected decoded frames across locked startup + unlock: {stats}"
+        "expected decoded frames across locked startup + unlock: {stats}; stderr={stderr}"
     );
     let seen: Vec<u64> = stats["sources_seen"]
         .as_array()
@@ -1535,13 +1709,16 @@ fn e2e_x11_and_wayland_cross_display_matrix() {
         cmd_x2w.args(["--ssh-option", opt]);
     }
     let out_x2w = cmd_x2w.output().unwrap();
+    let x2w_stderr = String::from_utf8_lossy(&out_x2w.stderr);
     assert!(
         out_x2w.status.success(),
-        "X11 host -> Wayland viewer failed: {}",
-        String::from_utf8_lossy(&out_x2w.stderr)
+        "X11 host -> Wayland viewer failed: {x2w_stderr}"
     );
     let st_x2w: Value = serde_json::from_str(&fs::read_to_string(&stats_x2w).unwrap()).unwrap();
-    assert!(st_x2w["rendered"].as_u64().unwrap_or(0) > 0, "X11->Wayland rendered 0: {st_x2w}");
+    assert!(
+        st_x2w["rendered"].as_u64().unwrap_or(0) > 0,
+        "X11->Wayland rendered 0: {st_x2w}; stderr={x2w_stderr}"
+    );
 
     // --- 2. Wayland Host (kwin_wayland) -> X11 Viewer (Xvfb) ---
     let mut wl_host = ChildGuard(
@@ -1609,13 +1786,16 @@ fn e2e_x11_and_wayland_cross_display_matrix() {
         cmd_w2x.args(["--ssh-option", opt]);
     }
     let out_w2x = cmd_w2x.output().unwrap();
+    let w2x_stderr = String::from_utf8_lossy(&out_w2x.stderr);
     assert!(
         out_w2x.status.success(),
-        "Wayland host -> X11 viewer failed: {}",
-        String::from_utf8_lossy(&out_w2x.stderr)
+        "Wayland host -> X11 viewer failed: {w2x_stderr}"
     );
     let st_w2x: Value = serde_json::from_str(&fs::read_to_string(&stats_w2x).unwrap()).unwrap();
-    assert!(st_w2x["rendered"].as_u64().unwrap_or(0) > 0, "Wayland->X11 rendered 0: {st_w2x}");
+    assert!(
+        st_w2x["rendered"].as_u64().unwrap_or(0) > 0,
+        "Wayland->X11 rendered 0: {st_w2x}; stderr={w2x_stderr}"
+    );
 }
 
 /// Multiple concurrent viewers connecting to a single persistent `iroh-view host`:
@@ -1749,20 +1929,22 @@ fn e2e_concurrent_multi_viewer_sharing_divergence_and_distinct_sources_on_xvfb()
 
     for (label, child, stats_path) in [("v1", v1, s1), ("v2", v2, s2), ("v3", v3, s3), ("v4", v4, s4)] {
         let out = child.wait_with_output().unwrap();
+        let v_stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             out.status.success(),
-            "{label} failed: stderr={}\nhost_log={}",
-            String::from_utf8_lossy(&out.stderr),
+            "{label} failed: stderr={v_stderr}\nhost_log={}",
             fs::read_to_string(&host_log).unwrap_or_default()
         );
         let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
         assert!(
             stats["frames"].as_u64().unwrap_or(0) > 0,
-            "{label} decoded 0 frames: {stats}"
+            "{label} decoded 0 frames: {stats}; stderr={v_stderr}\nhost_log={}",
+            fs::read_to_string(&host_log).unwrap_or_default()
         );
         assert!(
             stats["rendered"].as_u64().unwrap_or(0) > 0,
-            "{label} rendered 0 frames: {stats}"
+            "{label} rendered 0 frames: {stats}; stderr={v_stderr}\nhost_log={}",
+            fs::read_to_string(&host_log).unwrap_or_default()
         );
     }
 
@@ -2372,21 +2554,21 @@ fn e2e_pigeons_transport_config_cli_codec_modes_and_wayland_pick_guard() {
             .env_remove("WAYLAND_DISPLAY")
             .stdin(Stdio::null());
         let out = cmd.output().expect("run viewer mode");
+        let mode_stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             out.status.success(),
-            "mode {name} failed: stderr={}",
-            String::from_utf8_lossy(&out.stderr)
+            "mode {name} failed: stderr={mode_stderr}"
         );
         let stats: Value = serde_json::from_str(&fs::read_to_string(&stats_path).unwrap()).unwrap();
         assert!(
             stats["frames"].as_u64().unwrap_or(0) > 0 && stats["rendered"].as_u64().unwrap_or(0) > 0,
-            "mode {name} produced no rendered frames: {stats}"
+            "mode {name} produced no rendered frames: {stats}; stderr={mode_stderr}"
         );
         if name == "separate_2win" {
             assert_eq!(
                 stats["presentation_sizes"].as_object().map_or(0, |m| m.len()),
                 2,
-                "separate_2win must open 2 viewer windows: {stats}"
+                "separate_2win must open 2 viewer windows: {stats}; stderr={mode_stderr}"
             );
         }
     }

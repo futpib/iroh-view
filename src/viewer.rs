@@ -62,7 +62,111 @@ const TOAST_DURATION: Duration = Duration::from_millis(1500);
 const VIDEO_PAUSE_DEBOUNCE: Duration = Duration::from_millis(200);
 const VIDEO_STALL_THRESHOLD: Duration = Duration::from_secs(2);
 const VIDEO_TIMEOUT_THRESHOLD: Duration = Duration::from_secs(30);
+/// Startup grace ceiling for `--duration` while waiting for the first decoded frame (e.g. cold
+/// GPU/VAAPI/NVENC/CUDA wake, PipeWire portal setup, or heavy parallel CPU load).
+const DURATION_STARTUP_GRACE: Duration = Duration::from_secs(15);
 const MAX_CHEATSHEET_QUERY_LEN: usize = 48;
+
+/// Pure, monotonic state machine for `--duration <seconds>` measurement windows.
+///
+/// Measuring from `start` before the host finishes hardware-encoder probing and delivers the first
+/// frame causes short `--duration` runs to exit with zero decoded frames whenever cold GPU wake or
+/// host load slows startup. Once the first frame arrives (`on_first_frame`), the full `limit` runs
+/// from that instant; if video is not expected (explicitly empty sources, paused, or display
+/// asleep/unavailable), it falls back to `start + limit`, while an active startup waits up to
+/// `start + limit + DURATION_STARTUP_GRACE` so slow initialization completes without ever hanging.
+#[derive(Debug, Clone)]
+struct SessionDuration {
+    start: Instant,
+    limit: Option<Duration>,
+    startup_grace: Duration,
+    first_frame_at: Option<Instant>,
+    sources_received: bool,
+}
+
+impl SessionDuration {
+    fn new(start: Instant, limit: Option<Duration>) -> Self {
+        Self {
+            start,
+            limit,
+            startup_grace: DURATION_STARTUP_GRACE,
+            first_frame_at: None,
+            sources_received: false,
+        }
+    }
+
+    fn on_sources_received(&mut self) {
+        self.sources_received = true;
+    }
+
+    fn on_first_frame(&mut self, at: Instant) {
+        if self.first_frame_at.is_none() {
+            self.first_frame_at = Some(at.max(self.start));
+        }
+    }
+
+    fn first_frame_at(&self) -> Option<Instant> {
+        self.first_frame_at
+    }
+
+    fn expecting_video(&self, sources_empty: bool, paused: bool, host_status: &StreamStatus) -> bool {
+        if !self.sources_received {
+            return true;
+        }
+        !paused
+            && !sources_empty
+            && matches!(
+                host_status,
+                StreamStatus::Active
+                    | StreamStatus::ScreenLocked { .. }
+                    | StreamStatus::CaptureRetrying { .. }
+            )
+    }
+
+    fn deadline(
+        &self,
+        sources_empty: bool,
+        paused: bool,
+        host_status: &StreamStatus,
+    ) -> Option<Instant> {
+        let limit = self.limit?;
+        if let Some(first) = self.first_frame_at {
+            return Some(first + limit);
+        }
+        if self.expecting_video(sources_empty, paused, host_status) {
+            Some(self.start + limit + self.startup_grace)
+        } else {
+            Some(self.start + limit)
+        }
+    }
+
+    fn remaining(
+        &self,
+        sources_empty: bool,
+        paused: bool,
+        host_status: &StreamStatus,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.deadline(sources_empty, paused, host_status)
+            .map(|d| d.saturating_duration_since(now))
+    }
+
+    fn is_expired(
+        &self,
+        sources_empty: bool,
+        paused: bool,
+        host_status: &StreamStatus,
+        now: Instant,
+    ) -> bool {
+        self.deadline(sources_empty, paused, host_status)
+            .is_some_and(|d| now >= d)
+    }
+
+    fn elapsed_seconds(&self, now: Instant) -> f64 {
+        let origin = self.first_frame_at.unwrap_or(self.start);
+        now.saturating_duration_since(origin).as_secs_f64()
+    }
+}
 
 /// Pure, monotonic state machine coordinating viewer visibility pause/resume, host-status/source
 /// inactivity, stall overlay timing, and the 30-second video timeout watchdog.
@@ -3149,7 +3253,6 @@ fn ui(
     let mut hotkey_state = HotkeyState::new(hotkey_config);
     let mut modal = ModalOverlay::None;
     let mut hold_cheatsheet_was_active = false;
-    let mut first_frame_at: Option<Instant> = None;
     let mut post_connect_banner_was_active = false;
     let mut toast: Option<Toast> = None;
     let mut host_status = StreamStatus::Active;
@@ -3162,12 +3265,18 @@ fn ui(
     let mut touch_frame_dirty = false;
     let mut legacy_touch_id: Option<i32> = None;
     let start = Instant::now();
+    let mut session_duration = SessionDuration::new(start, duration.map(Duration::from_secs));
     let mut stream_guard = VideoStreamGuard::new(start);
     #[cfg(unix)]
     let mut pollfds: Vec<libc::pollfd> = Vec::new();
 
     'ui: loop {
-        if duration.is_some_and(|s| start.elapsed().as_secs() >= s) {
+        if session_duration.is_expired(
+            sources.is_empty(),
+            stream_guard.is_paused(),
+            &host_status,
+            Instant::now(),
+        ) {
             break;
         }
         wake.drain();
@@ -3388,6 +3497,7 @@ fn ui(
                     stats.capture = capture;
                 }
                 ServerMessage::Sources(selected) => {
+                    session_duration.on_sources_received();
                     ensure!(selected.len() <= MAX_SOURCES, "too many sources");
                     for s in &selected {
                         ensure!(
@@ -5009,6 +5119,7 @@ fn ui(
                         stats.gpu_frames += 1;
                         stats.rendered += 1;
                         present_time.record(present_start.elapsed());
+                        session_duration.on_first_frame(Instant::now());
                     }
                     Err(e) => {
                         eprintln!("DRM scanout failed ({e:#}); dropping frame");
@@ -5039,9 +5150,7 @@ fn ui(
                 }
                 upload_time.record(upload_start.elapsed());
                 if !matches!(uploaded, Upload::Busy) {
-                    if first_frame_at.is_none() {
-                        first_frame_at = Some(Instant::now());
-                    }
+                    session_duration.on_first_frame(Instant::now());
                     canvas.dirty = true;
                 }
             }
@@ -5067,7 +5176,8 @@ fn ui(
             }
         }
         let post_connect_banner_active = hotkey_state.config.is_enabled()
-            && first_frame_at
+            && session_duration
+                .first_frame_at()
                 .is_some_and(|t| t.elapsed() < POST_CONNECT_CHEATSHEET_DURATION);
         if post_connect_banner_active != post_connect_banner_was_active {
             post_connect_banner_was_active = post_connect_banner_active;
@@ -5228,8 +5338,9 @@ fn ui(
             continue;
         }
         let mut timeout = Duration::from_secs(1);
-        if let Some(limit) = duration {
-            let remaining = Duration::from_secs(limit).saturating_sub(start.elapsed());
+        if let Some(remaining) =
+            session_duration.remaining(sources.is_empty(), stream_guard.is_paused(), &host_status, now)
+        {
             if remaining.is_zero() {
                 break;
             }
@@ -5242,7 +5353,7 @@ fn ui(
             timeout = timeout.min(TOAST_DURATION.saturating_sub(t.at.elapsed()));
         }
         if post_connect_banner_active
-            && let Some(first) = first_frame_at
+            && let Some(first) = session_duration.first_frame_at()
         {
             timeout = timeout.min(POST_CONNECT_CHEATSHEET_DURATION.saturating_sub(first.elapsed()));
         }
@@ -5313,7 +5424,7 @@ fn ui(
             stats.decoded_sizes.insert(id, size);
         }
     }
-    stats.seconds = start.elapsed().as_secs_f64();
+    stats.seconds = session_duration.elapsed_seconds(Instant::now());
     stats.upload_timing = upload_time.summary();
     stats.present_timing = present_time.summary();
     stats.active_sources = sources.len();
@@ -6269,6 +6380,75 @@ mod tests {
         assert_eq!(
             Canvas::format_title("IrohView", ClipboardDirection::Disabled, true, false, false),
             "IrohView [Clip: Off] [Mic: LIVE!]"
+        );
+    }
+
+    #[test]
+    fn session_duration_measures_full_window_after_slow_cold_encoder_startup() {
+        let t0 = Instant::now();
+        let mut dur = SessionDuration::new(t0, Some(Duration::from_secs(2)));
+
+        // Still negotiating before Sources arrives: must NOT expire at +2s.
+        assert!(!dur.is_expired(true, false, &StreamStatus::Active, t0 + Duration::from_secs(2)));
+
+        // Sources arrive, host is still probing hardware encoder (e.g. cold GPU wake taking 4s).
+        dur.on_sources_received();
+        assert!(!dur.is_expired(false, false, &StreamStatus::Active, t0 + Duration::from_secs(3)));
+        assert!(!dur.is_expired(false, false, &StreamStatus::Active, t0 + Duration::from_secs(4)));
+
+        // First decoded frame arrives at +4.5s -> full 2s window runs until +6.5s.
+        let t_first = t0 + Duration::from_millis(4500);
+        dur.on_first_frame(t_first);
+        assert_eq!(dur.first_frame_at(), Some(t_first));
+        assert!(!dur.is_expired(false, false, &StreamStatus::Active, t_first + Duration::from_millis(1999)));
+        assert_eq!(
+            dur.remaining(false, false, &StreamStatus::Active, t_first + Duration::from_millis(1500)),
+            Some(Duration::from_millis(500))
+        );
+        assert!(dur.is_expired(false, false, &StreamStatus::Active, t_first + Duration::from_secs(2)));
+        assert!(
+            (dur.elapsed_seconds(t_first + Duration::from_secs(2)) - 2.0).abs() < 1e-6,
+            "measured seconds should reflect active stream window"
+        );
+    }
+
+    #[test]
+    fn session_duration_never_hangs_on_empty_asleep_or_wedged_sessions() {
+        let t0 = Instant::now();
+
+        // 1. Explicitly empty sources after Sources received -> falls back to start + limit.
+        let mut empty_dur = SessionDuration::new(t0, Some(Duration::from_secs(2)));
+        empty_dur.on_sources_received();
+        assert!(!empty_dur.is_expired(true, false, &StreamStatus::Active, t0 + Duration::from_millis(1999)));
+        assert!(empty_dur.is_expired(true, false, &StreamStatus::Active, t0 + Duration::from_secs(2)));
+
+        // 2. Display asleep -> falls back to start + limit.
+        assert!(empty_dur.is_expired(false, false, &StreamStatus::DisplayAsleep, t0 + Duration::from_secs(2)));
+
+        // 3. Locked screen with active lock-screen source still expects video frames during startup.
+        let locked = StreamStatus::ScreenLocked {
+            locker: "i3lock".into(),
+        };
+        assert!(!empty_dur.is_expired(false, false, &locked, t0 + Duration::from_secs(3)));
+
+        // 4. Completely wedged host that never delivers frame #1 -> bounded by limit + startup_grace.
+        let mut wedged = SessionDuration::new(t0, Some(Duration::from_secs(2)));
+        wedged.on_sources_received();
+        assert!(
+            !wedged.is_expired(
+                false,
+                false,
+                &StreamStatus::Active,
+                t0 + Duration::from_secs(2) + DURATION_STARTUP_GRACE - Duration::from_millis(1)
+            )
+        );
+        assert!(
+            wedged.is_expired(
+                false,
+                false,
+                &StreamStatus::Active,
+                t0 + Duration::from_secs(2) + DURATION_STARTUP_GRACE
+            )
         );
     }
 }

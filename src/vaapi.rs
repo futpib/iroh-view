@@ -321,6 +321,71 @@ fn profiles_for(codec: crate::codec::VideoCodec, bit10: bool, yuv444: bool) -> &
     }
 }
 
+impl OpenedDisplay<'_> {
+    fn probe_encode_caps(
+        &self,
+        codec: crate::codec::VideoCodec,
+        bit10: bool,
+        yuv444: bool,
+    ) -> EncodeCaps {
+        let mut caps = EncodeCaps::default();
+        for &profile in profiles_for(codec, bit10, yuv444) {
+            let eps = self.entrypoints(profile);
+            if eps.is_empty() {
+                continue;
+            }
+            if eps.contains(&VA_ENTRYPOINT_ENC_SLICE_LP) {
+                let (vbr, cbr, cqp, slices, qrange) =
+                    self.query_rc(profile, VA_ENTRYPOINT_ENC_SLICE_LP);
+                caps.entrypoint_low_power = true;
+                caps.lp_vbr |= vbr;
+                caps.lp_cbr |= cbr;
+                caps.lp_cqp |= cqp;
+                caps.max_slices = caps.max_slices.max(slices);
+                caps.quality_range = caps.quality_range.max(qrange);
+            }
+            if eps.contains(&VA_ENTRYPOINT_ENC_SLICE) {
+                let (vbr, cbr, cqp, slices, qrange) =
+                    self.query_rc(profile, VA_ENTRYPOINT_ENC_SLICE);
+                caps.entrypoint_normal = true;
+                caps.normal_vbr |= vbr;
+                caps.normal_cbr |= cbr;
+                caps.normal_cqp |= cqp;
+                caps.max_slices = caps.max_slices.max(slices);
+                caps.quality_range = caps.quality_range.max(qrange);
+            }
+            if caps.entrypoint_low_power || caps.entrypoint_normal {
+                break;
+            }
+        }
+        caps
+    }
+}
+
+/// Discover non-NVIDIA VAAPI render nodes and probe their encode capabilities in a single
+/// `vaInitialize` pass per device, avoiding repeated Mesa/iHD driver initialization on startup.
+pub fn discover_encode_devices(
+    codec: crate::codec::VideoCodec,
+    bit10: bool,
+    yuv444: bool,
+) -> Vec<(Device, EncodeCaps)> {
+    let mut found = Vec::new();
+    for path in render_node_paths() {
+        let Ok(opened) = OpenedDisplay::open(&path) else {
+            continue;
+        };
+        let vendor_string = opened.vendor_string();
+        if is_nvidia_vaapi_bridge(&vendor_string) {
+            continue;
+        }
+        let vendor = classify_vendor(&vendor_string);
+        let caps = opened.probe_encode_caps(codec, bit10, yuv444);
+        found.push((Device { path, vendor }, caps));
+    }
+    found
+}
+
+#[allow(dead_code)]
 pub fn probe_encode_caps(
     device_path: &str,
     codec: crate::codec::VideoCodec,
@@ -330,36 +395,7 @@ pub fn probe_encode_caps(
     let Ok(opened) = OpenedDisplay::open(device_path) else {
         return EncodeCaps::default();
     };
-    let mut caps = EncodeCaps::default();
-    for &profile in profiles_for(codec, bit10, yuv444) {
-        let eps = opened.entrypoints(profile);
-        if eps.is_empty() {
-            continue;
-        }
-        if eps.contains(&VA_ENTRYPOINT_ENC_SLICE_LP) {
-            let (vbr, cbr, cqp, slices, qrange) =
-                opened.query_rc(profile, VA_ENTRYPOINT_ENC_SLICE_LP);
-            caps.entrypoint_low_power = true;
-            caps.lp_vbr |= vbr;
-            caps.lp_cbr |= cbr;
-            caps.lp_cqp |= cqp;
-            caps.max_slices = caps.max_slices.max(slices);
-            caps.quality_range = caps.quality_range.max(qrange);
-        }
-        if eps.contains(&VA_ENTRYPOINT_ENC_SLICE) {
-            let (vbr, cbr, cqp, slices, qrange) = opened.query_rc(profile, VA_ENTRYPOINT_ENC_SLICE);
-            caps.entrypoint_normal = true;
-            caps.normal_vbr |= vbr;
-            caps.normal_cbr |= cbr;
-            caps.normal_cqp |= cqp;
-            caps.max_slices = caps.max_slices.max(slices);
-            caps.quality_range = caps.quality_range.max(qrange);
-        }
-        if caps.entrypoint_low_power || caps.entrypoint_normal {
-            break;
-        }
-    }
-    caps
+    opened.probe_encode_caps(codec, bit10, yuv444)
 }
 
 pub fn supports_decode(device_path: &str, codec: crate::codec::VideoCodec) -> bool {

@@ -941,10 +941,11 @@ impl Encoder {
         #[cfg(windows)]
         type VaapiCfg<'a> = Option<(&'a str,)>;
 
-        let mut try_open = |name: &str,
-                            candidate: String,
-                            low_power: bool,
-                            vaapi_cfg: VaapiCfg<'_>|
+        let try_open = |errors: &mut Vec<String>,
+                        name: &str,
+                        candidate: String,
+                        low_power: bool,
+                        vaapi_cfg: VaapiCfg<'_>|
          -> Option<Self> {
             eprintln!("Encoder probe: {candidate}");
             match Self::open(
@@ -994,12 +995,17 @@ impl Encoder {
                     VideoCodec::Av1 => "av1_qsv",
                 };
                 if is_vaapi_encoder(name) {
-                    let devices = vaapi::discover_devices();
+                    let devices = vaapi::discover_encode_devices(
+                        vcodec,
+                        opts.bit10 || opts.hdr,
+                        opts.yuv444,
+                    );
                     if devices.is_empty() {
                         let modes: &[bool] = if qp.is_some() { &[true, false] } else { &[false] };
                         let rc = if qp.is_some() { "CQP" } else { "CBR" };
                         for &low_power in modes {
                             if let Some(encoder) = try_open(
+                                &mut errors,
                                 name,
                                 format!("{name} low_power={low_power}"),
                                 low_power,
@@ -1010,13 +1016,17 @@ impl Encoder {
                         }
                         continue;
                     }
-                    for dev in devices {
-                        let caps = vaapi::probe_encode_caps(
-                            &dev.path,
-                            vcodec,
-                            opts.bit10 || opts.hdr,
-                            opts.yuv444,
-                        );
+                    for (dev, caps) in devices {
+                        if !caps.entrypoint_normal && !caps.entrypoint_low_power {
+                            let error = format!(
+                                "{name} ({}): no VAAPI encode entrypoint for {}",
+                                dev.path,
+                                vcodec.label()
+                            );
+                            eprintln!("Encoder probe unavailable: {error}");
+                            errors.push(error);
+                            continue;
+                        }
                         let mut tried_qsv = false;
                         for (low_power, rc_mode) in vaapi_attempts(dev.vendor, vcodec, caps, qp) {
                             if matches!(choice, "auto" | "hevc" | "av1")
@@ -1027,6 +1037,7 @@ impl Encoder {
                             {
                                 tried_qsv = true;
                                 if let Some(encoder) = try_open(
+                                    &mut errors,
                                     qsv_equiv,
                                     qsv_equiv.to_owned(),
                                     false,
@@ -1036,6 +1047,7 @@ impl Encoder {
                                 }
                             }
                             if let Some(encoder) = try_open(
+                                &mut errors,
                                 name,
                                 format!("{name} ({}, lp={low_power}, rc={rc_mode})", dev.path),
                                 low_power,
@@ -1051,6 +1063,7 @@ impl Encoder {
                         .find(|d| d.vendor == VaapiVendor::Intel);
                     let path = intel_dev.as_ref().map(|d| d.path.as_str());
                     if let Some(encoder) = try_open(
+                        &mut errors,
                         name,
                         name.to_owned(),
                         false,
@@ -1058,13 +1071,15 @@ impl Encoder {
                     ) {
                         return Ok(encoder);
                     }
-                } else if let Some(encoder) = try_open(name, name.to_owned(), false, None) {
+                } else if let Some(encoder) =
+                    try_open(&mut errors, name, name.to_owned(), false, None)
+                {
                     return Ok(encoder);
                 }
             }
             #[cfg(windows)]
             {
-                if let Some(encoder) = try_open(name, name.to_owned(), false, None) {
+                if let Some(encoder) = try_open(&mut errors, name, name.to_owned(), false, None) {
                     return Ok(encoder);
                 }
             }
